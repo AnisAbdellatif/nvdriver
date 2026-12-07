@@ -5421,6 +5421,17 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         assert_eq!(r620_resized_control(cmd), Some(r620_sz));
         assert!(control_size_matches(cmd, r620_sz));
     }
+    // R595 sizes that r620_translate maps onto 580; other 595 resizes stay refused.
+    for &(cmd, r595_sz) in &[
+        (0x2080_012fu32, 1_664u32),
+        (0x2080_019f, 400),
+        (0x2080_3002, 13_864),
+    ] {
+        assert!(control_size_matches(cmd, r595_sz));
+    }
+    assert!(!control_size_matches(0x2080_852e, 596));
+    assert!(!control_size_matches(0x2080_a618, 8_632));
+    assert!(!control_size_matches(0x2080_1362, 48));
 
     // Multi-gen GSP-RM bootloader & booter firmware names cover Turing through Blackwell.
     assert!(bootloader_firmware_name(GspFirmwareChipFamily::Ad10x).contains("ad102"));

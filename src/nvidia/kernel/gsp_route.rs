@@ -855,7 +855,7 @@ fn validate(
         return Err(ST_NOT_SUPPORTED);
     };
     if m.param_size as usize != params_len
-        && nv_rs_core::rmapi::server::extra_control_size(cmd) != Some(params_len as u32)
+        && !nv_rs_core::rmapi::server::extra_control_size_matches(cmd, params_len as u32)
     {
         return Err(ST_INVALID_ARGUMENT);
     }
