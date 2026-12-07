@@ -1,0 +1,28 @@
+{
+  "controls": {
+    "0x2080014a": {
+      "name": "NV2080_CTRL_CMD_GPU_GET_GID_INFO",
+      "ignore_ranges": [[0, 4]],
+      "notes": "Ignore flags/index header when comparing same-GPU vs cross-GPU GIDs"
+    },
+    "0x20800403": {
+      "name": "NV2080_CTRL_CMD_TIMER_GET_TIME",
+      "ignore_ranges": [[0, 8]]
+    },
+    "0x20800406": {
+      "name": "NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO",
+      "ignore_ranges": [[8, 256]]
+    },
+    "0x2080a097": {
+      "name": "NV2080_CTRL_CMD_PERF_GET_UTILIZATION_V2",
+      "volatile_ranges": [[0, 64]]
+    }
+  },
+  "allocs": {
+    "0x0041": {
+      "name": "NV01_ROOT_CLIENT",
+      "ignore_ranges": [[0, 8], [112, 8]],
+      "notes": "Client handle, PID and OS PID info pointer vary by process"
+    }
+  }
+}
