@@ -1390,7 +1390,7 @@ impl Ga10xGpu {
     #[inline(never)]
     fn init_telemetry(&mut self) {
         use nv_rs_core::rmapi::nvml_ctrl;
-        let Ok(mut p) = crate::ga10x_mem::params(11680) else {
+        let Ok(mut p) = crate::ga10x_mem::params(16916) else {
             return;
         };
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
@@ -1439,6 +1439,14 @@ impl Ga10xGpu {
                 Ok(_) => {}
                 Err(_) => return,
             }
+        }
+        // Prime GSP-RM's PMGR power monitor once at boot so the first NVML query
+        // does not see GSP-RM's pre-accumulation startup sample (~590 W on AD106M).
+        if self.pwr_channel_mask != 0 {
+            let b = &mut p.get()[..16916];
+            fw::zero(b);
+            let _ = fw::wr32(b, 0x004, self.pwr_channel_mask);
+            let _ = self.rm_control(c, s, 0x2080_a613, b);
         }
     }
 
