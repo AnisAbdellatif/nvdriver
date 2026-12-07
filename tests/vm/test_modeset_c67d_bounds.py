@@ -16,7 +16,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 struct nv_rs_kms_device { struct { u32 core_channel_class; } caps; u32 core_pb, core_put; };
 struct memory { bool is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; };
-struct nv_rs_kms_head_commit { struct memory *cursor_mem; u32 cursor_w; };
+struct nv_rs_kms_head_commit { struct memory *cursor_mem; u32 cursor_w; u32 fb_width; };
 static u32 payload[0x3000 / 4];
 static void nvdisp_pb_push1(u32 *pb, u32 *put, u32 method, u32 word) {
     (void)pb; (void)put;
@@ -43,18 +43,19 @@ class CoreBoundsTests(unittest.TestCase):
             "NVDISP_CORE_WIN_FMT_BOUNDS_OFF", "NVDISP_CORE_WIN_USAGE_BOUNDS_OFF",
             "NVDISP_HEAD_SET_USAGE_BOUNDS", "NVDISP_HEAD_SET_CTRL_CURSOR"))]
         self.assertEqual(len(selected), 4)
-        selects = "\n".join(line for line in commit.splitlines() if "bool is_c67d_plus =" in line)
+        selects = "\n".join(line for line in commit.splitlines()
+                            if "bool is_c67d_plus =" in line or "u32 max_px =" in line)
         wrapper = r"""
 u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method) {
     struct nv_rs_kms_device device = {{core}, 0, 0}, *dev = &device;
     struct { u32 hdisplay; } mode = {width}, *m = &mode;
     struct memory mem = {true, 0x10000, 0x1234};
-    struct nv_rs_kms_head_commit commit = {cursor_width ? &mem : 0, cursor_width};
+    struct nv_rs_kms_head_commit commit_val = {cursor_width ? &mem : 0, cursor_width, width}, *commit = &commit_val;
     u32 hbase = 0x2000, win = 0;
     (void)m;
 """ + selects + "\n" + "\n".join(selected) + r"""
     if (method == 0) {
-        kms_hw_push_cursor_core(dev, hbase, &commit);
+        kms_hw_push_cursor_core(dev, hbase, commit);
         method = hbase + NVDISP_HEAD_SET_CTRL_CURSOR;
     }
     return payload[method / 4];
