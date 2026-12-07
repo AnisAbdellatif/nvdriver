@@ -33,6 +33,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
     fn nv_rs_acpi_sync_initial(pci: *mut c_void);
+    fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
     fn nv_rs_acpi_request_dnotifier(pci: *mut c_void);
 }
 
@@ -2048,6 +2049,7 @@ pub(crate) fn end(gpu_id: u32) {
                 stopped = true;
                 drop(h);
             }
+            unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
             if !dma_leaked && pending_hbm != 0 && !pci_raw.is_null() {
                 // One final direct BAR0 retry before releasing the device; clear quarantine if verified.
                 if ga10x_gsp::retry_ga100_hbm_baseline_restore(pci_raw, pending_hbm) {

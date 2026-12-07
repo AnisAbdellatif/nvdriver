@@ -7,6 +7,7 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/uuid.h>
 #include <linux/workqueue.h>
@@ -76,13 +77,13 @@ struct nv_rs_acpi_slot {
     u32 psr_failed_ac;
     u8 psr_retries;
     u8 dnot_retries;
+    int pending_aux;
+    spinlock_t dnot_lock;
     struct pci_dev *pdev;
     acpi_handle dev_handle;
     guid_t post_cb_guid;
     u32 post_cb_rev;
     u32 post_cb_subfunc;
-    atomic_t pending_aux;
-    atomic_t dnot_new_event;
     struct delayed_work dnot_work;
 };
 
@@ -94,6 +95,7 @@ static bool psr_handler_installed;
 static DEFINE_MUTEX(psr_state_lock);
 static bool psr_logged;
 static u32 psr_logged_ac;
+static u8 psr_read_retries;
 static atomic_t psr_exiting = ATOMIC_INIT(0);
 
 static void nv_rs_acpi_psr_work_fn(struct work_struct *work);
@@ -237,17 +239,24 @@ static void nv_rs_acpi_dnot_work_fn(struct work_struct *work)
     struct nv_rs_acpi_slot *slot = container_of(to_delayed_work(work),
                                                 struct nv_rs_acpi_slot,
                                                 dnot_work);
+    unsigned long flags;
     int aux;
+    u8 retries;
     u32 post_aux = 0;
     bool has_aux = false;
+    bool requeue;
     int rc;
 
     for (;;) {
         if (READ_ONCE(slot->removing) || atomic_read(&psr_exiting))
             return;
-        if (atomic_xchg(&slot->dnot_new_event, 0))
-            slot->dnot_retries = 0;
-        aux = atomic_xchg(&slot->pending_aux, -1);
+
+        spin_lock_irqsave(&slot->dnot_lock, flags);
+        aux = slot->pending_aux;
+        slot->pending_aux = -1;
+        retries = slot->dnot_retries;
+        spin_unlock_irqrestore(&slot->dnot_lock, flags);
+
         if (aux < 0)
             return;
 
@@ -262,32 +271,34 @@ static void nv_rs_acpi_dnot_work_fn(struct work_struct *work)
         nv_rs_rmapi_node_unlock();
 
         if (rc == 0) {
-            slot->dnot_retries = 0;
             if (has_aux && !READ_ONCE(slot->removing))
                 nv_rs_acpi_post_cb_for_pdev(slot->pdev, post_aux);
             continue;
         }
-        if (rc == -ENODEV || rc == -EOPNOTSUPP) {
-            slot->dnot_retries = 0;
+        if (rc == -ENODEV || rc == -EOPNOTSUPP)
             continue;
+
+        requeue = false;
+        spin_lock_irqsave(&slot->dnot_lock, flags);
+        if (slot->pending_aux < 0 && retries < NV_RS_PSR_MAX_RETRIES) {
+            slot->pending_aux = aux;
+            slot->dnot_retries = retries + 1;
+            requeue = true;
         }
-        if (slot->dnot_retries < NV_RS_PSR_MAX_RETRIES) {
-            slot->dnot_retries++;
-            if (atomic_cmpxchg(&slot->pending_aux, -1, aux) == -1 &&
-                !READ_ONCE(slot->removing) && !atomic_read(&psr_exiting)) {
-                queue_delayed_work(system_wq, &slot->dnot_work,
-                                   msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
-                return;
-            }
-            continue;
+        spin_unlock_irqrestore(&slot->dnot_lock, flags);
+
+        if (requeue && !READ_ONCE(slot->removing) && !atomic_read(&psr_exiting)) {
+            queue_delayed_work(system_wq, &slot->dnot_work,
+                               msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
+            return;
         }
-        slot->dnot_retries = 0;
     }
 }
 
 static void nv_rs_acpi_dev_notify(acpi_handle handle, u32 event_type, void *data)
 {
     struct nv_rs_acpi_slot *slot = data;
+    unsigned long flags;
     (void)handle;
 
     if (!slot || READ_ONCE(slot->removing) || atomic_read(&psr_exiting))
@@ -295,8 +306,10 @@ static void nv_rs_acpi_dev_notify(acpi_handle handle, u32 event_type, void *data
 
     if (event_type >= NV_RS_ACPI_NOTIFY_POWER_LEVEL_D1 &&
         event_type <= NV_RS_ACPI_NOTIFY_POWER_LEVEL_D5) {
-        atomic_set(&slot->dnot_new_event, 1);
-        atomic_set(&slot->pending_aux, (int)(event_type - NV_RS_ACPI_NOTIFY_POWER_LEVEL_D1));
+        spin_lock_irqsave(&slot->dnot_lock, flags);
+        slot->pending_aux = (int)(event_type - NV_RS_ACPI_NOTIFY_POWER_LEVEL_D1);
+        slot->dnot_retries = 0;
+        spin_unlock_irqrestore(&slot->dnot_lock, flags);
         mod_delayed_work(system_wq, &slot->dnot_work, 0);
     }
 }
@@ -376,10 +389,25 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
         return;
 
     mutex_lock(&psr_state_lock);
-    if (atomic_read(&psr_exiting) || nv_rs_acpi_get_powersource(&ac_plugged) != 0) {
+    if (atomic_read(&psr_exiting)) {
         mutex_unlock(&psr_state_lock);
         return;
     }
+    {
+        int psr_rc = nv_rs_acpi_get_powersource(&ac_plugged);
+        if (psr_rc != 0) {
+            if (psr_rc == -EIO && psr_read_retries < NV_RS_PSR_MAX_RETRIES) {
+                psr_read_retries++;
+                need_retry = true;
+            }
+            mutex_unlock(&psr_state_lock);
+            if (need_retry && !atomic_read(&psr_exiting))
+                queue_delayed_work(system_wq, &psr_retry_work,
+                                   msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
+            return;
+        }
+    }
+    psr_read_retries = 0;
 
     if (!psr_logged || psr_logged_ac != ac_plugged) {
         psr_logged = true;
@@ -486,6 +514,7 @@ int nv_rs_acpi_power_init(void)
     mutex_lock(&psr_state_lock);
     psr_logged = false;
     psr_logged_ac = 0;
+    psr_read_retries = 0;
     mutex_unlock(&psr_state_lock);
 
     psr_device_handle = NULL;
@@ -557,11 +586,11 @@ int nv_rs_acpi_power_register(struct pci_dev *pdev)
             slot->psr_failed_ac = 0;
             slot->psr_retries = 0;
             slot->dnot_retries = 0;
+            slot->pending_aux = -1;
+            spin_lock_init(&slot->dnot_lock);
             slot->gpu_id = nv_rs_acpi_gpu_id(pdev);
             slot->pdev = pdev;
             slot->dev_handle = handle;
-            atomic_set(&slot->pending_aux, -1);
-            atomic_set(&slot->dnot_new_event, 0);
             INIT_DELAYED_WORK(&slot->dnot_work, nv_rs_acpi_dnot_work_fn);
             break;
         }
@@ -627,7 +656,23 @@ void nv_rs_acpi_power_unregister(struct pci_dev *pdev)
     slot->psr_failed_ac = 0;
     slot->psr_retries = 0;
     slot->dnot_retries = 0;
+    slot->pending_aux = -1;
     slot->in_use = false;
+    mutex_unlock(&acpi_slots_lock);
+}
+
+void nv_rs_acpi_invalidate_gpu(u32 gpu_id)
+{
+    int i;
+
+    mutex_lock(&acpi_slots_lock);
+    for (i = 0; i < NV_RS_ACPI_MAX_GPUS; i++) {
+        if (acpi_slots[i].in_use && acpi_slots[i].gpu_id == gpu_id) {
+            acpi_slots[i].psr_synced = false;
+            acpi_slots[i].psr_failed_valid = false;
+            acpi_slots[i].psr_retries = 0;
+        }
+    }
     mutex_unlock(&acpi_slots_lock);
 }
 
@@ -642,13 +687,14 @@ void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci)
     bool has_aux = false;
     bool need_retry = false;
     int rc = 0;
+    int psr_rc;
     int i;
 
     if (!pdev || atomic_read(&psr_exiting))
         return;
 
     mutex_lock(&psr_state_lock);
-    if (atomic_read(&psr_exiting) || nv_rs_acpi_get_powersource(&ac_plugged) != 0) {
+    if (atomic_read(&psr_exiting)) {
         mutex_unlock(&psr_state_lock);
         return;
     }
@@ -657,6 +703,10 @@ void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci)
     for (i = 0; i < NV_RS_ACPI_MAX_GPUS; i++) {
         if (acpi_slots[i].in_use && !acpi_slots[i].removing && acpi_slots[i].pdev == pdev) {
             slot = &acpi_slots[i];
+            /* New GSP-RM runtime instance: never keep prior instance's cached _PSR sync. */
+            slot->psr_synced = false;
+            slot->psr_failed_valid = false;
+            slot->psr_retries = 0;
             gpu_id = slot->gpu_id;
             pdev_ref = pci_dev_get(pdev);
             break;
@@ -668,6 +718,20 @@ void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci)
         mutex_unlock(&psr_state_lock);
         return;
     }
+
+    psr_rc = nv_rs_acpi_get_powersource(&ac_plugged);
+    if (psr_rc != 0) {
+        if (psr_rc == -EIO && psr_read_retries < NV_RS_PSR_MAX_RETRIES) {
+            psr_read_retries++;
+            need_retry = true;
+        }
+        mutex_unlock(&psr_state_lock);
+        if (need_retry && !atomic_read(&psr_exiting))
+            queue_delayed_work(system_wq, &psr_retry_work, msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
+        pci_dev_put(pdev_ref);
+        return;
+    }
+    psr_read_retries = 0;
 
     nv_rs_acpi_deliver_psr_slot_locked(slot, pdev_ref, gpu_id, ac_plugged,
                                        &need_retry, &post_aux, &has_aux, &rc);
@@ -699,6 +763,7 @@ void nv_rs_acpi_power_exit(void) {}
 int nv_rs_acpi_power_register(struct pci_dev *pdev) { (void)pdev; return 0; }
 void nv_rs_acpi_power_unregister(struct pci_dev *pdev) { (void)pdev; }
 void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci) { (void)pci; }
+void nv_rs_acpi_invalidate_gpu(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *pci) { (void)pci; }
 
 #endif
