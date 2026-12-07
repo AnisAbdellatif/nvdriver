@@ -25,6 +25,7 @@
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/spinlock.h>
 #include <linux/sysfs.h>
 #include "hwmon_adapter.h"
@@ -222,6 +223,7 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
     nv_rs_hwmon_poll_fn poll_fn;
     void *poll_cookie;
     u32 gpu_id;
+    bool pm_held = false;
     int rc;
     int i;
 
@@ -248,6 +250,18 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
         return;
     }
 
+    /* Do not touch BAR0 or wake an RTD3-suspended GPU just for passive hwmon
+     * polling; live readings expire on their age bound and return -ENODATA. */
+    if (slot->dev && pm_runtime_enabled(slot->dev)) {
+        int pm_rc = pm_runtime_get_if_in_use(slot->dev);
+
+        if (pm_rc == 0) {
+            mutex_unlock(&slot->poll_lock);
+            return;
+        }
+        pm_held = (pm_rc > 0);
+    }
+
     gpu_id = READ_ONCE(slot->gpu_id);
     poll_fn = slot->poll_fn;
     poll_cookie = slot->poll_cookie;
@@ -258,7 +272,7 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
         if (READ_ONCE(slot->removing)) {
             nv_rs_rmapi_node_unlock();
             mutex_unlock(&slot->poll_lock);
-            return;
+            goto out_pm_put;
         }
     }
     spin_lock_irqsave(&slot->sample_lock, flags);
@@ -277,7 +291,7 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
         if (!poll_fn)
             nv_rs_rmapi_node_unlock();
         mutex_unlock(&slot->poll_lock);
-        return;
+        goto out_pm_put;
     }
     if (rc == -ENODEV) {
         /* No active acquisition attempt was possible: no provider/owner
@@ -292,7 +306,7 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
         WRITE_ONCE(slot->last_poll_jiffies, jiffies);
         WRITE_ONCE(slot->attempted, true);
         mutex_unlock(&slot->poll_lock);
-        return;
+        goto out_pm_put;
     }
 
     /* The attempted acquisition is authoritative per channel, with
@@ -343,6 +357,12 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
     if (rc == 0)
         WRITE_ONCE(slot->has_poll, true);
     mutex_unlock(&slot->poll_lock);
+
+out_pm_put:
+    if (pm_held && slot->dev) {
+        pm_runtime_mark_last_busy(slot->dev);
+        pm_runtime_put_autosuspend(slot->dev);
+    }
 }
 
 static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
