@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsiz
 
 use crate::ga10x_events::Events;
 use crate::ga10x_gsp::{
-    self, Ga10xGsp, Heap, PciInfo, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EREMOTEIO,
+    self, Ga10xGsp, Heap, PciInfo, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, EREMOTEIO,
 };
 use crate::ga10x_mem::Ga10xMem;
 use crate::ga10x_objects::{GoldenTemps, Objects, SysPool};
@@ -1478,6 +1478,9 @@ impl Ga10xGpu {
 
     #[inline(never)]
     fn query_aux_power_state_locked(&mut self) -> Option<u32> {
+        if self.gmc() {
+            return None;
+        }
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
         let mut p = [0u8; 4];
         match self.rm_control_with_copyback(c, s, fw::CMD_INTERNAL_PERF_GET_AUX_POWER_STATE, &mut p)
@@ -1526,6 +1529,19 @@ impl Ga10xGpu {
         val: u32,
         label: &'static [u8],
     ) -> Result<(u32, Option<u32>), i32> {
+        // The PERF power-state and aux-power-state controls have unverified 615 layouts under
+        // GMCAPI-release GSP-RM; refuse before dispatching any RPC.
+        if self.gmc() {
+            ga10x_gsp::note(
+                self.pci,
+                b"gmc: PERF power control off: GMCAPI-release 615 layouts not verified (cmd, val)\0",
+                u64::from(cmd),
+                u64::from(val),
+                0,
+                0,
+            );
+            return Err(EOPNOTSUPP);
+        }
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
         let mut p = val.to_le_bytes();
         let st = self.rm_control(c, s, cmd, &mut p)?;
