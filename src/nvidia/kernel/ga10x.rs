@@ -790,6 +790,77 @@ impl Ga10xGpu {
                 }
             }
         }
+        // Ada GSP-RM answers `0x2080_8546` with NOT_SUPPORTED; libnvidia-ml then takes the GPU
+        // max operating temp and the slowdown/shutdown T.Limit offsets from `0x2080_852a` +
+        // `0x2080_852c`. Run once the `0x2080_8546` probes have settled and one is unsupported.
+        if self.hwmon_disc.therm_pol_state == ht::PROBE_PENDING
+            && self.hwmon_disc.temp_max_state != ht::PROBE_PENDING
+            && self.hwmon_disc.temp_crit_state != ht::PROBE_PENDING
+        {
+            if self.hwmon_disc.temp_max_state == ht::PROBE_READY
+                && self.hwmon_disc.temp_crit_state == ht::PROBE_READY
+            {
+                self.hwmon_disc.therm_pol_state = ht::PROBE_UNSUPPORTED;
+            } else {
+                let mut pol = None;
+                let mut transient = false;
+                match self.scratch_subdev_control_status(
+                    ht::CMD_THERMAL_POLICY_GET_INFO,
+                    ht::LEN_THERMAL_POLICY_GET_INFO,
+                    |_| {},
+                ) {
+                    Ok(rsp) => pol = ht::parse_thermal_policy_info(rsp),
+                    Err(SubdevCtrlErr::RmPermanent) => {
+                        self.hwmon_disc.therm_pol_state = ht::PROBE_UNSUPPORTED;
+                        progress = true;
+                    }
+                    Err(SubdevCtrlErr::RmTransient) => transient = true,
+                    Err(SubdevCtrlErr::Transport) => {
+                        self.hwmon_disc.finish_probe(progress);
+                        return false;
+                    }
+                }
+                if let Some((mask, idx)) = pol {
+                    match self.scratch_subdev_control_status(
+                        ht::CMD_THERMAL_POLICY_GET_CONTROL,
+                        ht::LEN_THERMAL_POLICY_GET_CONTROL,
+                        |buf| {
+                            let _ = ht::encode_thermal_policy_control_req(buf, mask);
+                        },
+                    ) {
+                        Ok(rsp) => {
+                            if let Some((slow, shut)) = ht::decode_thermal_policy_limits(rsp, idx) {
+                                if self.hwmon_disc.temp_max_state != ht::PROBE_READY {
+                                    self.hwmon_temp_max_mc = slow;
+                                    self.hwmon_disc.temp_max_state = ht::PROBE_READY;
+                                }
+                                if self.hwmon_disc.temp_crit_state != ht::PROBE_READY {
+                                    self.hwmon_temp_crit_mc = shut;
+                                    self.hwmon_disc.temp_crit_state = ht::PROBE_READY;
+                                }
+                                self.hwmon_disc.therm_pol_state = ht::PROBE_READY;
+                            } else {
+                                self.hwmon_disc.therm_pol_state = ht::PROBE_UNSUPPORTED;
+                            }
+                            progress = true;
+                        }
+                        Err(SubdevCtrlErr::RmPermanent) => {
+                            self.hwmon_disc.therm_pol_state = ht::PROBE_UNSUPPORTED;
+                            progress = true;
+                        }
+                        Err(SubdevCtrlErr::RmTransient) => {}
+                        Err(SubdevCtrlErr::Transport) => {
+                            self.hwmon_disc.finish_probe(progress);
+                            return false;
+                        }
+                    }
+                } else if !transient && self.hwmon_disc.therm_pol_state == ht::PROBE_PENDING {
+                    // Reply decoded but carried no usable GPU-max policy (not a transient error).
+                    self.hwmon_disc.therm_pol_state = ht::PROBE_UNSUPPORTED;
+                    progress = true;
+                }
+            }
+        }
         if self.hwmon_disc.pwr_mon_state == ht::PROBE_PENDING {
             match self.scratch_subdev_control_status(
                 ht::CMD_PMGR_PWR_MONITOR_GET_INFO,
@@ -859,6 +930,7 @@ impl Ga10xGpu {
                     0xff
                 },
                 0x01,
+                0x08,
                 0x00,
                 0x02,
             ];
