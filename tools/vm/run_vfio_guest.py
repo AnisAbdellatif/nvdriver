@@ -767,7 +767,11 @@ echo "NV_RS_VFIO_RUN_END rc=$RC"
 {unload_block}
 dmesg | grep -E 'nvidia_rs|ga10x|NVRM|4752001a|BUG|Oops' | tail -n 120
 sync
-poweroff -f
+if dmesg | grep -q 'Waking up from system sleep state S3'; then
+    reboot -f
+else
+    poweroff -f
+fi
 """
     init_path = fs / "init"
     init_path.write_text(init_script)
