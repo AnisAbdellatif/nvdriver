@@ -1976,6 +1976,39 @@ pub fn translate_perf_boost_2x(
     Ok((flags, duration))
 }
 
+/// `NV2080_CTRL_CMD_PERF_SET_POWERSTATE` (4 B: `NvU32 powerState`, `0 = AC`, `1 = BATTERY`).
+pub const CMD_PERF_SET_POWERSTATE: u32 = 0x2080_205b;
+pub const PERF_POWER_SOURCE_AC: u32 = 0;
+pub const PERF_POWER_SOURCE_BATTERY: u32 = 1;
+
+/// `NV2080_CTRL_CMD_PERF_SET_AUX_POWER_STATE` (4 B: `NvU32 powerState`, `0..=4 = P0..=P4`).
+pub const CMD_PERF_SET_AUX_POWER_STATE: u32 = 0x2080_2092;
+/// `NV2080_CTRL_CMD_INTERNAL_PERF_GET_AUX_POWER_STATE` (4 B: `NvU32 powerState`).
+pub const CMD_INTERNAL_PERF_GET_AUX_POWER_STATE: u32 = 0x2080_0a81;
+pub const PERF_AUX_POWER_STATE_COUNT: u32 = 5;
+
+/// Maps ACPI D-notifier event `0xD1..=0xD5` (`ACPI_NOTIFY_POWER_LEVEL_D1..D5`) to
+/// `NV2080_CTRL_PERF_AUX_POWER_STATE_P0..=P4` (`0..=4`), matching `RmHandleDNotifierEvent`.
+pub const fn aux_power_state_for_dnotifier(event_type: u32) -> Option<u32> {
+    match event_type {
+        0xd1..=0xd5 => Some(event_type - 0xd1),
+        _ => None,
+    }
+}
+
+/// Encodes `NV_ACPI_GENERIC_FUNC_CALLBACKS` `inOutData` for `_kperfSendPostPowerStateCallback`
+/// (`NV_ACPI_CALLBACKS_ARG_POSTPOWERSTATE_NOTIFY` bit 2 + `CURRENTPOWERSTATE` bits 7:4).
+pub const fn post_power_state_callback_arg(aux_power_state: u32) -> u32 {
+    (1 << 2) | ((aux_power_state & 0xf) << 4)
+}
+
+/// `gpuSetGC6SBIOSCapabilities_IMPL` (`gpu.c:6100`): true when `NV_JT_FUNC_CAPS_JT_ENABLED`
+/// (bit 0) is set and `REVISION_ID` (`bits 31:20`) is `0x103` (`1.03`) or `0x200` (`2.00`).
+pub const fn jt_sbios_caps_enabled(jt_caps: u32) -> bool {
+    let rev = (jt_caps >> 20) & 0xfff;
+    (jt_caps & 1) != 0 && (rev == 0x103 || rev == 0x200)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -3112,5 +3145,41 @@ mod tests {
         // Short buffers rejected.
         assert_eq!(translate_perf_boost_2x(&req[..4], &mut out), Err(0x1f));
         assert_eq!(translate_perf_boost_2x(&req, &mut out[..4]), Err(0x1f));
+    }
+
+    #[test]
+    fn ac_dc_power_state_helpers_match_openrm() {
+        assert_eq!(
+            crate::rmapi::server::control_info(CMD_PERF_SET_POWERSTATE)
+                .unwrap()
+                .param_size,
+            4
+        );
+        assert_eq!(
+            crate::rmapi::server::control_info(CMD_PERF_SET_AUX_POWER_STATE)
+                .unwrap()
+                .param_size,
+            4
+        );
+        assert_eq!(
+            crate::rmapi::server::control_info(CMD_INTERNAL_PERF_GET_AUX_POWER_STATE)
+                .unwrap()
+                .param_size,
+            4
+        );
+
+        assert_eq!(aux_power_state_for_dnotifier(0xd1), Some(0));
+        assert_eq!(aux_power_state_for_dnotifier(0xd4), Some(3));
+        assert_eq!(aux_power_state_for_dnotifier(0xd5), Some(4));
+        assert_eq!(aux_power_state_for_dnotifier(0xd0), None);
+        assert_eq!(aux_power_state_for_dnotifier(0xd6), None);
+
+        assert_eq!(post_power_state_callback_arg(3), 0x34);
+        assert_eq!(post_power_state_callback_arg(0), 0x04);
+
+        assert!(jt_sbios_caps_enabled((0x103 << 20) | 1));
+        assert!(jt_sbios_caps_enabled((0x200 << 20) | 1));
+        assert!(!jt_sbios_caps_enabled(0x103 << 20));
+        assert!(!jt_sbios_caps_enabled((0x100 << 20) | 1));
     }
 }
