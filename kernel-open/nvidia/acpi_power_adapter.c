@@ -393,6 +393,9 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
         mutex_unlock(&psr_state_lock);
         return;
     }
+    if (!is_retry)
+        psr_read_retries = 0;
+
     {
         int psr_rc = nv_rs_acpi_get_powersource(&ac_plugged);
         if (psr_rc != 0) {
@@ -719,6 +722,7 @@ void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci)
         return;
     }
 
+    psr_read_retries = 0;
     psr_rc = nv_rs_acpi_get_powersource(&ac_plugged);
     if (psr_rc != 0) {
         if (psr_rc == -EIO && psr_read_retries < NV_RS_PSR_MAX_RETRIES) {
