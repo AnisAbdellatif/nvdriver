@@ -6,6 +6,9 @@
  *
  * Build:
  *   gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl
+ *
+ * Usage:
+ *   desktop-gl-vk-probe [drm_render_node] [--expect-renderer <substring>]
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -96,13 +99,65 @@ typedef void (*glFinish_fn)(void);
 typedef void (*glReadPixels_fn)(int x, int y, int w, int h, unsigned int fmt, unsigned int type, void *data);
 typedef const unsigned char *(*glGetString_fn)(unsigned int name);
 
-static int test_gbm_egl_gles(const char *drm_path)
+/* ---- Minimal Vulkan ABI ---- */
+typedef uint32_t VkFlags;
+typedef int32_t VkResult;
+typedef void *VkInstance;
+typedef void *VkPhysicalDevice;
+
+#define VK_SUCCESS 0
+#define VK_STRUCTURE_TYPE_APPLICATION_INFO 0U
+#define VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO 1U
+#define VK_API_VERSION_1_0 ((1U << 22) | (0U << 12) | 0U)
+
+typedef struct VkApplicationInfo {
+    uint32_t sType;
+    const void *pNext;
+    const char *pApplicationName;
+    uint32_t applicationVersion;
+    const char *pEngineName;
+    uint32_t engineVersion;
+    uint32_t apiVersion;
+} VkApplicationInfo;
+
+typedef struct VkInstanceCreateInfo {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+    const VkApplicationInfo *pApplicationInfo;
+    uint32_t enabledLayerCount;
+    const char * const *ppEnabledLayerNames;
+    uint32_t enabledExtensionCount;
+    const char * const *ppEnabledExtensionNames;
+} VkInstanceCreateInfo;
+
+typedef struct VkPhysicalDevicePropertiesBuf {
+    uint32_t apiVersion;
+    uint32_t driverVersion;
+    uint32_t vendorID;
+    uint32_t deviceID;
+    uint32_t deviceType;
+    char deviceName[256];
+    uint8_t pipelineCacheUUID[16];
+    uint8_t tail[1024];
+} VkPhysicalDevicePropertiesBuf;
+
+typedef VkResult (*vkCreateInstance_fn)(const VkInstanceCreateInfo *pCreateInfo, const void *pAllocator, VkInstance *pInstance);
+typedef void (*vkDestroyInstance_fn)(VkInstance instance, const void *pAllocator);
+typedef VkResult (*vkEnumeratePhysicalDevices_fn)(VkInstance instance, uint32_t *pPhysicalDeviceCount, VkPhysicalDevice *pPhysicalDevices);
+typedef void (*vkGetPhysicalDeviceProperties_fn)(VkPhysicalDevice physicalDevice, VkPhysicalDevicePropertiesBuf *pProperties);
+
+static int test_gbm_egl_gles(const char *drm_path, const char *expect_renderer)
 {
+    int rc = 0;
+    int have_renderer = 0;
+    char renderer_str[256] = "none";
     void *libgbm = dlopen("libgbm.so.1", RTLD_NOW | RTLD_LOCAL);
     void *libegl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
     void *libgles = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_LOCAL);
     if (!libgbm || !libegl || !libgles) {
         fprintf(stderr, "dlopen failed: gbm=%p egl=%p gles=%p\n", libgbm, libegl, libgles);
+        printf("gles_result=FAIL renderer=%s\n", renderer_str);
         return 1;
     }
 
@@ -139,6 +194,7 @@ static int test_gbm_egl_gles(const char *drm_path)
     int fd = open(drm_path, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         perror("open drm");
+        printf("gles_result=FAIL renderer=%s\n", renderer_str);
         return 2;
     }
 
@@ -146,6 +202,7 @@ static int test_gbm_egl_gles(const char *drm_path)
     if (!gbm) {
         fprintf(stderr, "gbm_create_device(%s) failed\n", drm_path);
         close(fd);
+        printf("gles_result=FAIL renderer=%s\n", renderer_str);
         return 3;
     }
     const char *backend = p_gbm_backend ? p_gbm_backend(gbm) : "unknown";
@@ -170,11 +227,8 @@ static int test_gbm_egl_gles(const char *drm_path)
     EGLint maj = 0, min = 0;
     if (dpy == EGL_NO_DISPLAY || !p_eglInitialize(dpy, &maj, &min)) {
         fprintf(stderr, "eglInitialize failed\n");
-        if (bo_fd >= 0) close(bo_fd);
-        if (bo) p_gbm_bo_destroy(bo);
-        p_gbm_device_destroy(gbm);
-        close(fd);
-        return 4;
+        rc = 4;
+        goto out_gbm;
     }
     printf("egl_version=%d.%d egl_vendor=%s\n", maj, min,
            p_eglQueryString(dpy, EGL_VENDOR));
@@ -193,7 +247,8 @@ static int test_gbm_egl_gles(const char *drm_path)
     EGLint ncfg = 0;
     if (!p_eglChooseConfig(dpy, cfg_attrs, &cfg, 1, &ncfg) || ncfg < 1) {
         fprintf(stderr, "eglChooseConfig failed\n");
-        return 5;
+        rc = 5;
+        goto out_egl;
     }
     const EGLint pb_attrs[] = { EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE };
     EGLSurface surf = p_eglCreatePbufferSurface(dpy, cfg, pb_attrs);
@@ -202,12 +257,21 @@ static int test_gbm_egl_gles(const char *drm_path)
     if (surf == EGL_NO_SURFACE || ctx == EGL_NO_CONTEXT ||
         !p_eglMakeCurrent(dpy, surf, surf, ctx)) {
         fprintf(stderr, "eglMakeCurrent failed\n");
-        return 6;
+        if (ctx != EGL_NO_CONTEXT) p_eglDestroyContext(dpy, ctx);
+        if (surf != EGL_NO_SURFACE) p_eglDestroySurface(dpy, surf);
+        rc = 6;
+        goto out_egl;
     }
 
+    const char *raw_renderer = (const char *)p_glGetString(GL_RENDERER);
+    const char *raw_version = (const char *)p_glGetString(GL_VERSION);
+    if (raw_renderer && raw_renderer[0] != '\0') {
+        snprintf(renderer_str, sizeof(renderer_str), "%s", raw_renderer);
+        have_renderer = 1;
+    }
     printf("gl_renderer=%s\ngl_version=%s\n",
-           (const char *)p_glGetString(GL_RENDERER),
-           (const char *)p_glGetString(GL_VERSION));
+           raw_renderer ? raw_renderer : "null",
+           raw_version ? raw_version : "null");
 
     p_glClearColor(0.25f, 0.50f, 0.75f, 1.0f);
     p_glClear(GL_COLOR_BUFFER_BIT);
@@ -236,17 +300,153 @@ static int test_gbm_egl_gles(const char *drm_path)
     p_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     p_eglDestroyContext(dpy, ctx);
     p_eglDestroySurface(dpy, surf);
+
+    if (!(px[0] >= 60 && px[0] <= 68 && px[1] >= 124 && px[1] <= 132 &&
+          px[2] >= 188 && px[2] <= 196)) {
+        rc = 7;
+    } else if (expect_renderer &&
+               (!have_renderer || strstr(renderer_str, expect_renderer) == NULL)) {
+        rc = 8;
+    }
+
+out_egl:
     p_eglTerminate(dpy);
+out_gbm:
     if (bo_fd >= 0) close(bo_fd);
     if (bo) p_gbm_bo_destroy(bo);
     p_gbm_device_destroy(gbm);
     close(fd);
-    return (px[0] >= 60 && px[0] <= 68 && px[1] >= 124 && px[1] <= 132 &&
-            px[2] >= 188 && px[2] <= 196) ? 0 : 7;
+    printf("gles_result=%s renderer=%s\n", (rc == 0) ? "PASS" : "FAIL", renderer_str);
+    return rc;
+}
+
+static int test_vulkan(const char *expect_renderer)
+{
+    void *libvk = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!libvk) {
+        fprintf(stderr, "dlopen(libvulkan.so.1) failed: %s\n", dlerror());
+        printf("vk_result=FAIL device=none\n");
+        return 1;
+    }
+
+    vkCreateInstance_fn p_vkCreateInstance = dlsym(libvk, "vkCreateInstance");
+    vkDestroyInstance_fn p_vkDestroyInstance = dlsym(libvk, "vkDestroyInstance");
+    vkEnumeratePhysicalDevices_fn p_vkEnumeratePhysicalDevices =
+        dlsym(libvk, "vkEnumeratePhysicalDevices");
+    vkGetPhysicalDeviceProperties_fn p_vkGetPhysicalDeviceProperties =
+        dlsym(libvk, "vkGetPhysicalDeviceProperties");
+    if (!p_vkCreateInstance || !p_vkDestroyInstance ||
+        !p_vkEnumeratePhysicalDevices || !p_vkGetPhysicalDeviceProperties) {
+        fprintf(stderr, "dlsym(libvulkan.so.1) missing core symbols\n");
+        printf("vk_result=FAIL device=none\n");
+        return 1;
+    }
+
+    VkApplicationInfo app;
+    memset(&app, 0, sizeof(app));
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "desktop_gl_vk_probe";
+    app.applicationVersion = 1;
+    app.apiVersion = VK_API_VERSION_1_0;
+
+    VkInstanceCreateInfo ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ci.pApplicationInfo = &app;
+
+    VkInstance inst = NULL;
+    VkResult vres = p_vkCreateInstance(&ci, NULL, &inst);
+    if (vres != VK_SUCCESS || !inst) {
+        fprintf(stderr, "vkCreateInstance failed: %d\n", (int)vres);
+        printf("vk_result=FAIL device=none\n");
+        return 1;
+    }
+
+    uint32_t dev_count = 0;
+    vres = p_vkEnumeratePhysicalDevices(inst, &dev_count, NULL);
+    if (vres != VK_SUCCESS || dev_count == 0) {
+        fprintf(stderr, "vkEnumeratePhysicalDevices count failed: res=%d count=%u\n",
+                (int)vres, dev_count);
+        p_vkDestroyInstance(inst, NULL);
+        printf("vk_result=FAIL device=none\n");
+        return 1;
+    }
+
+    VkPhysicalDevice devs[16];
+    uint32_t cap = dev_count > 16 ? 16 : dev_count;
+    vres = p_vkEnumeratePhysicalDevices(inst, &cap, devs);
+    if (vres != VK_SUCCESS && vres != 5 /* VK_INCOMPLETE */) {
+        fprintf(stderr, "vkEnumeratePhysicalDevices failed: %d\n", (int)vres);
+        p_vkDestroyInstance(inst, NULL);
+        printf("vk_result=FAIL device=none\n");
+        return 1;
+    }
+
+    char first_name[256] = "none";
+    char matched_name[256] = "";
+    int matched = 0;
+    for (uint32_t i = 0; i < cap; i++) {
+        VkPhysicalDevicePropertiesBuf props;
+        memset(&props, 0, sizeof(props));
+        p_vkGetPhysicalDeviceProperties(devs[i], &props);
+        props.deviceName[sizeof(props.deviceName) - 1] = '\0';
+        printf("vk_device[%u]=%s vendor=0x%04x device=0x%04x type=%u\n",
+               i, props.deviceName, props.vendorID, props.deviceID, props.deviceType);
+        if (i == 0 && props.deviceName[0] != '\0')
+            snprintf(first_name, sizeof(first_name), "%s", props.deviceName);
+        if (expect_renderer) {
+            if (!matched && strstr(props.deviceName, expect_renderer) != NULL) {
+                snprintf(matched_name, sizeof(matched_name), "%s", props.deviceName);
+                matched = 1;
+            }
+        } else if (!matched && props.deviceName[0] != '\0') {
+            snprintf(matched_name, sizeof(matched_name), "%s", props.deviceName);
+            matched = 1;
+        }
+    }
+
+    p_vkDestroyInstance(inst, NULL);
+    const char *reported = matched ? matched_name : first_name;
+    printf("vk_result=%s device=%s\n", matched ? "PASS" : "FAIL", reported);
+    return matched ? 0 : 1;
 }
 
 int main(int argc, char **argv)
 {
-    const char *drm_path = (argc > 1) ? argv[1] : "/dev/dri/renderD128";
-    return test_gbm_egl_gles(drm_path);
+    const char *drm_path = "/dev/dri/renderD128";
+    const char *expect_renderer = NULL;
+    int pos = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--expect-renderer") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "usage: %s [drm_render_node] [--expect-renderer <substring>]\n", argv[0]);
+                return 2;
+            }
+            expect_renderer = argv[++i];
+        } else if (strncmp(argv[i], "--expect-renderer=", 18) == 0) {
+            if (argv[i][18] == '\0') {
+                fprintf(stderr, "usage: %s [drm_render_node] [--expect-renderer <substring>]\n", argv[0]);
+                return 2;
+            }
+            expect_renderer = argv[i] + 18;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "unknown option: %s\n", argv[i]);
+            return 2;
+        } else if (pos == 0) {
+            drm_path = argv[i];
+            pos++;
+        } else {
+            fprintf(stderr, "unexpected argument: %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    int gles_rc = test_gbm_egl_gles(drm_path, expect_renderer);
+    int vk_rc = test_vulkan(expect_renderer);
+    if (gles_rc != 0)
+        return gles_rc;
+    if (expect_renderer && vk_rc != 0)
+        return 9;
+    return 0;
 }
