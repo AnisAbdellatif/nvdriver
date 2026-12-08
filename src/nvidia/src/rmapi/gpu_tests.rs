@@ -10606,6 +10606,24 @@ fn nvlink_no_kernel_nvlink_reply_is_limited_to_physical_gpu_and_580_layout() {
             subdevice_control_on(boot0, device_id, CMD_NVLINK_STATUS, std::vec![0; 27_704]);
         assert_eq!(st, 0);
         assert_eq!(word(&status, 0x00), 0x3f, "R620 status, boot0 {boot0:#x}");
+        let (st, status_595) =
+            subdevice_control_on(boot0, device_id, CMD_NVLINK_STATUS, std::vec![0; 13_864]);
+        assert_eq!(st, 0);
+        assert_eq!(
+            word(&status_595, 0x00),
+            0x3f,
+            "R595 status, boot0 {boot0:#x}"
+        );
+        assert_eq!(
+            status_595[0x20 + 208 + 4],
+            0,
+            "R595 link 0 nvlpwIdx gap zeroed"
+        );
+        assert_eq!(
+            status_595[0x20 + 216 + 4],
+            1,
+            "R595 link 1 phyType at +248+4"
+        );
     }
 }
 
