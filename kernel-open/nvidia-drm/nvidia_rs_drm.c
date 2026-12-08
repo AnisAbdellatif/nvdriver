@@ -2619,6 +2619,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	struct nv_rs_kms_head_commit commit;
 	unsigned long flags;
+	int commit_ok = 1;
 
 	if (nv_dev->kms_dev && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
@@ -2692,13 +2693,15 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					break;
 				usleep_range(1000, 2000);
 			}
-			if (rc != 0)
+			if (rc != 0) {
+				commit_ok = 0;
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
 						    commit.head, rc);
+			}
 		}
 	}
 
-	if (crtc_state && crtc_state->event) {
+	if (commit_ok && crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		if (drm_crtc_vblank_get(crtc) == 0)
 			drm_crtc_arm_vblank_event(crtc, crtc_state->event);

@@ -3322,7 +3322,17 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
-		(void)nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]);
+		{
+			u32 win_try;
+
+			for (win_try = 0; win_try < 3U; win_try++) {
+				if (nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]))
+					break;
+				usleep_range(1000, 2000);
+			}
+			if (win_try == 3U)
+				return -ETIMEDOUT;
+		}
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */
