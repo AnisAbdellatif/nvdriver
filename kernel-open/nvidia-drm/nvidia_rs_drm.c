@@ -394,10 +394,13 @@ struct nv_rs_drm_crtc {
 	struct nv_rs_kms_head_commit pending_commit;
 	struct drm_framebuffer *pending_primary_fb;
 	struct drm_framebuffer *pending_cursor_fb;
+	struct drm_framebuffer *inflight_primary_fb;
+	struct drm_framebuffer *inflight_cursor_fb;
 	struct drm_framebuffer *active_primary_fb;
 	struct drm_framebuffer *active_cursor_fb;
 	struct drm_pending_vblank_event *pending_event;
 	bool has_pending_commit;
+	bool win_update_in_flight;
 	u32 pending_retries;
 };
 
@@ -2609,6 +2612,19 @@ static void nv_rs_crtc_complete_event(struct drm_crtc *crtc,
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 }
 
+static void nv_rs_crtc_clear_inflight_locked(struct nv_rs_drm_crtc *nv_crtc)
+{
+	if (nv_crtc->inflight_primary_fb) {
+		drm_framebuffer_put(nv_crtc->inflight_primary_fb);
+		nv_crtc->inflight_primary_fb = NULL;
+	}
+	if (nv_crtc->inflight_cursor_fb) {
+		drm_framebuffer_put(nv_crtc->inflight_cursor_fb);
+		nv_crtc->inflight_cursor_fb = NULL;
+	}
+	nv_crtc->win_update_in_flight = false;
+}
+
 static void nv_rs_crtc_swap_active_fbs_locked(struct nv_rs_drm_crtc *nv_crtc,
 					      struct drm_framebuffer *new_primary,
 					      struct drm_framebuffer *new_cursor)
@@ -2669,11 +2685,14 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 		nv_rs_crtc_swap_active_fbs_locked(nv_crtc,
 						  nv_crtc->pending_primary_fb,
 						  nv_crtc->pending_cursor_fb);
+		nv_rs_crtc_clear_inflight_locked(nv_crtc);
 		nv_rs_crtc_clear_pending_locked(nv_crtc, false);
 		mutex_unlock(&nv_crtc->pending_lock);
 		nv_rs_crtc_complete_event(crtc, ev);
 		return;
 	}
+	if (rc == -ETIMEDOUT)
+		nv_crtc->win_update_in_flight = true;
 	if ((rc == -EBUSY || rc == -ETIMEDOUT) && nv_crtc->pending_retries < 20U) {
 		nv_crtc->pending_retries++;
 		mutex_unlock(&nv_crtc->pending_lock);
@@ -2693,6 +2712,7 @@ static void nv_rs_crtc_destroy(struct drm_crtc *crtc)
 	cancel_delayed_work_sync(&nv_crtc->flip_retry_work);
 	mutex_lock(&nv_crtc->pending_lock);
 	nv_rs_crtc_clear_pending_locked(nv_crtc, true);
+	nv_rs_crtc_clear_inflight_locked(nv_crtc);
 	nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);
 	mutex_unlock(&nv_crtc->pending_lock);
 	drm_crtc_cleanup(crtc);
@@ -2708,6 +2728,16 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	(void)state;
 	cancel_delayed_work_sync(&nv_crtc->flip_retry_work);
 	mutex_lock(&nv_crtc->pending_lock);
+	if (nv_crtc->win_update_in_flight) {
+		if (!nv_crtc->inflight_primary_fb && nv_crtc->pending_primary_fb) {
+			nv_crtc->inflight_primary_fb = nv_crtc->pending_primary_fb;
+			nv_crtc->pending_primary_fb = NULL;
+		}
+		if (!nv_crtc->inflight_cursor_fb && nv_crtc->pending_cursor_fb) {
+			nv_crtc->inflight_cursor_fb = nv_crtc->pending_cursor_fb;
+			nv_crtc->pending_cursor_fb = NULL;
+		}
+	}
 	nv_rs_crtc_clear_pending_locked(nv_crtc, true);
 	mutex_unlock(&nv_crtc->pending_lock);
 	/* Detach scanout window and wait for Core UPDATE completion before
@@ -2726,6 +2756,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 		}
 		if (rc == 0) {
 			mutex_lock(&nv_crtc->pending_lock);
+			nv_rs_crtc_clear_inflight_locked(nv_crtc);
 			nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);
 			mutex_unlock(&nv_crtc->pending_lock);
 		} else {
@@ -2747,6 +2778,16 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 
 	cancel_delayed_work_sync(&nv_crtc->flip_retry_work);
 	mutex_lock(&nv_crtc->pending_lock);
+	if (nv_crtc->win_update_in_flight) {
+		if (!nv_crtc->inflight_primary_fb && nv_crtc->pending_primary_fb) {
+			nv_crtc->inflight_primary_fb = nv_crtc->pending_primary_fb;
+			nv_crtc->pending_primary_fb = NULL;
+		}
+		if (!nv_crtc->inflight_cursor_fb && nv_crtc->pending_cursor_fb) {
+			nv_crtc->inflight_cursor_fb = nv_crtc->pending_cursor_fb;
+			nv_crtc->pending_cursor_fb = NULL;
+		}
+	}
 	nv_rs_crtc_clear_pending_locked(nv_crtc, true);
 	mutex_unlock(&nv_crtc->pending_lock);
 
@@ -2828,12 +2869,15 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					nv_crtc,
 					(ps && ps->fb) ? ps->fb : NULL,
 					(cs && cs->fb && cs->visible) ? cs->fb : NULL);
+				nv_rs_crtc_clear_inflight_locked(nv_crtc);
 				mutex_unlock(&nv_crtc->pending_lock);
 			} else {
 				commit_ok = 0;
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d); deferring\n",
 						    commit.head, rc);
 				mutex_lock(&nv_crtc->pending_lock);
+				if (rc == -ETIMEDOUT)
+					nv_crtc->win_update_in_flight = true;
 				nv_crtc->pending_commit = commit;
 				if (ps && ps->fb) {
 					drm_framebuffer_get(ps->fb);
@@ -3392,9 +3436,39 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 	if (!nv_dev)
 		return;
 	if (nv_dev->dev) {
+		u32 i;
+
 		drm_dev_unplug(nv_dev->dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(nv_dev->dev);
+		/* Quiesce any head whose disable failed during shutdown and release
+		 * CRTC-held FB refs so GEM -> drm_device refcount reaches zero. */
+		for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+			struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+			bool need_quiesce;
+
+			cancel_delayed_work_sync(&nv_crtc->flip_retry_work);
+			mutex_lock(&nv_crtc->pending_lock);
+			need_quiesce = nv_crtc->active_primary_fb ||
+				       nv_crtc->active_cursor_fb ||
+				       nv_crtc->inflight_primary_fb ||
+				       nv_crtc->inflight_cursor_fb ||
+				       nv_crtc->win_update_in_flight;
+			nv_rs_crtc_clear_pending_locked(nv_crtc, true);
+			mutex_unlock(&nv_crtc->pending_lock);
+			if (need_quiesce && nv_dev->kms_dev) {
+				struct nv_rs_kms_head_commit commit;
+
+				memset(&commit, 0, sizeof(commit));
+				commit.head = nv_crtc->head;
+				commit.enable = 0;
+				(void)nv_kms.commit_head(nv_dev->kms_dev, &commit);
+			}
+			mutex_lock(&nv_crtc->pending_lock);
+			nv_rs_crtc_clear_inflight_locked(nv_crtc);
+			nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);
+			mutex_unlock(&nv_crtc->pending_lock);
+		}
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
 		 * runs in nv_rs_drm_release() once the last DRM reference is dropped. */
 		drm_dev_put(nv_dev->dev);

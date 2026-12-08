@@ -656,6 +656,7 @@ struct nv_rs_kms_head_state {
 	struct nv_rs_kms_mode_timings mode;
 	/* Last programmed hardware display state so page flips skip full modeset/link training. */
 	bool hw_active;
+	bool hw_disable_pending;
 	u32  hw_dpy_id;
 	u32  hw_sor;
 	u32  hw_sor_proto;
@@ -2968,7 +2969,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					hbase + NVDISP_HEAD_SET_CONTEXT_DMA_CRC, 0U);
 		}
-		if (hs->hw_active) {
+		if (hs->hw_active || hs->hw_disable_pending) {
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					NVDISP_CORE_SOR_SET_CTRL_BASE + hs->hw_sor * 0x20U,
 					(hs->hw_sor_proto & 0xfU) << 8);
@@ -2981,16 +2982,22 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		/* Ensure the window detach + Core UPDATE completes before disable returns
 		 * so DRM does not signal completion while scanout is still active. */
 		idle_ok = nvdisp_pb_wait_idle(core_ctrl, dev->core_put) && kms_wait_core_idle_gsp(dev);
+		if (!idle_ok) {
+			hs->hw_active = false;
+			hs->hw_disable_pending = true;
+			return -EBUSY;
+		}
 		if (prev_dpy != 0)
 			kms_set_monitor_power_gsp(dev, prev_dpy, false);
 		hs->hw_active = false;
+		hs->hw_disable_pending = false;
 		hs->hw_dpy_id = 0;
 		hs->hw_cursor_handle_id = 0;
 		hs->hw_cursor_w = 0;
 		hs->hw_fb_format = 0;
 		hs->hw_fb_width = 0;
 		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
-		return idle_ok ? 0 : -EBUSY;
+		return 0;
 	}
 
 	cur_handle_id = commit->cursor_mem ? commit->cursor_mem->handle_id : 0ULL;
@@ -3207,12 +3214,17 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put) ||
 		    !kms_wait_core_idle_gsp(dev)) {
 			hs->hw_active = false;
+			hs->hw_disable_pending = true;
+			hs->hw_dpy_id = commit->dpy_id;
+			hs->hw_sor = sor;
+			hs->hw_sor_proto = sor_proto;
 			return -EBUSY;
 		}
 		if (commit->connector_type == NV_RS_KMS_CONN_HDMI)
 			kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
 
 		hs->hw_active = true;
+		hs->hw_disable_pending = false;
 		hs->hw_dpy_id = commit->dpy_id;
 		hs->hw_sor = sor;
 		hs->hw_sor_proto = sor_proto;
