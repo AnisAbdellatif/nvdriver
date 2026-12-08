@@ -3475,15 +3475,28 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 					need_force_quiesce = true;
 			}
 		}
-		if (need_force_quiesce && nv_dev->kms_dev && nv_kms.quiesce_scanout)
-			nv_kms.quiesce_scanout(nv_dev->kms_dev);
-		for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
-			struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+		if (need_force_quiesce && nv_dev->kms_dev && nv_kms.quiesce_scanout) {
+			int tries;
 
-			mutex_lock(&nv_crtc->pending_lock);
-			nv_rs_crtc_clear_inflight_locked(nv_crtc);
-			nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);
-			mutex_unlock(&nv_crtc->pending_lock);
+			for (tries = 0; tries < 20; tries++) {
+				if (nv_kms.quiesce_scanout(nv_dev->kms_dev) == 0) {
+					need_force_quiesce = false;
+					break;
+				}
+				usleep_range(5000, 10000);
+			}
+		}
+		if (!need_force_quiesce) {
+			for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+				struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+
+				mutex_lock(&nv_crtc->pending_lock);
+				nv_rs_crtc_clear_inflight_locked(nv_crtc);
+				nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);
+				mutex_unlock(&nv_crtc->pending_lock);
+			}
+		} else {
+			pr_err("nvidia_rs_drm: scanout quiesce failed during teardown; retaining active FB references\n");
 		}
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
 		 * runs in nv_rs_drm_release() once the last DRM reference is dropped. */

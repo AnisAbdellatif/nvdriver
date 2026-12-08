@@ -715,10 +715,13 @@ static DEFINE_MUTEX(nv_rs_modeset_owner_lock);
 static DECLARE_RWSEM(nv_rs_drm_lifecycle_rwsem);
 static DECLARE_RWSEM(nv_rs_drm_cbs_rwsem);
 static LIST_HEAD(nv_rs_kms_devices);
+static LIST_HEAD(nv_rs_kms_pending_roots);
 static atomic64_t nv_rs_kms_handle_gen = ATOMIC64_INIT(1);
 static struct nv_rs_kms_drm_callbacks nv_rs_drm_cbs;
 static bool nv_rs_drm_cbs_set;
 static struct workqueue_struct *nv_rs_kms_wq;
+static void kms_root_retry_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_kms_root_retry_work, kms_root_retry_fn);
 
 /* ---- Low-level RM kernel op helpers ---- */
 
@@ -1519,7 +1522,16 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
 		dev->rm_open = false;
 	}
-	kfree(dev);
+	if (dev->h_client == 0) {
+		kfree(dev);
+	} else {
+		mutex_lock(&nv_rs_kms_lock);
+		list_add_tail(&dev->link, &nv_rs_kms_pending_roots);
+		if (nv_rs_kms_wq)
+			queue_delayed_work(nv_rs_kms_wq, &nv_rs_kms_root_retry_work,
+					   msecs_to_jiffies(100));
+		mutex_unlock(&nv_rs_kms_lock);
+	}
 }
 
 static int kms_get_gpu_caps(struct nv_rs_kms_device *dev,
@@ -3407,22 +3419,59 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	return ret;
 }
 
-static void kms_quiesce_scanout(struct nv_rs_kms_device *dev)
+static void kms_retry_pending_roots_locked(bool force_free)
+{
+	struct nv_rs_kms_device *dev, *tmp;
+
+	list_for_each_entry_safe(dev, tmp, &nv_rs_kms_pending_roots, link) {
+		if (dev->h_client == 0 ||
+		    kms_rm_free(dev->h_client, 0, dev->h_client) == 0U) {
+			dev->h_client = 0;
+			list_del_init(&dev->link);
+			kfree(dev);
+		} else if (force_free) {
+			pr_warn("nvidia_rs_modeset: dropping unfreed RM root 0x%x on exit\n",
+				dev->h_client);
+			list_del_init(&dev->link);
+			kfree(dev);
+		}
+	}
+}
+
+static void kms_root_retry_fn(struct work_struct *work)
+{
+	(void)work;
+	mutex_lock(&nv_rs_kms_lock);
+	kms_retry_pending_roots_locked(false);
+	if (!list_empty(&nv_rs_kms_pending_roots) && nv_rs_kms_wq)
+		queue_delayed_work(nv_rs_kms_wq, &nv_rs_kms_root_retry_work,
+				   msecs_to_jiffies(100));
+	mutex_unlock(&nv_rs_kms_lock);
+}
+
+static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 {
 	u32 i;
+	int ret = 0;
 
 	if (!dev)
-		return;
+		return 0;
 	mutex_lock(&nv_rs_kms_lock);
-	if (dev->h_client != 0 &&
-	    kms_rm_free(dev->h_client, 0, dev->h_client) == 0U)
-		dev->h_client = 0;
-	dev->hw_channels_ready = false;
-	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-		dev->heads[i].hw_active = false;
-		dev->heads[i].hw_disable_pending = false;
+	if (dev->h_client != 0) {
+		if (kms_rm_free(dev->h_client, 0, dev->h_client) == 0U)
+			dev->h_client = 0;
+		else
+			ret = -EBUSY;
+	}
+	if (ret == 0) {
+		dev->hw_channels_ready = false;
+		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+			dev->heads[i].hw_active = false;
+			dev->heads[i].hw_disable_pending = false;
+		}
 	}
 	mutex_unlock(&nv_rs_kms_lock);
+	return ret;
 }
 
 static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
@@ -8086,6 +8135,10 @@ static void __exit nv_rs_modeset_exit(void)
 		nv_rs_modeset_compat_registered = false;
 	}
 	misc_deregister(&nv_rs_modeset_misc);
+	cancel_delayed_work_sync(&nv_rs_kms_root_retry_work);
+	mutex_lock(&nv_rs_kms_lock);
+	kms_retry_pending_roots_locked(true);
+	mutex_unlock(&nv_rs_kms_lock);
 	if (nv_rs_kms_wq) {
 		destroy_workqueue(nv_rs_kms_wq);
 		nv_rs_kms_wq = NULL;
