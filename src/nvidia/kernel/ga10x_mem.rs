@@ -1475,7 +1475,7 @@ impl Ga10xMem {
     }
 
     /// Variant of [`Self::map4k_range_sysmem`] programming explicit MMU v2 `read_only` (bit 6)
-    /// and `volatile` (bit 3) PTE attributes.
+    /// and `volatile` (bit 3) PTE attributes with coherent (`SYS_COH`) aperture.
     #[allow(dead_code)]
     #[inline(never)]
     pub fn map4k_range_sysmem_flags(
@@ -1487,12 +1487,14 @@ impl Ga10xMem {
         read_only: bool,
         volatile: bool,
     ) -> Result<(), i32> {
-        self.map4k_range_sysmem_flags_tracked(root, va, dmas, kind, read_only, volatile)
+        self.map4k_range_sysmem_flags_tracked(root, va, dmas, kind, read_only, volatile, true)
             .map_err(|(e, _)| e)
     }
 
-    /// Like [`Self::map4k_range_sysmem_flags`], returning `Err((errno, written_pages))` on failure
-    /// where `written_pages` is the exact count of pages whose PTEs were written before the error.
+    /// Like [`Self::map4k_range_sysmem_flags`], with explicit `coherent` aperture selection
+    /// (`SYS_COH = 2` vs `SYS_NONCOH = 3`, matching 580.95.05 `virt_mem_allocator_gm107.c:1343`)
+    /// and returning `Err((errno, written_pages))` on failure where `written_pages` is the exact
+    /// count of pages whose PTEs were written before the error.
     #[inline(never)]
     pub fn map4k_range_sysmem_flags_tracked(
         &mut self,
@@ -1502,14 +1504,17 @@ impl Ga10xMem {
         kind: u8,
         read_only: bool,
         volatile: bool,
+        coherent: bool,
     ) -> Result<(), (i32, u64)> {
+        // `SYS_COH` 2, `SYS_NONCOH` 3, at bits 2:1 in both PTE versions (`NV_MMU_VER{2,3}_PTE_APERTURE`)
+        let aperture = if coherent { 2u64 } else { 3u64 };
         if self.v3 {
             return fw::v3_set_4k(self, root, va, dmas.len() as u64, true, |i, _| {
-                fw::v3_range_pte(dmas[i as usize], true, kind, read_only, volatile)
+                fw::v3_range_pte(dmas[i as usize], true, kind, read_only, volatile) | aperture << 1
             })
             .map_err(|done| (ENOMEM, done));
         }
-        let mut flags = 1u64 | (2 << 1) | (u64::from(kind) << 56);
+        let mut flags = 1u64 | (aperture << 1) | (u64::from(kind) << 56);
         if volatile {
             flags |= 1 << 3;
         }

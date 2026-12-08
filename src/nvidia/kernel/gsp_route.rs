@@ -4031,6 +4031,7 @@ fn map_dma_ga10x(
         }
         nv_rs_core::rmapi::memory::Backing::System {
             pages,
+            cache,
             gpu_cacheable,
             shared,
             pte_kind,
@@ -4056,8 +4057,10 @@ fn map_dma_ga10x(
                 let _ = g.mem.flush_l2_sysmem();
             }
             // shared pages and a GPU's RUSD buffer (written by GSP-RM, read by every 0xde object) map read-only
-            let eff_ro =
-                read_only || shared || access_ro || node.classes.rusd.is_buffer(mem.gpu, pages);
+            let is_rusd = node.classes.rusd.is_buffer(mem.gpu, pages);
+            let eff_ro = read_only || shared || access_ro || is_rusd;
+            let coherent =
+                nv_rs_core::rmapi::memory::resolve_sysmem_coherent(flags, cache, shared, is_rusd);
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());
@@ -4083,6 +4086,7 @@ fn map_dma_ga10x(
                     kind,
                     eff_ro,
                     volatile,
+                    coherent,
                 ) {
                     written_pages = mapped_pages.saturating_add(partial);
                     r = Err(ST_NO_MEMORY);
@@ -4138,6 +4142,7 @@ fn map_dma_ga10x(
                     kind,
                     read_only || access_ro,
                     volatile,
+                    true,
                 ) {
                     written_pages = mapped_pages.saturating_add(partial);
                     r = Err(ST_NO_MEMORY);
