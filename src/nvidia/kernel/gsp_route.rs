@@ -1991,9 +1991,13 @@ pub(crate) fn pre(
         wr(top, 28, ST_INVALID_STATE);
         return Some(0);
     }
-    // Hardware PMGR power policy/monitor controls (0x2080_a610..=0x2080_a61f) must never fall back
+    // Hardware PMGR power policy/monitor controls (0x2080_a610..=0x2080_a61f, excluding
+    // 0x2080_a613 which can use CPU-RM's recorded live-power responder) must never fall back
     // from GSP-RM's NOT_SUPPORTED to CPU-RM's hardcoded GV100 300 W defaults.
-    if matches!(r, Ok((ST_NOT_SUPPORTED, _))) && (0x2080_a610..=0x2080_a61f).contains(&cmd) {
+    if matches!(r, Ok((ST_NOT_SUPPORTED, _)))
+        && (0x2080_a610..=0x2080_a61f).contains(&cmd)
+        && cmd != 0x2080_a613
+    {
         wr(top, 28, ST_NOT_SUPPORTED);
         return Some(0);
     }
