@@ -3543,7 +3543,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_COMP_CTRL, 0x00000000U);
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-					NVDISP_WIN_SET_ILUT_CONTROL, 0x00040501U);
+					NVDISP_WIN_SET_ILUT_CONTROL, 0x00040508U);
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_CTX_DMA_ILUT,
 					dev->identity_lut_ctxdma);
