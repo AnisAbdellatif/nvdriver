@@ -376,10 +376,11 @@ impl OsMemory for KernelOs {
     /// Flushes dirty L2 lines and invalidates L2 sysmem lines on GA10x+ GSP GPUs
     /// (`memdescFree` -> `kmemsysCacheOp_GM200(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE)`),
     /// and updates the C counter.
-    fn flush_gpu_cache(&mut self, gpu: u32) {
-        crate::ga10x::flush_l2_sysmem(gpu);
+    fn flush_gpu_cache(&mut self, gpu: u32) -> bool {
+        let ok = crate::ga10x::flush_l2_sysmem(gpu);
         // SAFETY: no arguments; node mutex held.
-        unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
+        unsafe { nv_rs_rmapi_os_flush_gpu_cache() };
+        ok
     }
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.

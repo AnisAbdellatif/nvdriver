@@ -6729,6 +6729,18 @@ u32 nv_rs_rmapi_os_user_map(u64 token, u64 page_index, u32 page_offset, u64 *add
     return rc;
 }
 
+bool nv_rs_rmapi_os_pages_kernel_uc(u64 token)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    bool uc;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    uc = alloc && alloc->kernel_uc;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return uc;
+}
+
 /* os_match_mmap_offset: the page of the allocation at this physical address. */
 u32 nv_rs_rmapi_os_match_offset(u64 token, u64 address, u64 *page_index)
 {

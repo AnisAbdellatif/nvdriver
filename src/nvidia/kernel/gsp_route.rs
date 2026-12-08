@@ -36,6 +36,7 @@ unsafe extern "C" {
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_pages_kernel_uc(token: u64) -> bool;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rusd_schedule(ms: u32);
     fn nv_rs_rmapi_os_page_dma_batch(
@@ -3418,16 +3419,21 @@ fn map_dma_ga10x(
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
             let kind = gpu_pte_kind(g, kind);
-            if !volatile {
+            if !volatile && g.mem.flush_l2_sysmem().is_err() {
                 // `virt_mem_allocator_gm107.c:2410` + `kmemsysNeedInvalidateGpuCacheOnMap_GV100`
                 // (NVIDIA Bug 3342220): evict stale GPU L2 sysmem lines before installing VOL=0 PTEs.
-                let _ = g.mem.flush_l2_sysmem();
+                return Err((ST_TIMEOUT, 0, true));
             }
             // shared pages and a GPU's RUSD buffer (written by GSP-RM, read by every 0xde object) map read-only
             let is_rusd = node.classes.rusd.is_buffer(mem.gpu, pages);
             let eff_ro = read_only || shared || is_rusd;
+            let eff_cache = if unsafe { nv_rs_rmapi_os_pages_kernel_uc(pages) } {
+                cache
+            } else {
+                0
+            };
             let coherent =
-                nv_rs_core::rmapi::memory::resolve_sysmem_coherent(flags, cache, shared, is_rusd);
+                nv_rs_core::rmapi::memory::resolve_sysmem_coherent(flags, eff_cache, shared, is_rusd);
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());
@@ -3479,10 +3485,10 @@ fn map_dma_ga10x(
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
             let kind = gpu_pte_kind(g, kind);
-            if !volatile {
+            if !volatile && g.mem.flush_l2_sysmem().is_err() {
                 // `virt_mem_allocator_gm107.c:2410` + `kmemsysNeedInvalidateGpuCacheOnMap_GV100`
                 // (NVIDIA Bug 3342220): evict stale GPU L2 sysmem lines before installing VOL=0 PTEs.
-                let _ = g.mem.flush_l2_sysmem();
+                return Err((ST_TIMEOUT, 0, true));
             }
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();

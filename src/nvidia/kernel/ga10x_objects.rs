@@ -2070,7 +2070,16 @@ pub(crate) fn media_object_alloc(
                 }
                 off += 0x1000;
             }
-            let _ = g.mem.fb_flush();
+            if let Err(err) = g.mem.fb_flush() {
+                let mut u = 0u64;
+                while u < sz {
+                    g.mem.unmap4k(vas_root, va + u);
+                    u += 0x1000;
+                }
+                let _ = g.mem.tlb_invalidate_downgrade(vas_root);
+                g.mem.free(pa, sz);
+                return Err(err);
+            }
             let _ = g.mem.tlb_invalidate(vas_root);
             fw::wr64(p, 0x18, va).map_err(e)?;
             fw::wr32(p, 0x28, 0).map_err(e)?;
