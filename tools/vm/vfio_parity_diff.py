@@ -326,9 +326,20 @@ def compare_artifacts(
         elif r_st == "FAIL":
             check_regressions.append({"check": chk, "stock": s_st, "rust": r_st})
 
-    both_tagged = any("@" in k for k in stock_hwmon) and any("@" in k for k in rust_hwmon)
-    stock_metrics = extract_telemetry_metrics(stock_smi, stock_hwmon, stock_report, stock_log, prefix_gpu_id=both_tagged)
-    rust_metrics = extract_telemetry_metrics(rust_smi, rust_hwmon, rust_report, rust_log, prefix_gpu_id=both_tagged)
+    if stock_hwmon and rust_hwmon:
+        s_tagged = any("@" in k for k in stock_hwmon)
+        r_tagged = any("@" in k for k in rust_hwmon)
+        if s_tagged and r_tagged:
+            s_prefix: bool | None = True
+            r_prefix: bool | None = True
+        else:
+            s_prefix = None if len(stock_hwmon) > 1 else False
+            r_prefix = None if len(rust_hwmon) > 1 else False
+    else:
+        s_prefix = None
+        r_prefix = None
+    stock_metrics = extract_telemetry_metrics(stock_smi, stock_hwmon, stock_report, stock_log, prefix_gpu_id=s_prefix)
+    rust_metrics = extract_telemetry_metrics(rust_smi, rust_hwmon, rust_report, rust_log, prefix_gpu_id=r_prefix)
 
     passed = (
         bool(stock_report.get("passed"))
