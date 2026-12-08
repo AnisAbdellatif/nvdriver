@@ -180,6 +180,7 @@ def extract_telemetry_metrics(smi: dict[str, Any], hwmon: dict[str, dict[str, st
         "total_vram_mib": _parse_num_unit(fb.get("total")),
         "power_draw_w": _parse_num_unit(pwr.get("power_draw") or pwr.get("average_power_draw")),
         "hwmon_channels": sorted(nv_hwmon.keys()),
+        "hwmon_values": {k: nv_hwmon[k] for k in sorted(nv_hwmon.keys())},
         "hwmon_channel_count": len(nv_hwmon),
         "workload_counts": summary["counts"],
     }
@@ -345,6 +346,17 @@ def compare_artifacts(
         "hwmon_diff": {
             "stock_channels": stock_metrics["hwmon_channels"],
             "rust_channels": rust_metrics["hwmon_channels"],
+            "stock_values": stock_metrics["hwmon_values"],
+            "rust_values": rust_metrics["hwmon_values"],
+            "value_diffs": [
+                {
+                    "channel": ch,
+                    "stock": stock_metrics["hwmon_values"][ch],
+                    "rust": rust_metrics["hwmon_values"][ch],
+                }
+                for ch in sorted(set(stock_metrics["hwmon_values"]) & set(rust_metrics["hwmon_values"]))
+                if stock_metrics["hwmon_values"][ch] != rust_metrics["hwmon_values"][ch]
+            ],
             "missing_in_rust": sorted(set(stock_metrics["hwmon_channels"]) - set(rust_metrics["hwmon_channels"])),
             "extra_in_rust": sorted(set(rust_metrics["hwmon_channels"]) - set(stock_metrics["hwmon_channels"])),
         },
@@ -427,16 +439,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-o", "--output", default=None, help="Output JSON report path")
     args = ap.parse_args(argv)
 
-    bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
-    tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
-    out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    bdfs = list(args.bdf) if args.bdf else ["0000:b3:00.0"]
 
     if args.compare_only:
         if not (args.stock_report and args.rust_report):
             ap.error("--compare-only requires --stock-report and --rust-report")
         s_rep = json.loads(Path(args.stock_report).read_text())
         r_rep = json.loads(Path(args.rust_report).read_text())
+        if not args.bdf:
+            captured_bdfs = r_rep.get("bdfs") or s_rep.get("bdfs")
+            if isinstance(captured_bdfs, list) and captured_bdfs:
+                bdfs = [str(b) for b in captured_bdfs]
         s_log_path = Path(args.stock_log or s_rep.get("log", ""))
         r_log_path = Path(args.rust_log or r_rep.get("log", ""))
         for log_path in (s_log_path, r_log_path):
@@ -444,7 +457,13 @@ def main(argv: list[str] | None = None) -> int:
                 ap.error(f"guest log not found: {log_path} (pass --stock-log/--rust-log)")
         s_log = s_log_path.read_text(errors="replace")
         r_log = r_log_path.read_text(errors="replace")
+        tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
+        out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
     else:
+        tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
+        out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         workload_cmd = args.cmd or resolve_default_workload_cmd()
         probe_cmd = build_guest_probe_command(workload_cmd)
         s_rep_path = ROOT / f"reports/vfio-guest-{tag}-stock.json"
