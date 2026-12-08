@@ -28,7 +28,7 @@ SMI_XML_END = "NV_PARITY_SMI_XML_END"
 HWMON_START = "NV_PARITY_HWMON_START"
 HWMON_END = "NV_PARITY_HWMON_END"
 
-GSP_UP_RE = re.compile(r"ga10x:\s*GSP-RM up:.*?result\s+(\d+)\s+")
+GSP_UP_RE = re.compile(r"ga10x:\s*GSP-RM up:.*?result\s+([0-9a-fA-F]+)\s+")
 PARITY_LINE_RE = re.compile(r"^\s*(PASS|FAIL|SKIP)\s+([A-Za-z0-9_.:-]+)(?:\s+(.*))?$")
 
 VOLATILE_SMI_FIELDS = {
@@ -146,7 +146,7 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
         if m:
             checks[m.group(2)] = {"status": m.group(1), "detail": (m.group(3) or "").strip()}
     gsp_match = GSP_UP_RE.search(log_text)
-    gsp_init_ms = int(gsp_match.group(1)) if gsp_match else None
+    gsp_init_ms = int(gsp_match.group(1), 16) if gsp_match else None
     return {
         "suite_json": suite_json,
         "checks": checks,
@@ -248,7 +248,7 @@ def build_guest_probe_command(workload_cmd: str) -> str:
         'nvidia-smi -q -x 2>/dev/null || true; '
         f'echo "{SMI_XML_END}"'
     )
-    return f"{workload_cmd}; WL_RC=$?; {smi_probe}; {hwmon_probe}; exit $WL_RC"
+    return f"( {workload_cmd}; WL_RC=$?; {smi_probe}; {hwmon_probe}; exit $WL_RC )"
 
 
 def resolve_default_workload_cmd() -> str:

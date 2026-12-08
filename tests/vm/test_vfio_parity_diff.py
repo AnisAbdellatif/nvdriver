@@ -57,7 +57,7 @@ class VfioParityDiffTests(unittest.TestCase):
             vdiff.HWMON_END,
         ])
         rust_log = "\n".join([
-            "ga10x: GSP-RM up: ms after booter-load, result 42 0 0 0",
+            "ga10x: GSP-RM up: ms after booter-load, result 2a 0 0 0",
             "PASS nvml_identity RTX 4060",
             "PASS cuda_vec_add ok",
             vdiff.SMI_XML_START,
