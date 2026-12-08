@@ -129,6 +129,7 @@ typedef void (*PFN_vkVoidFunction)(void);
 
 #define VK_SUCCESS 0
 #define VK_INCOMPLETE 5
+#define VK_ERROR_DEVICE_LOST (-4)
 #define VK_WHOLE_SIZE (~0ULL)
 #define VK_QUEUE_FAMILY_IGNORED (~0U)
 #define VK_SUBPASS_EXTERNAL (~0U)
