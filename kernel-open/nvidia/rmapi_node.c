@@ -7857,6 +7857,7 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     struct nv_rs_rmapi_gpu_node *node;
     struct nv_rs_rmapi_file *context;
     struct nv_rs_gpu_owner *owner = NULL;
+    u64 open_gen = 0;
     int result;
     if (gpu < 0 || gpu >= NV_RS_RMAPI_MAX_GPUS)
         return -ENODEV;
@@ -7865,7 +7866,13 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     if (!context)
         return -ENOMEM;
     mutex_lock(&nv_rs_rmapi_lock);
-    if (node->live && node->owner) {
+    if (!node->live || (!node->owner && !node->is_platform)) {
+        mutex_unlock(&nv_rs_rmapi_lock);
+        kfree(context);
+        return -ENODEV;
+    }
+    open_gen = node->generation;
+    if (node->owner) {
         owner = node->owner;
         atomic_inc(&node->runtime_start_users);
         context->pm_dev = nv_rs_rmapi_pm_device(node);
@@ -7893,7 +7900,10 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
             wake_up_all(&nv_rs_rmapi_owner_wq);
     }
     mutex_lock(&nv_rs_rmapi_lock);
-    result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, gpu) : -ENODEV;
+    if (node->live && node->generation == open_gen && node->owner == owner)
+        result = nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, gpu);
+    else
+        result = -ENODEV;
     context->generation = node->generation;
     if (!result)
         nv_rs_rmapi_read_attach_registers(node, gpu);
