@@ -293,6 +293,22 @@ impl Ga10xMem {
         Err(ETIMEDOUT)
     }
 
+    /// Writes back dirty GPU L2 lines and invalidates clean L2 sysmem lines on Turing/Ampere/Ada
+    /// (`kmemsysCacheOp_GM200` + `kmemsysWriteL2SysmemInvalidateReg_TU102`).
+    #[inline(never)]
+    pub fn flush_l2_sysmem(&self) -> Result<(), i32> {
+        if self.v3 {
+            return self.fb_flush();
+        }
+        fw::flush_l2_sysmem_tu102(
+            200_000,
+            ETIMEDOUT,
+            || self.fb_flush(),
+            |reg, val| self.regs.wr(reg, val),
+            |reg| self.regs.rd(reg),
+        )
+    }
+
     pub fn rd64(&self, fb: u64) -> u64 {
         if (fb & 7) == 0 {
             if let Some(rel) = self.pt_wc_off(fb, 8) {
@@ -569,13 +585,25 @@ impl Ga10xMem {
         }
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB).
+    /// TLB invalidate of `pdb` (0 = every PDB) for PTE upgrades.
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
-        let command = if pdb == 0 {
-            VfTlbInvalidate::AllPdbs
-        } else {
-            VfTlbInvalidate::VideoPdb(pdb)
+        self.tlb_invalidate_inner(pdb, false)
+    }
+
+    /// TLB invalidate of `pdb` (0 = every PDB) for PTE downgrades/unmaps/teardown, setting
+    /// `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` (`kgmmuSetTlbInvalidateMembarWarParameters_TU102`).
+    #[inline(never)]
+    pub fn tlb_invalidate_downgrade(&self, pdb: u64) -> Result<(), i32> {
+        self.tlb_invalidate_inner(pdb, true)
+    }
+
+    fn tlb_invalidate_inner(&self, pdb: u64, downgrade: bool) -> Result<(), i32> {
+        let command = match (pdb == 0, downgrade) {
+            (true, false) => fw::VfTlbInvalidate::AllPdbs,
+            (false, false) => fw::VfTlbInvalidate::VideoPdb(pdb),
+            (true, true) => fw::VfTlbInvalidate::AllPdbsDowngrade,
+            (false, true) => fw::VfTlbInvalidate::VideoPdbDowngrade(pdb),
         };
         command.issue(
             || self.invalidate_wait(),

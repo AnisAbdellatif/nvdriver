@@ -373,9 +373,11 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// Counts the request and touches nothing. The original writes 1 to BAR0 0x70000,
-    /// 0x70010 and 0x70004 and polls each; that needs the GPU's register mapping.
-    fn flush_gpu_cache(&mut self, _gpu: u32) {
+    /// Flushes dirty L2 lines and invalidates L2 sysmem lines on GA10x+ GSP GPUs
+    /// (`memdescFree` -> `kmemsysCacheOp_GM200(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE)`),
+    /// and updates the C counter.
+    fn flush_gpu_cache(&mut self, gpu: u32) {
+        crate::ga10x::flush_l2_sysmem(gpu);
         // SAFETY: no arguments; node mutex held.
         unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
     }

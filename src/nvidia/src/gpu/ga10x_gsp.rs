@@ -202,6 +202,8 @@ pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 pub enum VfTlbInvalidate {
     AllPdbs,
     VideoPdb(u64),
+    AllPdbsDowngrade,
+    VideoPdbDowngrade(u64),
     TuringBar1(u64),
 }
 
@@ -215,12 +217,12 @@ impl VfTlbInvalidate {
     ) -> core::result::Result<(), E> {
         const PDB: u32 = 0xb8_30a0;
         const UPPER_PDB: u32 = 0xb8_30a4;
-        const TRIGGER_ALL_VA: u32 = 0x8000_0001;
-        const ALL_PDBS: u32 = 1 << 1;
 
         let (pdb, command) = match self {
-            Self::AllPdbs => (None, TRIGGER_ALL_VA | ALL_PDBS),
-            Self::VideoPdb(pdb) => (Some(pdb), TRIGGER_ALL_VA),
+            Self::AllPdbs => (None, mmu_invalidate_reg_val(true, false)),
+            Self::VideoPdb(pdb) => (Some(pdb), mmu_invalidate_reg_val(false, false)),
+            Self::AllPdbsDowngrade => (None, mmu_invalidate_reg_val(true, true)),
+            Self::VideoPdbDowngrade(pdb) => (Some(pdb), mmu_invalidate_reg_val(false, true)),
             Self::TuringBar1(pdb) => (Some(pdb), crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
         };
         wait()?;
@@ -288,6 +290,59 @@ pub fn zero_vram_range_and_flush<E>(
     zero_vram_range(phys, bytes, bar1_mapped, einval, bar1_zero, bar0_fill)?;
     if bytes > 0 {
         fb_flush()?;
+    }
+    Ok(())
+}
+
+/// `NV_UFLUSH_L2_FLUSH_DIRTY` (`dev_flush.h`, `kmemsysCacheOp_GM200`).
+pub const NV_UFLUSH_L2_FLUSH_DIRTY: u32 = 0x7_0010;
+/// `NV_VIRTUAL_FUNCTION_PRIV_L2_SYSMEM_INVALIDATE` (`tu102/dev_vm.h`, `kmemsysWriteL2SysmemInvalidateReg_TU102`).
+pub const NV_VF_PRIV_L2_SYSMEM_INVALIDATE: u32 = 0xb8_0000 + 0x0f00;
+/// `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_SYS_MEMBAR_TRUE` (bit 6, `kgmmuSetTlbInvalidateMembarWarParameters_TU102`).
+pub const VF_MMU_INVALIDATE_SYS_MEMBAR: u32 = 1 << 6;
+/// `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_ACK_GLOBALLY` (bits 8:7 = 1, `kgmmuSetTlbInvalidateMembarWarParameters_TU102`).
+pub const VF_MMU_INVALIDATE_ACK_GLOBALLY: u32 = 1 << 7;
+
+/// Builds the `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE` trigger word matching
+/// `kgmmuInvalidateTlb_GM107` + `kgmmuSetTlbInvalidateMembarWarParameters_TU102`:
+/// sets `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` on PTE downgrades/unmaps/teardown.
+pub const fn mmu_invalidate_reg_val(all_pdb: bool, downgrade: bool) -> u32 {
+    let mut v = (1u32 << 31) | 1; // TRIGGER | ALL_VA
+    if all_pdb {
+        v |= 1 << 1; // ALL_PDB
+    }
+    if downgrade {
+        v |= VF_MMU_INVALIDATE_SYS_MEMBAR | VF_MMU_INVALIDATE_ACK_GLOBALLY;
+    }
+    v
+}
+
+/// Flushes dirty GPU L2 lines and invalidates clean L2 sysmem lines on Turing/Ampere/Ada,
+/// matching 580.178.04 `kmemsysCacheOp_GM200(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE)`
+/// (promoted to `FB_CACHE_EVICT`) + `kmemsysDoCacheOp_GM107` + `kmemsysWriteL2SysmemInvalidateReg_TU102`:
+/// 1. `kbusSendSysmembar` (`fb_flush`),
+/// 2. `NV_UFLUSH_L2_FLUSH_DIRTY` (`0x70010`) = `1`, poll `PENDING|OUTSTANDING` (`& 3 == 0`),
+/// 3. `NV_VIRTUAL_FUNCTION_PRIV_L2_SYSMEM_INVALIDATE` (`0xb80f00`) = `1`, poll `& 3 == 0`.
+pub fn flush_l2_sysmem_tu102<E>(
+    poll_limit: u32,
+    etimedout: E,
+    mut fb_flush: impl FnMut() -> core::result::Result<(), E>,
+    mut wr32: impl FnMut(u32, u32),
+    mut rd32: impl FnMut(u32) -> u32,
+) -> core::result::Result<(), E> {
+    fb_flush()?;
+    for reg in [NV_UFLUSH_L2_FLUSH_DIRTY, NV_VF_PRIV_L2_SYSMEM_INVALIDATE] {
+        wr32(reg, 1);
+        let mut done = false;
+        for _ in 0..poll_limit {
+            if rd32(reg) & 3 == 0 {
+                done = true;
+                break;
+            }
+        }
+        if !done {
+            return Err(etimedout);
+        }
     }
     Ok(())
 }
@@ -4423,5 +4478,73 @@ mod tests {
         assert!(jt_sbios_caps_enabled((0x200 << 20) | 1));
         assert!(!jt_sbios_caps_enabled(0x103 << 20));
         assert!(!jt_sbios_caps_enabled((0x100 << 20) | 1));
+    }
+
+    #[test]
+    fn flush_l2_sysmem_tu102_matches_580_order_and_polls() {
+        use core::cell::RefCell;
+
+        let ops = RefCell::new(std::vec::Vec::new());
+        let mut dirty_polls = 2u32;
+        let mut inval_polls = 1u32;
+        let r = flush_l2_sysmem_tu102(
+            16,
+            -110i32,
+            || {
+                ops.borrow_mut().push(("fb_flush", 0u32, 0u32));
+                Ok(())
+            },
+            |reg, val| ops.borrow_mut().push(("w", reg, val)),
+            |reg| {
+                let v = match reg {
+                    NV_UFLUSH_L2_FLUSH_DIRTY if dirty_polls > 0 => {
+                        dirty_polls -= 1;
+                        if dirty_polls == 1 {
+                            3
+                        } else {
+                            2
+                        }
+                    }
+                    NV_VF_PRIV_L2_SYSMEM_INVALIDATE if inval_polls > 0 => {
+                        inval_polls -= 1;
+                        1
+                    }
+                    _ => 0,
+                };
+                ops.borrow_mut().push(("r", reg, v));
+                v
+            },
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            *ops.borrow(),
+            std::vec![
+                ("fb_flush", 0, 0),
+                ("w", NV_UFLUSH_L2_FLUSH_DIRTY, 1),
+                ("r", NV_UFLUSH_L2_FLUSH_DIRTY, 3),
+                ("r", NV_UFLUSH_L2_FLUSH_DIRTY, 2),
+                ("r", NV_UFLUSH_L2_FLUSH_DIRTY, 0),
+                ("w", NV_VF_PRIV_L2_SYSMEM_INVALIDATE, 1),
+                ("r", NV_VF_PRIV_L2_SYSMEM_INVALIDATE, 1),
+                ("r", NV_VF_PRIV_L2_SYSMEM_INVALIDATE, 0),
+            ]
+        );
+
+        let timed_out = flush_l2_sysmem_tu102(3, -110i32, || Ok(()), |_, _| {}, |_| 1);
+        assert_eq!(timed_out, Err(-110));
+    }
+
+    #[test]
+    fn mmu_invalidate_reg_val_sets_membar_and_ack_on_downgrade() {
+        assert_eq!(mmu_invalidate_reg_val(false, false), (1u32 << 31) | 1);
+        assert_eq!(mmu_invalidate_reg_val(true, false), (1u32 << 31) | 3);
+        assert_eq!(
+            mmu_invalidate_reg_val(false, true),
+            (1u32 << 31) | 1 | (1 << 6) | (1 << 7)
+        );
+        assert_eq!(
+            mmu_invalidate_reg_val(true, true),
+            (1u32 << 31) | 3 | (1 << 6) | (1 << 7)
+        );
     }
 }

@@ -547,7 +547,7 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
     }
     let global = g.objs.unretired_vas_oom || root == 0;
     let inv_root = if global { 0 } else { root };
-    if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate(inv_root).is_err() {
+    if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate_downgrade(inv_root).is_err() {
         return Some(false);
     }
     let n = g.objs.unretired_vas.len();
@@ -786,7 +786,7 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
         // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
         // stale PTEs in a reused root page.
-        if g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok() {
+        if g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate_downgrade(root).is_ok() {
             retire_vas(g, root, space_id);
         } else {
             record_unretired_vas(g, root, space_id);
@@ -817,7 +817,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
                     off += 0x1000;
                 }
                 let _ = g.mem.fb_flush();
-                let _ = g.mem.tlb_invalidate(root);
+                let _ = g.mem.tlb_invalidate_downgrade(root);
             }
         }
         g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
@@ -869,7 +869,7 @@ fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) 
     }
     if any {
         let _ = g.mem.fb_flush();
-        let _ = g.mem.tlb_invalidate(0);
+        let _ = g.mem.tlb_invalidate_downgrade(0);
     }
 }
 
@@ -2063,7 +2063,7 @@ pub(crate) fn media_object_alloc(
                     }
                     if off > 0 {
                         let _ = g.mem.fb_flush();
-                        let _ = g.mem.tlb_invalidate(vas_root);
+                        let _ = g.mem.tlb_invalidate_downgrade(vas_root);
                     }
                     g.mem.free(pa, sz);
                     return Err(err);
@@ -2092,7 +2092,7 @@ pub(crate) fn media_object_alloc(
                     off += 0x1000;
                 }
                 let _ = g.mem.fb_flush();
-                let _ = g.mem.tlb_invalidate(vas_root);
+                let _ = g.mem.tlb_invalidate_downgrade(vas_root);
             }
             g.mem.free(pa, sz);
             return st;
