@@ -2284,7 +2284,7 @@ int main(int argc, char **argv)
 
 	for (i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--card") == 0) {
-			if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+			if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
 				fprintf(stderr, "missing argument for --card\n");
 				return 2;
 			}
@@ -2298,7 +2298,7 @@ int main(int argc, char **argv)
 			drm_path = argv[i] + 7;
 			card_explicit = 1;
 		} else if (strcmp(argv[i], "--connector") == 0) {
-			if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+			if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
 				fprintf(stderr, "missing argument for --connector\n");
 				return 2;
 			}
@@ -2334,17 +2334,21 @@ int main(int argc, char **argv)
 
 	fd = open(drm_path, O_RDWR | O_CLOEXEC);
 	if (fd >= 0) {
+		int conn_ok;
+
 		r.open_drm = 1;
 		r.version = check_version(fd, &r);
 		r.client_caps = check_client_caps(fd);
-		(void)check_resources_and_connector(fd, &r, want_connector);
+		conn_ok = check_resources_and_connector(fd, &r, want_connector);
 		r.dumb_fb = check_dumb_fb(fd);
 		r.dev_info = check_dev_info(fd, &r);
 		r.dmabuf_fence_supported = check_dmabuf_and_fence_supported(fd);
 		(void)check_gem_nvkms_prime_and_semsurf(fd, &r);
 		r.gem_usermem = check_gem_usermem(fd);
-		r.dpy_conn_roundtrip = check_dpy_conn_roundtrip(fd, &r);
-		r.crtc_crc32 = check_crtc_crc32(fd, &r);
+		if (conn_ok) {
+			r.dpy_conn_roundtrip = check_dpy_conn_roundtrip(fd, &r);
+			r.crtc_crc32 = check_crtc_crc32(fd, &r);
+		}
 		r.unique_id = check_unique_id(fd, drm_path, &r);
 		r.gem_export_dmabuf = check_gem_export_dmabuf(fd, drm_path);
 		r.atomic_modeset_vblank = check_atomic_modeset_vblank(fd, &r);

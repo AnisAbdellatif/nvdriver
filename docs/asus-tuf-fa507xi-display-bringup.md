@@ -50,9 +50,10 @@ The following operations require hands-on physical access and are **out of scope
 
 ## Smoke Tooling Coverage & Known Gaps (`tools/desktop_drm_smoke.c`, `tools/vm/run_desktop_drm_guest.py`)
 
-- **Already covered (19 checks):** DRM open/version/caps, resources/first connector/first mode query, dumb FB + `ADDFB2`/`RMFB`, `GET_DEV_INFO`, `DMABUF`/`FENCE_SUPPORTED`, NVKMS GEM/PRIME/SEMSURF/USERMEM/CRC32/unique-id/permissions, `DRM_MODE_ATOMIC_TEST_ONLY`, atomic modeset + `DRM_MODE_PAGE_FLIP_EVENT` completion, atomic CRTC disable + FB/GEM teardown, NVKMS ioctl sequence, and guest clean `rmmod`.
-- **Selection added:** `--card <path>` and `--connector <name>` on `desktop_drm_smoke.c` (default `/dev/dri/card0` and first connector unchanged).
+- **Already covered (19 checks):** DRM open/version/caps, resources/first usable connected connector/first mode query, dumb FB + `ADDFB2`/`RMFB`, `GET_DEV_INFO`, `DMABUF`/`FENCE_SUPPORTED`, NVKMS GEM/PRIME/SEMSURF/USERMEM/CRC32/unique-id/permissions, `DRM_MODE_ATOMIC_TEST_ONLY`, atomic modeset + `DRM_MODE_PAGE_FLIP_EVENT` completion, NVKMS ioctl sequence, and guest clean `rmmod`.
+- **Selection added:** `--card <path>` and `--connector <name>` on `desktop_drm_smoke.c` (default `/dev/dri/card0` and the first usable connected connector, skipping disconnected connectors and those without modes or a usable CRTC).
 - **Remaining gaps:**
+  - `check_atomic_modeset_vblank` marks success before attempting atomic CRTC disable and FB/GEM teardown and ignores those teardown ioctl results (teardown is attempted, not verified).
   - Output JSON does **not** label `virtual_display=1` vs real hardware (`run_desktop_drm_guest.py` runs with `virtual_display=1`).
   - `check_modeset_ioctl` hardcodes virtual DP assumptions (`ctype=0`, `sigfmt=3`, `1920x1080` at index 0) that are not valid for arbitrary real panels.
   - DRM path does not enumerate all connectors by default or parse raw EDID blob properties.

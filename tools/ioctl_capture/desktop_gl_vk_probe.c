@@ -1338,6 +1338,8 @@ static int test_vulkan(const char *expect_renderer)
     si.pCommandBuffers = &cmd;
     vres = p_vkQueueSubmit(queue, 1, &si, fence);
     if (vres != VK_SUCCESS) {
+        if (vres == VK_ERROR_DEVICE_LOST)
+            work_pending = 1;
         fprintf(stderr, "vkQueueSubmit failed: %d\n", (int)vres);
         goto cleanup;
     }
@@ -1375,10 +1377,6 @@ static int test_vulkan(const char *expect_renderer)
     rc = (matched_px == 4096) ? 0 : 7;
 
 cleanup:
-    if (work_pending && dev && p_vkDeviceWaitIdle) {
-        if (p_vkDeviceWaitIdle(dev) == VK_SUCCESS)
-            work_pending = 0;
-    }
     if (!work_pending) {
         if (fence) p_vkDestroyFence(dev, fence, NULL);
         if (cmd_pool) p_vkDestroyCommandPool(dev, cmd_pool, NULL);
@@ -1390,8 +1388,8 @@ cleanup:
         if (img) p_vkDestroyImage(dev, img, NULL);
         if (img_mem) p_vkFreeMemory(dev, img_mem, NULL);
         if (dev && p_vkDestroyDevice) p_vkDestroyDevice(dev, NULL);
+        p_vkDestroyInstance(inst, NULL);
     }
-    p_vkDestroyInstance(inst, NULL);
     printf("vk_result=%s device=%s\n", (rc == 0) ? "PASS" : "FAIL", reported_name);
     return rc;
 }
@@ -1407,7 +1405,7 @@ int main(int argc, char **argv)
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--expect-renderer") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
                 fprintf(stderr, "usage: %s [drm_render_node] [--egl-device] [--only-gles|--only-vk] [--expect-renderer <substring>]\n", argv[0]);
                 return 2;
             }

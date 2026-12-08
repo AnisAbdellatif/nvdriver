@@ -101,23 +101,8 @@ discover_nvidia_drm() {
             fi
         fi
     done
-    if [ -z "${NV_RENDER_NODE}" ]; then
-        for rnode in /sys/class/drm/renderD*; do
-            [ -e "${rnode}" ] || continue
-            rbase="$(basename "${rnode}")"
-            case "${rbase}" in
-                renderD*[!0-9]*) continue ;;
-            esac
-            [ -r "${rnode}/device/vendor" ] || continue
-            rvendor="$(tr -d '[:space:]' < "${rnode}/device/vendor" 2>/dev/null || true)"
-            if [ "${rvendor}" = "0x10de" ]; then
-                NV_RENDER_NODE="/dev/dri/${rbase}"
-                break
-            fi
-        done
-    fi
     if [ -z "${NV_RENDER_NODE}" ] || [ ! -e "${NV_RENDER_NODE}" ]; then
-        echo "FAIL: no NVIDIA (0x10de) DRM render node found for ${NV_CARD}" >&2
+        echo "FAIL: no NVIDIA (0x10de) DRM render node matching ${NV_CARD} (${NV_CARD_DEV}) found" >&2
         return 1
     fi
     return 0
