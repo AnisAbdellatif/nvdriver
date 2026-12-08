@@ -3402,6 +3402,25 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	return ret;
 }
 
+static void kms_quiesce_scanout(struct nv_rs_kms_device *dev)
+{
+	u32 i;
+
+	if (!dev)
+		return;
+	mutex_lock(&nv_rs_kms_lock);
+	if (dev->h_client != 0) {
+		kms_rm_free(dev->h_client, 0, dev->h_client);
+		dev->h_client = 0;
+	}
+	dev->hw_channels_ready = false;
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+		dev->heads[i].hw_active = false;
+		dev->heads[i].hw_disable_pending = false;
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+}
+
 static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
 {
 	struct nv_rs_kms_head_state *hs;
@@ -3758,6 +3777,7 @@ int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
 	out_ops->export_dmabuf_sgt_fd    = kms_export_dmabuf_sgt_fd;
 	out_ops->free_memory             = kms_free_memory;
 	out_ops->commit_head             = kms_commit_head;
+	out_ops->quiesce_scanout         = kms_quiesce_scanout;
 	out_ops->enable_vblank           = kms_enable_vblank;
 	out_ops->disable_vblank          = kms_disable_vblank;
 	out_ops->get_crc32               = kms_get_crc32;

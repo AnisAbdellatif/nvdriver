@@ -3436,16 +3436,18 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 	if (!nv_dev)
 		return;
 	if (nv_dev->dev) {
+		bool need_force_quiesce = false;
 		u32 i;
 
 		drm_dev_unplug(nv_dev->dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(nv_dev->dev);
-		/* Quiesce any head whose disable failed during shutdown and release
-		 * CRTC-held FB refs so GEM -> drm_device refcount reaches zero. */
+		/* Confirm hardware detach or quiesce RM display channels before releasing
+		 * CRTC-held FB refs so GEM -> drm_device refcount reaches zero safely. */
 		for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
 			struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
 			bool need_quiesce;
+			int qrc = 0;
 
 			cancel_delayed_work_sync(&nv_crtc->flip_retry_work);
 			mutex_lock(&nv_crtc->pending_lock);
@@ -3458,12 +3460,26 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 			mutex_unlock(&nv_crtc->pending_lock);
 			if (need_quiesce && nv_dev->kms_dev) {
 				struct nv_rs_kms_head_commit commit;
+				int tries;
 
 				memset(&commit, 0, sizeof(commit));
 				commit.head = nv_crtc->head;
 				commit.enable = 0;
-				(void)nv_kms.commit_head(nv_dev->kms_dev, &commit);
+				for (tries = 0; tries < 20; tries++) {
+					qrc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+					if (qrc != -EBUSY)
+						break;
+					usleep_range(5000, 10000);
+				}
+				if (qrc != 0)
+					need_force_quiesce = true;
 			}
+		}
+		if (need_force_quiesce && nv_dev->kms_dev && nv_kms.quiesce_scanout)
+			nv_kms.quiesce_scanout(nv_dev->kms_dev);
+		for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+			struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+
 			mutex_lock(&nv_crtc->pending_lock);
 			nv_rs_crtc_clear_inflight_locked(nv_crtc);
 			nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);
