@@ -117,10 +117,18 @@ class VfioParityDiffTests(unittest.TestCase):
             s_rep = p / "s.json"
             r_rep = p / "r.json"
             out = p / "diff.json"
-            s_log.write_text("PASS smoke ok\n" + _smi_block("1530 MHz"))
-            r_log.write_text("PASS smoke ok\n" + _smi_block("1380 MHz"))
-            s_rep.write_text(json.dumps({"passed": True, "elapsed_ms": 100.0, "log": str(s_log)}))
-            r_rep.write_text(json.dumps({"passed": True, "elapsed_ms": 90.0, "log": str(r_log)}))
+            s_log.write_text(
+                "PASS smoke ok\n"
+                + _smi_block("1530 MHz")
+                + f"{vdiff.HWMON_START}\nnvidia:power1_average=12500000\nnvidia:temp1_input=41000\n{vdiff.HWMON_END}\n"
+            )
+            r_log.write_text(
+                "PASS smoke ok\n"
+                + _smi_block("1380 MHz")
+                + f"{vdiff.HWMON_START}\nnvdriver:power1_average=11200000\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\n"
+            )
+            s_rep.write_text(json.dumps({"passed": True, "elapsed_ms": 100.0, "bdfs": ["0000:65:00.0"], "log": str(s_log)}))
+            r_rep.write_text(json.dumps({"passed": True, "elapsed_ms": 90.0, "bdfs": ["0000:65:00.0"], "log": str(r_log)}))
             rc = vdiff.main([
                 "--compare-only",
                 "--stock-report", str(s_rep),
@@ -128,7 +136,13 @@ class VfioParityDiffTests(unittest.TestCase):
                 "-o", str(out),
             ])
             self.assertEqual(rc, 0)
-            self.assertTrue(json.loads(out.read_text())["passed"])
+            rep = json.loads(out.read_text())
+            self.assertTrue(rep["passed"])
+            self.assertEqual(rep["bdfs"], ["0000:65:00.0"])
+            self.assertEqual(
+                rep["hwmon_diff"]["value_diffs"],
+                [{"channel": "power1_average", "stock": "12500000", "rust": "11200000"}],
+            )
 
     def test_missing_smi_output_fails(self) -> None:
         ok = {"passed": True, "elapsed_ms": 100.0}
