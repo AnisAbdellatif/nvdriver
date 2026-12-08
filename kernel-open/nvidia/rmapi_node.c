@@ -1058,6 +1058,38 @@ static char *nv_rs_compat_devnode(struct device *dev, umode_t *mode)
 
 static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
 
+/* Takes the GPU's runtime-PM device (with a reference) when RTD3 is enabled for it; with RTD3
+ * off opens touch no runtime-PM state. Caller holds nv_rs_rmapi_lock, node is live. */
+static struct device *nv_rs_rmapi_pm_device(struct nv_rs_rmapi_gpu_node *node)
+{
+    if (!node->pdev || !node->owner ||
+        !nv_rs_gpu_pm_rtd3_mode(nv_rs_gpu_owner_state(node->owner)))
+        return NULL;
+    return get_device(&node->pdev->dev);
+}
+
+/* Wakes the GPU to D0 and holds it there (stock rm_ref_dynamic_power on open). Called without
+ * nv_rs_rmapi_lock: runtime suspend try-locks it. On failure the device reference is dropped. */
+static int nv_rs_rmapi_pm_get(struct device *dev)
+{
+    int result;
+    if (!dev)
+        return 0;
+    result = pm_runtime_resume_and_get(dev);
+    if (result < 0)
+        put_device(dev);
+    return result < 0 ? result : 0;
+}
+
+static void nv_rs_rmapi_pm_put(struct device *dev)
+{
+    if (!dev)
+        return;
+    pm_runtime_mark_last_busy(dev);
+    pm_runtime_put_autosuspend(dev);
+    put_device(dev);
+}
+
 #ifdef CONFIG_PROC_FS
 #ifndef NV_RS_PCI_TEST_EDU
 extern bool nv_rs_ga10x_gsp_enabled(void);
@@ -1387,38 +1419,6 @@ static const char *nv_rs_idle_pstate_mode_str(int mode)
     if (!nv_rs_idle_pstate())
         return "disabled";
     return mode == 1 ? "low-power" : "active";
-}
-
-/* Takes the GPU's runtime-PM device (with a reference) when RTD3 is enabled for it; with RTD3
- * off opens touch no runtime-PM state. Caller holds nv_rs_rmapi_lock, node is live. */
-static struct device *nv_rs_rmapi_pm_device(struct nv_rs_rmapi_gpu_node *node)
-{
-    if (!node->pdev || !node->owner ||
-        !nv_rs_gpu_pm_rtd3_mode(nv_rs_gpu_owner_state(node->owner)))
-        return NULL;
-    return get_device(&node->pdev->dev);
-}
-
-/* Wakes the GPU to D0 and holds it there (stock rm_ref_dynamic_power on open). Called without
- * nv_rs_rmapi_lock: runtime suspend try-locks it. On failure the device reference is dropped. */
-static int nv_rs_rmapi_pm_get(struct device *dev)
-{
-    int result;
-    if (!dev)
-        return 0;
-    result = pm_runtime_resume_and_get(dev);
-    if (result < 0)
-        put_device(dev);
-    return result < 0 ? result : 0;
-}
-
-static void nv_rs_rmapi_pm_put(struct device *dev)
-{
-    if (!dev)
-        return;
-    pm_runtime_mark_last_busy(dev);
-    pm_runtime_put_autosuspend(dev);
-    put_device(dev);
 }
 
 static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
@@ -9613,7 +9613,12 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     }
     mutex_lock(&nv_rs_rmapi_lock);
     node = &nv_rs_rmapi_gpu_nodes[minor];
-    result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor) : -ENODEV;
+    if (node->live && node->owner == owner &&
+        (!pm_dev || (node->pdev && &node->pdev->dev == pm_dev))) {
+        result = nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor);
+    } else {
+        result = -ENODEV;
+    }
     if (!result)
         nv_rs_rmapi_read_attach_registers(node, (u32)minor);
     /* The node keeps the usage reference until close or removal; the device ref is dropped. */

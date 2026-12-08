@@ -223,6 +223,7 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
     nv_rs_hwmon_poll_fn poll_fn;
     void *poll_cookie;
     u32 gpu_id;
+    struct device *pm_dev = NULL;
     bool pm_held = false;
     int rc;
     int i;
@@ -252,8 +253,9 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
 
     /* Do not touch BAR0 or wake an RTD3-suspended GPU just for passive hwmon
      * polling; live readings expire on their age bound and return -ENODATA. */
-    if (slot->dev && pm_runtime_enabled(slot->dev)) {
-        int pm_rc = pm_runtime_get_if_in_use(slot->dev);
+    pm_dev = READ_ONCE(slot->dev);
+    if (!READ_ONCE(slot->removing) && pm_dev && pm_runtime_enabled(pm_dev)) {
+        int pm_rc = pm_runtime_get_if_in_use(pm_dev);
 
         if (pm_rc == 0) {
             mutex_unlock(&slot->poll_lock);
@@ -359,9 +361,9 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
     mutex_unlock(&slot->poll_lock);
 
 out_pm_put:
-    if (pm_held && slot->dev) {
-        pm_runtime_mark_last_busy(slot->dev);
-        pm_runtime_put_autosuspend(slot->dev);
+    if (pm_held && pm_dev) {
+        pm_runtime_mark_last_busy(pm_dev);
+        pm_runtime_put_autosuspend(pm_dev);
     }
 }
 
@@ -747,7 +749,6 @@ void nv_rs_hwmon_unregister_dev(struct device *dev)
              * gpu_id == 0) and register() cannot reuse this slot prematurely. */
             WRITE_ONCE(slot->removing, true);
             slot->hwmon_dev = NULL;
-            slot->dev = NULL;
             mutex_unlock(&nv_rs_hwmon_lock);
             if (hwmon)
                 hwmon_device_unregister(hwmon);
@@ -758,6 +759,7 @@ void nv_rs_hwmon_unregister_dev(struct device *dev)
             slot->poll_cookie = NULL;
             mutex_unlock(&slot->poll_lock);
             mutex_lock(&nv_rs_hwmon_lock);
+            WRITE_ONCE(slot->dev, NULL);
             WRITE_ONCE(slot->gpu_id, 0);
             WRITE_ONCE(slot->in_use, false);
             mutex_unlock(&nv_rs_hwmon_lock);

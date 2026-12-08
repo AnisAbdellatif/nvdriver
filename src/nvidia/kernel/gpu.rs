@@ -2532,19 +2532,6 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
     }
 }
 
-/// Complete an RTD3 resume once D0, BAR0 and runtime engines are back.
-/// # Safety
-/// `storage` is a live `KernelGpu` owned by the PCI driver.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume_finish(storage: *mut KernelGpu) {
-    unsafe {
-        if !valid(storage) {
-            return;
-        }
-        (&*ptr::addr_of!((*storage).pm)).finish_runtime_resume();
-    }
-}
-
 /// Decide the RTD3 mode at probe (`rm_init_dynamic_power_management`). Returns
 /// `mode | (allow_runtime_suspend << 8)`, or `-22`.
 /// # Safety
