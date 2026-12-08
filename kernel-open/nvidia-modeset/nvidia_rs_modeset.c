@@ -781,7 +781,7 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 ctrl_cmd,
 	return cmd.status;
 }
 
-static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
+static u32 kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 {
 	struct nv_rm_op_free_cmd cmd;
 
@@ -790,7 +790,9 @@ static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 	cmd.h_root = h_root;
 	cmd.h_parent = h_parent;
 	cmd.h_old = h_old;
+	cmd.status = 0xffffU;
 	nv_rs_modeset_op(NULL, &cmd);
+	return cmd.status;
 }
 
 static u32 kms_rm_dup(u32 h_client, u32 h_parent, u32 h_object,
@@ -1497,8 +1499,11 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	}
 
 	if (dev->h_client != 0) {
-		kms_rm_free(dev->h_client, 0, dev->h_client);
-		dev->h_client = 0;
+		if (kms_rm_free(dev->h_client, 0, dev->h_client) == 0U)
+			dev->h_client = 0;
+		else
+			pr_warn_ratelimited("nvidia_rs_modeset: failed to free RM root 0x%x on close\n",
+					    dev->h_client);
 	}
 	if (dev->core_pb.os_handle)
 		nv_rs_modeset_dma_free(&dev->core_pb);
@@ -3409,10 +3414,9 @@ static void kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 	if (!dev)
 		return;
 	mutex_lock(&nv_rs_kms_lock);
-	if (dev->h_client != 0) {
-		kms_rm_free(dev->h_client, 0, dev->h_client);
+	if (dev->h_client != 0 &&
+	    kms_rm_free(dev->h_client, 0, dev->h_client) == 0U)
 		dev->h_client = 0;
-	}
 	dev->hw_channels_ready = false;
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		dev->heads[i].hw_active = false;
