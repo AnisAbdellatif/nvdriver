@@ -49,6 +49,38 @@ class OracleCoverageTests(unittest.TestCase):
         self.assertEqual(len(cov["uncovered_blocks"]), 1)
         self.assertEqual(cov["uncovered_blocks"][0]["start"], "0x1000100c")
 
+    def test_wrapped_bytes_excluded_and_shared_tail_split_with_base_addr(self) -> None:
+        asm = """
+0000000000001000 <f>:
+    1000:\t48 b8 01 02 03 04 05 \tmovabs $0x807060504030201,%rax
+    1007:\t06 07 08
+    1002:\t74 03                \tje     1007 <f+0x7>
+    1004:\t83 c0 01             \tadd    $0x1,%eax
+    1007:\tc3                   \tret
+"""
+        fns = oc.parse_objdump_functions(asm, base_addr=0x10000000)
+        insns = fns["f"]
+        # Wrapped byte line at 1007 (no instruction column) must not be counted.
+        self.assertEqual(len(insns), 4)
+        blocks = oc.build_basic_blocks(insns)
+        # [1000..1002], [1004], [1007]
+        self.assertEqual(len(blocks), 3)
+        cov = oc.compute_function_coverage("f", insns, {0x10001000, 0x10001002, 0x10001007})
+        self.assertEqual(cov["bb_coverage_pct"], 66.67)
+        self.assertEqual(len(cov["uncovered_blocks"]), 1)
+        self.assertEqual(cov["uncovered_blocks"][0]["start"], "0x10001004")
+
+    def test_nonzero_system_exit_propagates_through_main(self) -> None:
+        import tempfile
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "fail_oracle.py"
+            script.write_text("import sys; sys.exit(2)\n")
+            with patch("sys.modules", sys.modules.copy()):
+                rc = oc.main([str(script)])
+            self.assertEqual(rc, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

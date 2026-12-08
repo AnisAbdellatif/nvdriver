@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 HEADER_RE = re.compile(r"^([0-9a-fA-F]+)\s+<([^>]+)>:\s*$")
-INSN_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{2}\s+)+\s*(.+?)\s*$")
+INSN_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{2}\s+)+\t(.+?)\s*$")
 BRANCH_TARGET_RE = re.compile(r"\b([0-9a-fA-F]+)\s+<([^>]+)>")
 
 UNCOND_TERMINATORS = ("ret", "retq", "jmp", "jmpq", "ud2", "int3")
@@ -54,6 +54,11 @@ def parse_objdump_functions(asm_text: str, *, base_addr: int = 0) -> dict[str, l
         if im:
             addr = base_addr + int(im.group(1), 16)
             insn_text = im.group(2).split("#", 1)[0].strip()
+            if base_addr:
+                insn_text = BRANCH_TARGET_RE.sub(
+                    lambda m: f"{base_addr + int(m.group(1), 16):x} <{m.group(2)}>",
+                    insn_text,
+                )
             funcs[cur_fn].append((addr, insn_text))
     return funcs
 
@@ -133,7 +138,7 @@ def disassemble_binary(obj_path: Path, symbols: list[str] | None = None) -> dict
     """Disassemble `.text` of `obj_path` with `objdump -d` relocated by `BASES['.text']`."""
     from rmapi_binary_emulator import BASES  # noqa: E402
 
-    out = subprocess.check_output(["objdump", "-d", str(obj_path)], text=True)
+    out = subprocess.check_output(["objdump", "-dw", str(obj_path)], text=True)
     all_fns = parse_objdump_functions(out, base_addr=BASES[".text"])
     if symbols:
         wanted = set(symbols)
@@ -179,13 +184,19 @@ def profile_oracle_script(script_path: Path, *, symbols: list[str] | None = None
         return orig_call(self, *a, **kw)
 
     rbe.Emulator.call = tracked_call  # type: ignore[method-assign]
+    exit_code: int | str = 0
     try:
         saved_argv = sys.argv[:]
         sys.argv = [str(script_path)]
         try:
             runpy.run_path(str(script_path), run_name="__main__")
-        except SystemExit:
-            pass
+        except SystemExit as exc:
+            if exc.code is None:
+                exit_code = 0
+            elif isinstance(exc.code, int):
+                exit_code = exc.code
+            else:
+                exit_code = str(exc.code)
         finally:
             sys.argv = saved_argv
     finally:
@@ -196,7 +207,10 @@ def profile_oracle_script(script_path: Path, *, symbols: list[str] | None = None
         rbe.Emulator.call = orig_call  # type: ignore[method-assign]
 
     if not instances:
-        return {"script": str(script_path), "functions": [], "error": "no Emulator calls observed"}
+        report: dict[str, Any] = {"script": str(script_path), "functions": [], "error": "no Emulator calls observed"}
+        if exit_code != 0:
+            report["exit_code"] = exit_code
+        return report
 
     emu = instances[0]
     target_syms = symbols or executed_functions(emu.functions, all_executed)
@@ -206,13 +220,16 @@ def profile_oracle_script(script_path: Path, *, symbols: list[str] | None = None
         for sym in target_syms
         if sym in disasm
     ]
-    return {
+    report = {
         "script": str(script_path),
         "binary": str(rbe.ORIGINAL),
         "executed_unique_addresses": len(all_executed),
         "functions_profiled": len(reports),
         "functions": reports,
     }
+    if exit_code != 0:
+        report["exit_code"] = exit_code
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -228,7 +245,10 @@ def main(argv: list[str] | None = None) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
-    return 0
+    exit_code = report.get("exit_code", 0)
+    if isinstance(exit_code, int):
+        return exit_code
+    return 1 if exit_code else 0
 
 
 if __name__ == "__main__":
