@@ -144,6 +144,29 @@ class VfioParityDiffTests(unittest.TestCase):
                 [{"channel": "power1_average", "stock": "12500000", "rust": "11200000"}],
             )
 
+    def test_multi_gpu_hwmon_preserves_identity(self) -> None:
+        s_log = (
+            "PASS smoke ok\n" + _smi_block("1530 MHz")
+            + f"{vdiff.HWMON_START}\n"
+            + "nvidia@0000:00:04.0:power1_average=12500000\n"
+            + "nvidia@0000:00:05.0:power1_average=14000000\n"
+            + f"{vdiff.HWMON_END}\n"
+        )
+        r_log = (
+            "PASS smoke ok\n" + _smi_block("1530 MHz")
+            + f"{vdiff.HWMON_START}\n"
+            + "nvdriver@0000:00:04.0:power1_average=11200000\n"
+            + "nvdriver@0000:00:05.0:power1_average=14000000\n"
+            + f"{vdiff.HWMON_END}\n"
+        )
+        ok = {"passed": True, "elapsed_ms": 100.0}
+        res = vdiff.compare_artifacts(ok, s_log, ok, r_log)
+        self.assertTrue(res["passed"])
+        self.assertEqual(
+            res["hwmon_diff"]["value_diffs"],
+            [{"channel": "0000:00:04.0/power1_average", "stock": "12500000", "rust": "11200000"}],
+        )
+
     def test_missing_smi_output_fails(self) -> None:
         ok = {"passed": True, "elapsed_ms": 100.0}
         for log in ("PASS smoke ok\n", "<nvidia_smi_log><attached_gpus>0</attached_gpus></nvidia_smi_log>",
