@@ -117,15 +117,17 @@ def parse_nvidia_smi_xml(xml_text: str) -> dict[str, Any]:
 
 
 def parse_hwmon_block(block: str) -> dict[str, dict[str, str]]:
-    """Parse `hwmon_name:channel=value` lines emitted inside the guest."""
+    """Parse `hwmon_name[@gpu_id]:channel=value` lines emitted inside the guest."""
     devices: dict[str, dict[str, str]] = {}
     for raw_line in block.splitlines():
         line = raw_line.strip()
         if not line or "=" not in line or ":" not in line:
             continue
-        dev_name, rest = line.split(":", 1)
-        chan, val = rest.split("=", 1)
-        devices.setdefault(dev_name.strip(), {})[chan.strip()] = val.strip()
+        lhs, val = line.split("=", 1)
+        if ":" not in lhs:
+            continue
+        dev_key, chan = lhs.rsplit(":", 1)
+        devices.setdefault(dev_key.strip(), {})[chan.strip()] = val.strip()
     return devices
 
 
@@ -172,7 +174,22 @@ def extract_telemetry_metrics(smi: dict[str, Any], hwmon: dict[str, dict[str, st
     gpu0 = gpus[0] if gpus else {}
     fb = gpu0.get("fb_memory_usage") or {}
     pwr = gpu0.get("gpu_power_readings") or gpu0.get("power_readings") or {}
-    nv_hwmon = hwmon.get("nvdriver") or hwmon.get("nvidia") or {}
+    matched_devs = [
+        (k, v) for k, v in sorted(hwmon.items())
+        if k == "nvdriver" or k.startswith("nvdriver@")
+    ]
+    if not matched_devs:
+        matched_devs = [
+            (k, v) for k, v in sorted(hwmon.items())
+            if k == "nvidia" or k.startswith("nvidia@")
+        ]
+    nv_hwmon: dict[str, str] = {}
+    multi_gpu = len(matched_devs) > 1
+    for dev_key, chans in matched_devs:
+        gpu_id = dev_key.split("@", 1)[1] if "@" in dev_key else dev_key
+        for chan, val in chans.items():
+            full_chan = f"{gpu_id}/{chan}" if multi_gpu else chan
+            nv_hwmon[full_chan] = val
     return {
         "elapsed_ms": report.get("elapsed_ms"),
         "gsp_init_ms": summary["gsp_init_ms"],
@@ -236,10 +253,11 @@ def build_guest_probe_command(workload_cmd: str) -> str:
         'for h in /sys/class/hwmon/hwmon*; do '
         '[ -r "$h/name" ] || continue; '
         'hn=$(cat "$h/name" 2>/dev/null); '
+        'dev_id=$(basename "$(readlink -f "$h/device" 2>/dev/null)" 2>/dev/null || basename "$h"); '
         'for f in "$h"/*_input "$h"/*_average "$h"/*_mhz "$h"/*_pct "$h"/*_cap; do '
         '[ -r "$f" ] || continue; '
         'val=$(cat "$f" 2>/dev/null); '
-        'echo "$hn:${f##*/}=$val"; '
+        'echo "$hn@$dev_id:${f##*/}=$val"; '
         'done; '
         'done; '
         f'echo "{HWMON_END}"'
