@@ -414,6 +414,7 @@ struct nv_rs_drm_crtc {
 	struct drm_pending_vblank_event *pending_event;
 	bool has_pending_commit;
 	bool win_update_in_flight;
+	bool suspended;
 	u32 pending_retries;
 };
 
@@ -2768,7 +2769,9 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 	int rc;
 
 	mutex_lock(&nv_crtc->pending_lock);
-	if (!nv_crtc->has_pending_commit || !nv_dev || !nv_dev->kms_dev) {
+	if (nv_crtc->suspended || !nv_crtc->has_pending_commit || !nv_dev || !nv_dev->kms_dev) {
+		if (nv_crtc->suspended && nv_crtc->has_pending_commit)
+			nv_rs_crtc_clear_pending_locked(nv_crtc, true);
 		mutex_unlock(&nv_crtc->pending_lock);
 		return;
 	}
@@ -2971,24 +2974,34 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 						nv_crtc, (cs && cs->visible) ? cs->fb : NULL, spare);
 				}
 				nv_rs_inflight_unreserve(spare);
-				nv_crtc->pending_commit = commit;
-				if (ps && ps->fb) {
-					drm_framebuffer_get(ps->fb);
-					nv_crtc->pending_primary_fb = ps->fb;
+				if (nv_crtc->suspended) {
+					mutex_unlock(&nv_crtc->pending_lock);
+					if (crtc_state->event) {
+						if (crtc_state->event->base.fence)
+							dma_fence_set_error(crtc_state->event->base.fence, -EIO);
+						nv_rs_crtc_complete_event(crtc, crtc_state->event);
+						crtc_state->event = NULL;
+					}
+				} else {
+					nv_crtc->pending_commit = commit;
+					if (ps && ps->fb) {
+						drm_framebuffer_get(ps->fb);
+						nv_crtc->pending_primary_fb = ps->fb;
+					}
+					if (cs && cs->fb && cs->visible) {
+						drm_framebuffer_get(cs->fb);
+						nv_crtc->pending_cursor_fb = cs->fb;
+					}
+					if (crtc_state->event) {
+						nv_crtc->pending_event = crtc_state->event;
+						crtc_state->event = NULL;
+					}
+					nv_crtc->has_pending_commit = true;
+					nv_crtc->pending_retries = 0;
+					mutex_unlock(&nv_crtc->pending_lock);
+					schedule_delayed_work(&nv_crtc->flip_retry_work,
+							      msecs_to_jiffies(10));
 				}
-				if (cs && cs->fb && cs->visible) {
-					drm_framebuffer_get(cs->fb);
-					nv_crtc->pending_cursor_fb = cs->fb;
-				}
-				if (crtc_state->event) {
-					nv_crtc->pending_event = crtc_state->event;
-					crtc_state->event = NULL;
-				}
-				nv_crtc->has_pending_commit = true;
-				nv_crtc->pending_retries = 0;
-				mutex_unlock(&nv_crtc->pending_lock);
-				schedule_delayed_work(&nv_crtc->flip_retry_work,
-						      msecs_to_jiffies(10));
 			}
 		}
 	}
@@ -3746,6 +3759,9 @@ static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
 		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev) {
 			for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+				mutex_lock(&nv_dev->crtcs[i].pending_lock);
+				nv_dev->crtcs[i].suspended = true;
+				mutex_unlock(&nv_dev->crtcs[i].pending_lock);
 				cancel_delayed_work_sync(&nv_dev->crtcs[i].flip_retry_work);
 				mutex_lock(&nv_dev->crtcs[i].pending_lock);
 				nv_rs_crtc_clear_pending_locked(&nv_dev->crtcs[i], true);
@@ -3760,10 +3776,16 @@ static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 {
 	struct nv_rs_drm_device *nv_dev;
+	u32 i;
 
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
 		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev) {
+			for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+				mutex_lock(&nv_dev->crtcs[i].pending_lock);
+				nv_dev->crtcs[i].suspended = false;
+				mutex_unlock(&nv_dev->crtcs[i].pending_lock);
+			}
 			drm_kms_helper_poll_enable(nv_dev->dev);
 			drm_kms_helper_hotplug_event(nv_dev->dev);
 		}

@@ -3436,9 +3436,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_fb_width = commit->fb_width;
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
-	}
-	if (!needs_modeset && commit->connector_type == NV_RS_KMS_CONN_HDMI && !hs->hw_hdmi_packets_ok)
-		hs->hw_hdmi_packets_ok = kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head); else if (cursor_changed) {
+	} else if (cursor_changed) {
 		/* Fast Core update for cursor image/enable change without modeset or link retrain. */
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 128U))
 			return -EBUSY;
@@ -3469,6 +3467,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
 	}
+	if (!needs_modeset && commit->connector_type == NV_RS_KMS_CONN_HDMI && !hs->hw_hdmi_packets_ok)
+		hs->hw_hdmi_packets_ok = kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
 	if (!needs_modeset && commit->connector_type == NV_RS_KMS_CONN_HDMI && !hs->hw_hdmi_packets_ok)
 		hs->hw_hdmi_packets_ok = kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
 
