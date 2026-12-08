@@ -657,6 +657,7 @@ struct nv_rs_kms_head_state {
 	/* Last programmed hardware display state so page flips skip full modeset/link training. */
 	bool hw_active;
 	bool hw_disable_pending;
+	bool hw_hdmi_packets_ok;
 	u32  hw_dpy_id;
 	u32  hw_sor;
 	u32  hw_sor_proto;
@@ -2468,7 +2469,7 @@ static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool e
 			    NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE, params, sizeof(params));
 }
 
-static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 head)
+static bool kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 head)
 {
 	u8 params[60];
 	/* AVI InfoFrame v2, len 13, RGB (Y=0): 3-byte header + checksum + 13 data bytes = 17 B */
@@ -2485,7 +2486,7 @@ static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 	u32 sz, st1, st2;
 
 	if (!dev || !dev->h_client || dpy_id == 0)
-		return;
+		return false;
 	memset(params, 0, sizeof(params));
 	sz = sizeof(avi_pkt);
 	memcpy(params + 0x04, &dpy_id, 4);
@@ -2495,6 +2496,8 @@ static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 	memcpy(params + 0x15, avi_pkt, sizeof(avi_pkt));
 	st1 = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			     0x00730288U, params, sizeof(params));
+	if (st1 != 0U)
+		return false;
 
 	memset(params, 0, sizeof(params));
 	sz = sizeof(gcp_pkt);
@@ -2505,6 +2508,7 @@ static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 	memcpy(params + 0x15, gcp_pkt, sizeof(gcp_pkt));
 	st2 = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			     0x00730288U, params, sizeof(params));
+	return st2 == 0U;
 }
 
 /* Issues NV0073_CTRL_CMD_SPECIFIC_OR_GET_INFO (0x0073028b, 56 bytes, REA _nv003197kms)
@@ -2948,8 +2952,15 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 		if (dev->win_ready[head] && dev->win_pb[head].cpu_va &&
 		    nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 32U)) {
-			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-					NVDISP_WIN_SET_CTX_DMA_ISO0, 0U);
+			if (dev->caps.window_channel_class >= 0xc97eU) {
+				nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+						NVDISP_WIN_SET_SURF_HI_ISO0, 0U);
+				nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+						NVDISP_WIN_SET_SURF_LO_ISO0, 0U);
+			} else {
+				nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+						NVDISP_WIN_SET_CTX_DMA_ISO0, 0U);
+			}
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_UPDATE, 0x1U);
 			nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
@@ -2991,6 +3002,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			kms_set_monitor_power_gsp(dev, prev_dpy, false);
 		hs->hw_active = false;
 		hs->hw_disable_pending = false;
+		hs->hw_hdmi_packets_ok = false;
 		hs->hw_dpy_id = 0;
 		hs->hw_cursor_handle_id = 0;
 		hs->hw_cursor_w = 0;
@@ -3220,8 +3232,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_sor_proto = sor_proto;
 			return -EBUSY;
 		}
-		if (commit->connector_type == NV_RS_KMS_CONN_HDMI)
-			kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
+		hs->hw_hdmi_packets_ok = (commit->connector_type != NV_RS_KMS_CONN_HDMI) ||
+					 kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
 
 		hs->hw_active = true;
 		hs->hw_disable_pending = false;
@@ -3244,6 +3256,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
 	}
+	if (!needs_modeset && commit->connector_type == NV_RS_KMS_CONN_HDMI && !hs->hw_hdmi_packets_ok)
+		hs->hw_hdmi_packets_ok = kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
 
 	/* 2. Program Window[head] channel surface geometry, format, storage & address (fast flip path). */
 	if (will_flip) {
