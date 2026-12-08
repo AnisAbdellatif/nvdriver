@@ -139,7 +139,7 @@ def compare_step_payload(gs, cs, masks):
     gb = bytearray.fromhex(gp_hex)
     cb = bytearray.fromhex(cp_hex)
     n = min(len(gb), len(cb))
-    if n == 0:
+    if n == 0 and len(gb) == len(cb):
         return 0, 0, [], []
     rule = _mask_rule_for(gs, masks)
     ignored = _apply_ignore_ranges(gb, rule.get("ignore_ranges", []))
@@ -166,6 +166,8 @@ def compare_step_payload(gs, cs, masks):
             matched += 1
         else:
             strict_diffs.append({"offset": idx, "stock": f"{gb[idx]:02x}", "ours": f"{cb[idx]:02x}"})
+    if len(gb) != len(cb):
+        strict_diffs.append({"offset": n, "stock_len": len(gb), "ours_len": len(cb)})
     return compared, matched, strict_diffs, vol_diffs
 
 
@@ -207,8 +209,18 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
                     issues.append(f"{name}: {key(gs)}: stock status={gs['status']} size={gs.get('size')} "
                                   f"ours status={cs['status']} size={cs.get('size')}")
                 elif diff_payload:
+                    if gs.get("status") == 0 and cs.get("status") == 0 and gs.get("pout") and not cs.get("pout"):
+                        issue = f"{name}: {key(gs)}: missing candidate payload"
+                        payload_issues.append(issue)
+                        payload_mismatches.append({
+                            "issue": issue,
+                            "first_diff": {"offset": 0, "stock_len": len(gs["pout"]) // 2, "ours_len": 0},
+                            "differing_bytes": len(gs["pout"]) // 2,
+                            "compared_bytes": 0,
+                        })
+                        continue
                     cmp_b, mat_b, s_diffs, v_diffs = compare_step_payload(gs, cs, masks)
-                    if cmp_b > 0:
+                    if cmp_b > 0 or s_diffs:
                         payload_checked_steps += 1
                         payload_bytes_compared += cmp_b
                         payload_bytes_matched += mat_b

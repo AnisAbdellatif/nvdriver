@@ -110,6 +110,37 @@ class ReplayDiffTests(unittest.TestCase):
         self.assertEqual(issues, [])
         self.assertEqual(metrics["status_match_rate_pct"], 100.0)
 
+    def test_unequal_and_missing_pout_and_util_v2_slots(self) -> None:
+        # Prefix candidate pout must not count as an exact match.
+        g = rd.step_of(_rm_control_rec(0x20800102, 4, 0, b"\x01\x02\x03\x04"), keep_payload=True)
+        c_short = rd.step_of(_rm_control_rec(0x20800102, 4, 0, b"\x01\x02"), keep_payload=True)
+        issues, metrics = rd.analyze_workload("short", [g], [c_short], diff_payload=True)
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(metrics["payload_exact_matches"], 0)
+
+        # Missing candidate pout must be reported.
+        c_missing = rd.step_of(_rm_control_rec(0x20800102, 4, 0, b""), keep_payload=True)
+        c_missing.pop("pout", None)
+        issues_m, metrics_m = rd.analyze_workload("missing", [g], [c_missing], diff_payload=True)
+        self.assertEqual(len(issues_m), 1)
+        self.assertEqual(metrics_m["payload_exact_matches"], 0)
+
+        # 0x2080a097 slot 4: percentage at +72..+76 is volatile, domain ID at +68..+72 is strict.
+        masks = rd.load_field_masks(ROOT / "tools/ioctl_capture/field_masks.json")
+        buf1 = bytearray(520)
+        buf2 = bytearray(520)
+        buf1[72] = 10
+        buf2[72] = 90
+        s1 = rd.step_of(_rm_control_rec(0x2080a097, 520, 0, bytes(buf1)), keep_payload=True)
+        s2 = rd.step_of(_rm_control_rec(0x2080a097, 520, 0, bytes(buf2)), keep_payload=True)
+        issues_u, metrics_u = rd.analyze_workload("util", [s1], [s2], masks=masks, diff_payload=True)
+        self.assertEqual(issues_u, [])
+        self.assertEqual(metrics_u["volatile_payload_steps"], 1)
+        buf2[68] = 1
+        s3 = rd.step_of(_rm_control_rec(0x2080a097, 520, 0, bytes(buf2)), keep_payload=True)
+        issues_u2, _ = rd.analyze_workload("util_id", [s1], [s3], masks=masks, diff_payload=True)
+        self.assertEqual(len(issues_u2), 1)
+
     def test_nv_ioctl_capture_c_compiles_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             so = Path(td) / "nv_ioctl_capture.so"
