@@ -210,6 +210,7 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
                                   f"ours status={cs['status']} size={cs.get('size')}")
                 elif diff_payload:
                     if gs.get("status") == 0 and cs.get("status") == 0 and gs.get("pout") and not cs.get("pout"):
+                        payload_checked_steps += 1
                         issue = f"{name}: {key(gs)}: missing candidate payload"
                         payload_issues.append(issue)
                         payload_mismatches.append({

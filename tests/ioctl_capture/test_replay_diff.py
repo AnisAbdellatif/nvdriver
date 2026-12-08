@@ -118,12 +118,14 @@ class ReplayDiffTests(unittest.TestCase):
         self.assertEqual(len(issues), 1)
         self.assertEqual(metrics["payload_exact_matches"], 0)
 
-        # Missing candidate pout must be reported.
+        # Missing candidate pout must be reported and counted in payload_checked_steps.
         c_missing = rd.step_of(_rm_control_rec(0x20800102, 4, 0, b""), keep_payload=True)
         c_missing.pop("pout", None)
-        issues_m, metrics_m = rd.analyze_workload("missing", [g], [c_missing], diff_payload=True)
+        issues_m, metrics_m = rd.analyze_workload("missing", [g, g], [g, c_missing], diff_payload=True)
         self.assertEqual(len(issues_m), 1)
-        self.assertEqual(metrics_m["payload_exact_matches"], 0)
+        self.assertEqual(metrics_m["payload_checked_steps"], 2)
+        self.assertEqual(metrics_m["payload_exact_matches"], 1)
+        self.assertEqual(metrics_m["payload_step_match_rate_pct"], 50.0)
 
         # 0x2080a097 slot 4: percentage at +72..+76 is volatile, domain ID at +68..+72 is strict.
         masks = rd.load_field_masks(ROOT / "tools/ioctl_capture/field_masks.json")
