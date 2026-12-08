@@ -13,7 +13,7 @@ shift $((OPTIND - 1)); [ "${1:-}" = -- ] && shift
 
 cd "$(dirname "$0")/.." || exit 1
 # Health gate from AGENTS.md section 2: nothing opens /dev/nvidia* on a sick driver.
-taint=$(cat /proc/sys/kernel/tainted 2>/dev/null || echo 0)
+taint=$(cat /proc/sys/kernel/tainted 2>/dev/null) || { echo "failed to read /proc/sys/kernel/tainted: stop"; exit 1; }
 if [ $((taint & 128)) -ne 0 ]; then echo "kernel oops taint ($taint): stop"; exit 1; fi
 if ps -eo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then echo "D-state nvidia task: stop"; exit 1; fi
 command -v nvidia-smi >/dev/null || { echo "no nvidia-smi"; exit 1; }
