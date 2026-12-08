@@ -1,6 +1,26 @@
 #!/usr/bin/env python3
 """Pure-FMA CUDA load via libcuda + JIT'd PTX (no nvcc/torch needed). usage: gpu_load.py SECONDS"""
-import ctypes as C, sys, time
+import ctypes as C, glob, os, sys, time
+
+# Health gate from AGENTS.md section 2: never open /dev/nvidia* on a sick driver.
+try:
+    taint = int(open("/proc/sys/kernel/tainted").read().strip())
+except OSError:
+    taint = 0
+if taint & 128:
+    sys.exit(f"kernel oops taint ({taint}): stop")
+for stat_path in glob.glob("/proc/[0-9]*/stat"):
+    try:
+        st = open(stat_path).read()
+        rp = st.rfind(")")
+        if rp == -1:
+            continue
+        comm = st[st.find("(") + 1:rp]
+        state = st[rp + 2:rp + 3]
+        if state == "D" and (comm.startswith("nv_open_q") or comm.startswith("nvidia")):
+            sys.exit(f"D-state {comm} task ({os.path.dirname(stat_path)}): stop")
+    except OSError:
+        pass
 
 PTX = b"""
 .version 8.0
