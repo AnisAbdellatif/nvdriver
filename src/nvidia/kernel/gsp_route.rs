@@ -7065,10 +7065,14 @@ pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
     ga10x::get(gpu).map(|g| g.mem.zero(phys, bytes).is_ok())
 }
 
-/// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
+/// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the flush or invalidate timed out.
 pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
     let g = ga10x::get(gpu)?;
-    let ok = g.mem.tlb_invalidate(0).is_ok();
+    let ok = g
+        .mem
+        .fb_flush()
+        .and_then(|()| g.mem.tlb_invalidate(0))
+        .is_ok();
     if !ok {
         crate::ga10x_gsp::error(g.pci, b"TLB invalidate timed out\0", 0, 0, 0, 0);
     }
@@ -7079,7 +7083,11 @@ pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
 /// pure GSP-RM or mixed Pre-GSP + GSP-RM hosts, #127).
 pub(crate) fn ga10x_flush_all() {
     ga10x::each_active(|g| {
-        if g.mem.tlb_invalidate(0).is_err() {
+        if g.mem
+            .fb_flush()
+            .and_then(|()| g.mem.tlb_invalidate(0))
+            .is_err()
+        {
             crate::ga10x_gsp::error(g.pci, b"TLB invalidate timed out\0", 0, 0, 0, 0);
         }
     });

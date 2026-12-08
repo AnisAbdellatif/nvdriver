@@ -816,6 +816,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
                     g.mem.unmap4k(root, c.flcn_ctx_va + off);
                     off += 0x1000;
                 }
+                let _ = g.mem.fb_flush();
                 let _ = g.mem.tlb_invalidate(root);
             }
         }
@@ -867,6 +868,7 @@ fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) 
         }
     }
     if any {
+        let _ = g.mem.fb_flush();
         let _ = g.mem.tlb_invalidate(0);
     }
 }
@@ -1583,6 +1585,7 @@ fn golden_run(
             off += 0x1000;
         }
     }
+    g.mem.fb_flush()?;
     g.mem.tlb_invalidate(0)?;
     // the channel (as NVIDIA's: GPFIFO none, 0x20 entries, flags PAGE_FIXED + ChID, PRIVILEGED; engine GR0)
     {
@@ -2058,11 +2061,16 @@ pub(crate) fn media_object_alloc(
                         g.mem.unmap4k(vas_root, va + u);
                         u += 0x1000;
                     }
+                    if off > 0 {
+                        let _ = g.mem.fb_flush();
+                        let _ = g.mem.tlb_invalidate(vas_root);
+                    }
                     g.mem.free(pa, sz);
                     return Err(err);
                 }
                 off += 0x1000;
             }
+            let _ = g.mem.fb_flush();
             let _ = g.mem.tlb_invalidate(vas_root);
             fw::wr64(p, 0x18, va).map_err(e)?;
             fw::wr32(p, 0x28, 0).map_err(e)?;
@@ -2083,6 +2091,7 @@ pub(crate) fn media_object_alloc(
                     g.mem.unmap4k(vas_root, va + off);
                     off += 0x1000;
                 }
+                let _ = g.mem.fb_flush();
                 let _ = g.mem.tlb_invalidate(vas_root);
             }
             g.mem.free(pa, sz);

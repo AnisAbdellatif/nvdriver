@@ -273,6 +273,25 @@ pub fn zero_vram_range<E>(
     Ok(())
 }
 
+/// Zeroes `[phys, phys + bytes)` via [`zero_vram_range`] and, when `bytes > 0`, flushes
+/// the GPU framebuffer (`NV_UFLUSH_FB_FLUSH`) before returning so GSP-RM and GPU engines
+/// never race with posted BAR1/PRAMIN zero writes.
+pub fn zero_vram_range_and_flush<E>(
+    phys: u64,
+    bytes: u64,
+    bar1_mapped: u64,
+    einval: E,
+    bar1_zero: impl FnMut(u64, u64) -> bool,
+    bar0_fill: impl FnMut(u64, u64) -> core::result::Result<(), E>,
+    mut fb_flush: impl FnMut() -> core::result::Result<(), E>,
+) -> core::result::Result<(), E> {
+    zero_vram_range(phys, bytes, bar1_mapped, einval, bar1_zero, bar0_fill)?;
+    if bytes > 0 {
+        fb_flush()?;
+    }
+    Ok(())
+}
+
 /// Main GR context buffer size matching 580.178.04 `kgraphicsGetMainCtxBufferSize_IMPL`
 /// (`bIncludeSubctxHeader = true`): when per-subcontext headers are supported (`0x20800a48`),
 /// round `gr_size[0]` (`0x20800a32`) up to 4 KiB and append `max_subctx * 4 KiB`
@@ -3622,6 +3641,91 @@ mod tests {
             ),
             Err(-110)
         );
+    }
+
+    #[test]
+    fn zero_vram_range_and_flush_orders_flush_after_zeroing_and_fails_closed() {
+        const MIB: u64 = 1 << 20;
+        let events = core::cell::RefCell::new(Vec::new());
+        assert_eq!(
+            zero_vram_range_and_flush(
+                255 * MIB,
+                2 * MIB,
+                256 * MIB,
+                -22i32,
+                |at, len| {
+                    events.borrow_mut().push(("bar1", at, len));
+                    true
+                },
+                |at, len| {
+                    events.borrow_mut().push(("bar0", at, len));
+                    Ok(())
+                },
+                || {
+                    events.borrow_mut().push(("flush", 0, 0));
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                ("bar1", 255 * MIB, MIB),
+                ("bar0", 256 * MIB, MIB),
+                ("flush", 0, 0),
+            ]
+        );
+
+        // Zero-length range must not issue a spurious FB flush.
+        let mut flushed = false;
+        assert_eq!(
+            zero_vram_range_and_flush(
+                0,
+                0,
+                256 * MIB,
+                -22i32,
+                |_, _| true,
+                |_, _| Ok(()),
+                || {
+                    flushed = true;
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert!(!flushed);
+
+        // Flush timeout fails closed; zeroing error skips flush.
+        assert_eq!(
+            zero_vram_range_and_flush(
+                0,
+                0x1000,
+                256 * MIB,
+                -22i32,
+                |_, _| true,
+                |_, _| Ok(()),
+                || Err(-110i32),
+            ),
+            Err(-110)
+        );
+        let mut flushed_on_err = false;
+        assert_eq!(
+            zero_vram_range_and_flush(
+                256 * MIB,
+                0x1000,
+                256 * MIB,
+                -22i32,
+                |_, _| true,
+                |_, _| Err(-5i32),
+                || {
+                    flushed_on_err = true;
+                    Ok(())
+                },
+            ),
+            Err(-5)
+        );
+        assert!(!flushed_on_err);
     }
 
     #[test]
