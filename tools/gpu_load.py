@@ -4,9 +4,10 @@ import ctypes as C, glob, os, sys, time
 
 # Health gate from AGENTS.md section 2: never open /dev/nvidia* on a sick driver.
 try:
-    taint = int(open("/proc/sys/kernel/tainted").read().strip())
-except OSError:
-    taint = 0
+    with open("/proc/sys/kernel/tainted") as f:
+        taint = int(f.read().strip())
+except (OSError, ValueError) as e:
+    sys.exit(f"failed to read /proc/sys/kernel/tainted ({e}): stop")
 if taint & 128:
     sys.exit(f"kernel oops taint ({taint}): stop")
 for stat_path in glob.glob("/proc/[0-9]*/stat"):
