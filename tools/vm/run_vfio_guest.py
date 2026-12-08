@@ -658,7 +658,7 @@ def companion_bdfs_for(bdf: str, sys_root: Path = Path("/sys")) -> List[str]:
     if not iommu_dir.is_dir():
         return []
     members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()])
-    return [m for m in members if m != bdf]
+    return [m for m in bindable_members(bdf, members) if m != bdf]
 
 
 def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
@@ -687,14 +687,15 @@ def stage_stock_kmods(stock_kmods_dir: Path, dst_dir: Path) -> bool:
     """Stage `nvidia.ko` (and optional `nvidia-uvm.ko`) from a host directory into `dst_dir`."""
     if not stock_kmods_dir.is_dir():
         return False
+    nvidia_ko = resolve_host_kmod(stock_kmods_dir, "nvidia.ko")
+    if nvidia_ko is None:
+        return False
     dst_dir.mkdir(parents=True, exist_ok=True)
-    staged_any = False
-    for base in ("nvidia", "nvidia-uvm"):
-        found = resolve_host_kmod(stock_kmods_dir, f"{base}.ko")
-        if found is not None:
-            stage_kmod(found, dst_dir, base)
-            staged_any = True
-    return staged_any
+    stage_kmod(nvidia_ko, dst_dir, "nvidia")
+    uvm_ko = resolve_host_kmod(stock_kmods_dir, "nvidia-uvm.ko")
+    if uvm_ko is not None:
+        stage_kmod(uvm_ko, dst_dir, "nvidia-uvm")
+    return True
 
 
 def build_initramfs(
@@ -759,6 +760,10 @@ def build_initramfs(
     staged_stock = False
     if driver == "stock" and stock_kmods_dir is not None:
         staged_stock = stage_stock_kmods(stock_kmods_dir, fs / "kmods/stock")
+        if not staged_stock:
+            raise FileNotFoundError(
+                f"--stock-kmods-dir {stock_kmods_dir} does not contain nvidia.ko (or compressed .ko.zst/.ko.xz/.ko.gz)"
+            )
 
     if driver == "stock":
         if staged_stock:
