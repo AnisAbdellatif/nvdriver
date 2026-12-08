@@ -3740,11 +3740,19 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 {
 	struct nv_rs_drm_device *nv_dev;
+	u32 i;
 
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev)
+		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev) {
+			for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+				cancel_delayed_work_sync(&nv_dev->crtcs[i].flip_retry_work);
+				mutex_lock(&nv_dev->crtcs[i].pending_lock);
+				nv_rs_crtc_clear_pending_locked(&nv_dev->crtcs[i], true);
+				mutex_unlock(&nv_dev->crtcs[i].pending_lock);
+			}
 			drm_kms_helper_poll_disable(nv_dev->dev);
+		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
 }

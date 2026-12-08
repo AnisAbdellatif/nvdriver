@@ -1306,19 +1306,23 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 			void __iomem *lut_map = ioremap_wc(lut_bar1, 32768U);
 
 			if (lut_map) {
+				bool lut_mem_ok, lut_ctx_ok = false;
+
 				nvdisp_fill_identity_lut_v2(lut_tmp);
 				memcpy_toio(lut_map, lut_tmp, 32768U);
 				wmb();
 				iounmap(lut_map);
-				if (nv_rs_modeset_gsp_register_mem(
-					    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
-					    NV_KMS_H_LUT_MEM, 0x0040U,
-					    lut_va.vram_offset, lut_va.size, 0, 0) == 0 &&
-				    nv_rs_modeset_gsp_alloc_ctxdma(
-					    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
-					    NV_KMS_H_SUBDEVICE, NV_KMS_H_LUT_CTX,
-					    NV_KMS_H_LUT_MEM, 0, 0,
-					    lut_va.size - 1) == 0 &&
+				lut_mem_ok = nv_rs_modeset_gsp_register_mem(
+					dev->gpu_id, h_client, NV_KMS_H_DEVICE,
+					NV_KMS_H_LUT_MEM, 0x0040U,
+					lut_va.vram_offset, lut_va.size, 0, 0) == 0;
+				if (lut_mem_ok)
+					lut_ctx_ok = nv_rs_modeset_gsp_alloc_ctxdma(
+						dev->gpu_id, h_client, NV_KMS_H_DEVICE,
+						NV_KMS_H_SUBDEVICE, NV_KMS_H_LUT_CTX,
+						NV_KMS_H_LUT_MEM, 0, 0,
+						lut_va.size - 1) == 0;
+				if (lut_ctx_ok &&
 				    nv_rs_modeset_gsp_bind_ctxdma(
 					    dev->gpu_id, h_client, NV_KMS_H_CORE_CH,
 					    NV_KMS_H_LUT_CTX) == 0) {
@@ -1337,6 +1341,12 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 						dev->identity_lut_ctxdma = NV_KMS_H_LUT_CTX;
 						dev->identity_lut_ready = true;
 					}
+				}
+				if (!dev->identity_lut_ready) {
+					if (lut_ctx_ok)
+						kms_rm_free(h_client, NV_KMS_H_DEVICE, NV_KMS_H_LUT_CTX);
+					if (lut_mem_ok)
+						kms_rm_free(h_client, NV_KMS_H_DEVICE, NV_KMS_H_LUT_MEM);
 				}
 			}
 			if (!dev->identity_lut_ready && lut_va.token)
@@ -3426,7 +3436,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_fb_width = commit->fb_width;
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
-	} else if (cursor_changed) {
+	}
+	if (!needs_modeset && commit->connector_type == NV_RS_KMS_CONN_HDMI && !hs->hw_hdmi_packets_ok)
+		hs->hw_hdmi_packets_ok = kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head); else if (cursor_changed) {
 		/* Fast Core update for cursor image/enable change without modeset or link retrain. */
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 128U))
 			return -EBUSY;
@@ -3527,7 +3539,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_COMP_CTRL, 0x00000000U);
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-					NVDISP_WIN_SET_ILUT_CONTROL, 0x00040509U);
+					NVDISP_WIN_SET_ILUT_CONTROL, 0x00040501U);
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_CTX_DMA_ILUT,
 					dev->identity_lut_ctxdma);
