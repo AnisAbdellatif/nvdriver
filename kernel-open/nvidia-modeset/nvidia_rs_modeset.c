@@ -662,6 +662,7 @@ struct nv_rs_kms_head_state {
 	u64  hw_cursor_handle_id;
 	u32  hw_cursor_w;
 	u32  hw_fb_format;
+	u32  hw_fb_width;
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head NVDisplay CRC32 DMA notifier (clc37dcrcnotif.h / nvkms-dma.c). */
 	struct nv_rs_modeset_dma_buf crc_notifier_buf;
@@ -2381,7 +2382,7 @@ static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *dev)
 		st = kms_rm_control(dev->h_client, NV_KMS_H_NVDISPLAY,
 				    NVC370_CMD_GET_CHANNEL_INFO, &p, sizeof(p));
 		if (st != 0)
-			return true;
+			return false;
 		if (p.channel_state == NVC370_CHANNEL_STATE_IDLE)
 			return true;
 		usleep_range(1000, 2000);
@@ -2469,10 +2470,11 @@ static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool e
 static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 head)
 {
 	u8 params[60];
-	/* AVI InfoFrame v2, len 13, RGB (Y=0) */
-	static const u8 avi_pkt[16] = {
-		0x82, 0x02, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+	/* AVI InfoFrame v2, len 13, RGB (Y=0): 3-byte header + checksum + 13 data bytes = 17 B */
+	static const u8 avi_pkt[17] = {
+		0x82, 0x02, 0x0d, 0x6f, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00
 	};
 	/* General Control Packet: clear AVMUTE (sb0 = 0x10) */
 	static const u8 gcp_pkt[10] = {
@@ -2986,6 +2988,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_cursor_handle_id = 0;
 		hs->hw_cursor_w = 0;
 		hs->hw_fb_format = 0;
+		hs->hw_fb_width = 0;
 		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
 		return idle_ok ? 0 : -EBUSY;
 	}
@@ -2994,6 +2997,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	needs_modeset = !hs->hw_active ||
 			hs->hw_dpy_id != commit->dpy_id ||
 			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
+			hs->hw_fb_width != commit->fb_width ||
 			(nvdisp_fourcc_is_10bpc(commit->fb_format) !=
 			 nvdisp_fourcc_is_10bpc(hs->hw_fb_format));
 	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
@@ -3071,7 +3075,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		kms_set_monitor_power_gsp(dev, commit->dpy_id, true);
 
-		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 320U)) {
+		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 384U)) {
 			hs->hw_active = false;
 			return -EBUSY;
 		}
@@ -3200,8 +3204,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_UPDATE, 1U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
-		(void)nvdisp_pb_wait_idle(core_ctrl, dev->core_put);
-		(void)kms_wait_core_idle_gsp(dev);
+		if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put) ||
+		    !kms_wait_core_idle_gsp(dev)) {
+			hs->hw_active = false;
+			return -EBUSY;
+		}
 		if (commit->connector_type == NV_RS_KMS_CONN_HDMI)
 			kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
 
@@ -3211,6 +3218,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_sor_proto = sor_proto;
 		hs->hw_mode = commit->mode;
 		hs->hw_fb_format = commit->fb_format;
+		hs->hw_fb_width = commit->fb_width;
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
 	} else if (cursor_changed) {
