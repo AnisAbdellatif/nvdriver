@@ -2275,6 +2275,7 @@ int main(int argc, char **argv)
 	const char *drm_path = "/dev/dri/card0";
 	const char *ms_override = NULL;
 	const char *want_connector = NULL;
+	int card_explicit = 0;
 	int pos = 0;
 	int i;
 	struct smoke_result r;
@@ -2288,12 +2289,14 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			drm_path = argv[++i];
+			card_explicit = 1;
 		} else if (strncmp(argv[i], "--card=", 7) == 0) {
 			if (argv[i][7] == '\0') {
 				fprintf(stderr, "missing argument for --card\n");
 				return 2;
 			}
 			drm_path = argv[i] + 7;
+			card_explicit = 1;
 		} else if (strcmp(argv[i], "--connector") == 0) {
 			if (i + 1 >= argc || argv[i + 1][0] == '\0') {
 				fprintf(stderr, "missing argument for --connector\n");
@@ -2310,10 +2313,14 @@ int main(int argc, char **argv)
 			fprintf(stderr, "unknown option: %s\n", argv[i]);
 			return 2;
 		} else if (pos == 0) {
-			if (argv[i][0] != '\0')
-				drm_path = argv[i];
+			if (argv[i][0] != '\0') {
+				if (card_explicit)
+					ms_override = argv[i];
+				else
+					drm_path = argv[i];
+			}
 			pos++;
-		} else if (pos == 1) {
+		} else if (pos == 1 && !card_explicit) {
 			if (argv[i][0] != '\0')
 				ms_override = argv[i];
 			pos++;

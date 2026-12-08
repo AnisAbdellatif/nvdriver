@@ -223,7 +223,7 @@ run_gl_egl_gbm_probe() {
         echo "error: NVIDIA DRM render node missing (${NV_RENDER_NODE:-unset})" >&2
         return 1
     }
-    out="$(timeout 15 "${PROBE}" "${NV_RENDER_NODE}")" || return $?
+    out="$(timeout 15 "${PROBE}" "${NV_RENDER_NODE}" --only-gles)" || return $?
     printf '%s\n' "${out}" >&2
     grep -qE 'gl_pixel=64,(12[4-9]|13[0-2]),191,255([^0-9]|$)' <<<"${out}" || return 1
     gles_line="$(grep -E '^gles_result=' <<<"${out}" | head -n 1 || true)"

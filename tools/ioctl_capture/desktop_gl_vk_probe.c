@@ -130,6 +130,7 @@ typedef void (*PFN_vkVoidFunction)(void);
 #define VK_SUCCESS 0
 #define VK_INCOMPLETE 5
 #define VK_WHOLE_SIZE (~0ULL)
+#define VK_QUEUE_FAMILY_IGNORED (~0U)
 #define VK_SUBPASS_EXTERNAL (~0U)
 #define VK_API_VERSION_1_0 ((1U << 22) | (0U << 12) | 0U)
 
@@ -149,6 +150,7 @@ typedef void (*PFN_vkVoidFunction)(void);
 #define VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO 40U
 #define VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO 42U
 #define VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO 43U
+#define VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER 44U
 
 #define VK_QUEUE_GRAPHICS_BIT 0x00000001U
 #define VK_FORMAT_R8G8B8A8_UNORM 37U
@@ -171,8 +173,11 @@ typedef void (*PFN_vkVoidFunction)(void);
 #define VK_PIPELINE_BIND_POINT_GRAPHICS 0U
 #define VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT 0x00000400U
 #define VK_PIPELINE_STAGE_TRANSFER_BIT 0x00001000U
+#define VK_PIPELINE_STAGE_HOST_BIT 0x00004000U
 #define VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT 0x00000100U
 #define VK_ACCESS_TRANSFER_READ_BIT 0x00000800U
+#define VK_ACCESS_TRANSFER_WRITE_BIT 0x00001000U
+#define VK_ACCESS_HOST_READ_BIT 0x00008000U
 #define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT 0x00000001U
 #define VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT 0x00000002U
 #define VK_MEMORY_PROPERTY_HOST_COHERENT_BIT 0x00000004U
@@ -308,6 +313,18 @@ typedef struct VkMemoryRequirements {
     VkDeviceSize alignment;
     uint32_t memoryTypeBits;
 } VkMemoryRequirements;
+
+typedef struct VkBufferMemoryBarrier {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags srcAccessMask;
+    VkFlags dstAccessMask;
+    uint32_t srcQueueFamilyIndex;
+    uint32_t dstQueueFamilyIndex;
+    VkBuffer buffer;
+    VkDeviceSize offset;
+    VkDeviceSize size;
+} VkBufferMemoryBarrier;
 
 typedef struct VkMemoryAllocateInfo {
     uint32_t sType;
@@ -536,6 +553,7 @@ typedef VkResult (*vkEndCommandBuffer_fn)(VkCommandBuffer);
 typedef void (*vkCmdBeginRenderPass_fn)(VkCommandBuffer, const VkRenderPassBeginInfo *, uint32_t);
 typedef void (*vkCmdEndRenderPass_fn)(VkCommandBuffer);
 typedef void (*vkCmdCopyImageToBuffer_fn)(VkCommandBuffer, VkImage, uint32_t, VkBuffer, uint32_t, const VkBufferImageCopy *);
+typedef void (*vkCmdPipelineBarrier_fn)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const void *, uint32_t, const VkBufferMemoryBarrier *, uint32_t, const void *);
 typedef VkResult (*vkCreateFence_fn)(VkDevice, const VkFenceCreateInfo *, const void *, VkFence *);
 typedef void (*vkDestroyFence_fn)(VkDevice, VkFence, const void *);
 typedef VkResult (*vkQueueSubmit_fn)(VkQueue, uint32_t, const VkSubmitInfo *, VkFence);
@@ -1003,6 +1021,7 @@ static int test_vulkan(const char *expect_renderer)
     LOAD_DEV_FN(vkCmdBeginRenderPass);
     LOAD_DEV_FN(vkCmdEndRenderPass);
     LOAD_DEV_FN(vkCmdCopyImageToBuffer);
+    LOAD_DEV_FN(vkCmdPipelineBarrier);
     LOAD_DEV_FN(vkCreateFence);
     LOAD_DEV_FN(vkDestroyFence);
     LOAD_DEV_FN(vkQueueSubmit);
@@ -1019,6 +1038,7 @@ static int test_vulkan(const char *expect_renderer)
     VkDeviceMemory buf_mem = 0;
     VkCommandPool cmd_pool = 0;
     VkFence fence = 0;
+    int work_pending = 0;
 
     if (!p_vkDestroyDevice || !p_vkGetDeviceQueue || !p_vkCreateImage || !p_vkDestroyImage ||
         !p_vkGetImageMemoryRequirements || !p_vkAllocateMemory || !p_vkFreeMemory ||
@@ -1029,8 +1049,8 @@ static int test_vulkan(const char *expect_renderer)
         !p_vkUnmapMemory || !p_vkCreateCommandPool || !p_vkDestroyCommandPool ||
         !p_vkAllocateCommandBuffers || !p_vkBeginCommandBuffer || !p_vkEndCommandBuffer ||
         !p_vkCmdBeginRenderPass || !p_vkCmdEndRenderPass || !p_vkCmdCopyImageToBuffer ||
-        !p_vkCreateFence || !p_vkDestroyFence || !p_vkQueueSubmit ||
-        !p_vkWaitForFences || !p_vkDeviceWaitIdle) {
+        !p_vkCmdPipelineBarrier || !p_vkCreateFence || !p_vkDestroyFence ||
+        !p_vkQueueSubmit || !p_vkWaitForFences || !p_vkDeviceWaitIdle) {
         fprintf(stderr, "vkGetDeviceProcAddr missing required core device symbols\n");
         goto cleanup;
     }
@@ -1283,6 +1303,19 @@ static int test_vulkan(const char *expect_renderer)
     region.imageExtent.depth = 1;
     p_vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &region);
 
+    VkBufferMemoryBarrier bmb;
+    memset(&bmb, 0, sizeof(bmb));
+    bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    bmb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bmb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bmb.buffer = buf;
+    bmb.offset = 0;
+    bmb.size = VK_WHOLE_SIZE;
+    p_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                           0, 0, NULL, 1, &bmb, 0, NULL);
+
     vres = p_vkEndCommandBuffer(cmd);
     if (vres != VK_SUCCESS) {
         fprintf(stderr, "vkEndCommandBuffer failed: %d\n", (int)vres);
@@ -1308,13 +1341,19 @@ static int test_vulkan(const char *expect_renderer)
         fprintf(stderr, "vkQueueSubmit failed: %d\n", (int)vres);
         goto cleanup;
     }
+    work_pending = 1;
 
     vres = p_vkWaitForFences(dev, 1, &fence, 1, 5000000000ULL);
     if (vres != VK_SUCCESS) {
         fprintf(stderr, "vkWaitForFences failed: %d\n", (int)vres);
         goto cleanup;
     }
-    p_vkDeviceWaitIdle(dev);
+    vres = p_vkDeviceWaitIdle(dev);
+    if (vres != VK_SUCCESS) {
+        fprintf(stderr, "vkDeviceWaitIdle failed: %d\n", (int)vres);
+        goto cleanup;
+    }
+    work_pending = 0;
 
     vres = p_vkMapMemory(dev, buf_mem, 0, 64 * 64 * 4, 0, &mapped);
     if (vres != VK_SUCCESS || !mapped) {
@@ -1336,16 +1375,22 @@ static int test_vulkan(const char *expect_renderer)
     rc = (matched_px == 4096) ? 0 : 7;
 
 cleanup:
-    if (fence) p_vkDestroyFence(dev, fence, NULL);
-    if (cmd_pool) p_vkDestroyCommandPool(dev, cmd_pool, NULL);
-    if (buf) p_vkDestroyBuffer(dev, buf, NULL);
-    if (buf_mem) p_vkFreeMemory(dev, buf_mem, NULL);
-    if (fb) p_vkDestroyFramebuffer(dev, fb, NULL);
-    if (rpass) p_vkDestroyRenderPass(dev, rpass, NULL);
-    if (img_view) p_vkDestroyImageView(dev, img_view, NULL);
-    if (img) p_vkDestroyImage(dev, img, NULL);
-    if (img_mem) p_vkFreeMemory(dev, img_mem, NULL);
-    if (dev && p_vkDestroyDevice) p_vkDestroyDevice(dev, NULL);
+    if (work_pending && dev && p_vkDeviceWaitIdle) {
+        if (p_vkDeviceWaitIdle(dev) == VK_SUCCESS)
+            work_pending = 0;
+    }
+    if (!work_pending) {
+        if (fence) p_vkDestroyFence(dev, fence, NULL);
+        if (cmd_pool) p_vkDestroyCommandPool(dev, cmd_pool, NULL);
+        if (buf) p_vkDestroyBuffer(dev, buf, NULL);
+        if (buf_mem) p_vkFreeMemory(dev, buf_mem, NULL);
+        if (fb) p_vkDestroyFramebuffer(dev, fb, NULL);
+        if (rpass) p_vkDestroyRenderPass(dev, rpass, NULL);
+        if (img_view) p_vkDestroyImageView(dev, img_view, NULL);
+        if (img) p_vkDestroyImage(dev, img, NULL);
+        if (img_mem) p_vkFreeMemory(dev, img_mem, NULL);
+        if (dev && p_vkDestroyDevice) p_vkDestroyDevice(dev, NULL);
+    }
     p_vkDestroyInstance(inst, NULL);
     printf("vk_result=%s device=%s\n", (rc == 0) ? "PASS" : "FAIL", reported_name);
     return rc;

@@ -14,7 +14,7 @@ Do **not** invent hardware values; fill `TBD` entries only from an attended stoc
 ## Safety & Preconditions
 
 - **AC power must be online** before any GPU or display test.
-- Follow [AGENTS.md section 2](AGENTS.md#2-machine-safety-rules-geodd03):
+- Follow [AGENTS.md section 2](../AGENTS.md#2-machine-safety-rules-geodd03):
   - Check `/proc/sys/kernel/tainted` (no oops/WARN) and `ps -eo stat,comm` (no `D`-state `nv_open_q`/`nvidia`) before opening `/dev/nvidia*`.
   - Wrap every command touching `/dev/nvidia*` in a short foreground `timeout`.
   - Never reset/remove a GPU via sysfs or `setpci`, never run unconfirmed `mmiotrace`, and never run `reboot`/`shutdown`/`poweroff` from an agent.
@@ -24,7 +24,7 @@ Do **not** invent hardware values; fill `TBD` entries only from an attended stoc
 
 | State | Meaning | Required Evidence |
 |---|---|---|
-| `AMD-driven hybrid` | AMD Phoenix iGPU owns the internal panel; NVIDIA dGPU acts as offload/render node only. | Internal panel connector (`eDP-*`) sits under `/sys/class/drm/card*-*/status` (`connected`) whose `device/vendor` is `0x1002` (`amdgpu`); NVIDIA (`0x10de`) DRM card shows no connected internal panel; `desktop_gl_vk_probe` on the `0x10de` render node still reports `NVIDIA` in `gles_result` / `vk_result`. |
+| `AMD-driven hybrid` | AMD Phoenix iGPU owns the internal panel; NVIDIA dGPU acts as offload/render node only. | Internal panel connector (`eDP-*`) is `connected` under `/sys/class/drm/cardN-*/status` where that DRM card's `/sys/class/drm/cardN/device/vendor` is `0x1002` (`amdgpu`); NVIDIA (`0x10de`) DRM card shows no connected internal panel; `desktop_gl_vk_probe` on the `0x10de` render node still reports `NVIDIA` in `gles_result` / `vk_result`. |
 | `NVIDIA-driven internal panel` | MUX / dGPU-only mode routes the internal panel directly to `0000:01:00.0`. | Internal panel connector (`eDP-*` or `DP-*`) is `connected` under the `0x10de` DRM card (`device/driver` is `nvidia` or `nvidia_rs`) with valid modes; `vulkaninfo --summary` and `desktop_gl_vk_probe --expect-renderer` confirm NVIDIA; active compositor (`gnome-shell` / Wayland) scans out via `0x10de`. |
 | `unknown` | Ownership cannot be proved (ambiguous sysfs, missing DRM card, software renderer, or unverified MUX state). | Missing/unmatched `0x10de` DRM card, disconnected or absent panel connectors on both GPUs, `llvmpipe`/non-NVIDIA renderer, or incomplete sysfs/log capture. Treat as **not ready** for display bring-up until classified. |
 
