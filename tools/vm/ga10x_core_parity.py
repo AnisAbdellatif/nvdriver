@@ -1132,8 +1132,8 @@ def pm_cycle(name, nv, st):
                     with open("/sys/power/pm_test", "w") as f:
                         f.write(prev_pm_test_sel)
                 except OSError as restore_err:
-                    if orig_err is None:
-                        raise RuntimeError(f"failed to restore /sys/power/pm_test to {prev_pm_test_sel!r}: {restore_err}") from restore_err
+                    ctx = f" (after {orig_err})" if orig_err is not None else ""
+                    raise RuntimeError(f"failed to restore /sys/power/pm_test to {prev_pm_test_sel!r}{ctx}: {restore_err}") from restore_err
     else:
         if name not in states:
             raise Skip(f"'{name}' not in /sys/power/state ({' '.join(states)})")
