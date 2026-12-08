@@ -2106,7 +2106,7 @@ pub fn write_system_info(out: &mut [u8], s: &SystemInfo) -> Result<()> {
     )?;
     wr32(out, 0x60, u32::from(s.revision))?;
     wr8(out, 0x68, s.oor_arch)?; // oorArch
-    wr64(out, 0x70, 1)?; // clPdbProperties bit 0 (PDB_PROP_CL_PCIE_CONFIG_ACCESSIBLE)
+    wr64(out, 0x70, (1u64 << 0) | (1u64 << 32))?; // clPdbProperties: PCIE_CONFIG_ACCESSIBLE | IO_COHERENT
     wr8(out, 0x7c, u8::from(s.behind_bridge))?; // bGpuBehindBridge
     wr8(out, 0x7d, u8::from(s.flr_supported))?; // bFlrSupported
     wr8(out, 0x7e, u8::from(s.bar0_64b))?; // b64bBar0Supported
@@ -3196,7 +3196,7 @@ mod tests {
         assert_eq!(rd64(&buf, 0x20).unwrap(), s.bdf);
         assert_eq!(rd32(&buf, 0x50).unwrap(), 0x09_2000);
         assert_eq!(rd32(&buf, 0x54).unwrap(), 0x1000);
-        assert_eq!(rd64(&buf, 0x70).unwrap(), 1);
+        assert_eq!(rd64(&buf, 0x70).unwrap(), (1u64 << 0) | (1u64 << 32));
         assert_eq!(buf[0x7c], 1);
         assert_eq!(buf[0x7d], 1);
         assert_eq!(buf[0x7e], 1);

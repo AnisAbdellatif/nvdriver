@@ -4561,6 +4561,16 @@ pub fn resolve_mapping_pte_attrs(
     Ok((pte_kind, read_only, volatile))
 }
 
+/// Resolves MMU v2 sysmem PTE CPU-cache snooping (`GMMU_APERTURE_SYS_COH` vs
+/// `GMMU_APERTURE_SYS_NONCOH`), matching 580.95.05 `virt_mem_allocator_gm107.c:433-447, 1341-1350`:
+/// `NVOS46_FLAGS_CACHE_SNOOP_ENABLE` (bit 4) selects `SYS_COH` (`true`); uncached/write-combined
+/// allocations (`cpu_cache != 0`) mapped with `CACHE_SNOOP_DISABLE` use `SYS_NONCOH` (`false`).
+/// CPU-cached (`cpu_cache == 0`), shared, and RUSD allocations remain `SYS_COH` (`true`).
+pub fn resolve_sysmem_coherent(dma_flags: u32, cpu_cache: u32, shared: bool, rusd: bool) -> bool {
+    const NVOS46_FLAGS_CACHE_SNOOP_ENABLE: u32 = 1 << 4;
+    (dma_flags & NVOS46_FLAGS_CACHE_SNOOP_ENABLE) != 0 || cpu_cache == 0 || shared || rusd
+}
+
 /// The mapping kind field (16:15) of a system memory mapping: REFLECTED alone is refused;
 /// the result is DIRECT.
 pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
@@ -6081,5 +6091,20 @@ mod tests {
         check(&mut table, 1, 0x10);
         table.drop_orphans(1, 0x10);
         check(&mut table, 1, 0x10);
+    }
+
+    #[test]
+    fn sysmem_coherent_follows_nvos46_cache_snoop_for_wc_and_uc() {
+        // WC (cache=2) and UC (cache=1) with NVOS46_FLAGS_CACHE_SNOOP_DISABLE -> SYS_NONCOH.
+        assert!(!resolve_sysmem_coherent(0, 2, false, false));
+        assert!(!resolve_sysmem_coherent(0x120, 2, false, false));
+        assert!(!resolve_sysmem_coherent(0, 1, false, false));
+        // Explicit NVOS46_FLAGS_CACHE_SNOOP_ENABLE (bit 4) -> SYS_COH.
+        assert!(resolve_sysmem_coherent(0x10, 2, false, false));
+        assert!(resolve_sysmem_coherent(0x130, 1, false, false));
+        // CPU-cached (WB, cache=0), shared, and RUSD remain SYS_COH.
+        assert!(resolve_sysmem_coherent(0, 0, false, false));
+        assert!(resolve_sysmem_coherent(0, 2, true, false));
+        assert!(resolve_sysmem_coherent(0, 2, false, true));
     }
 }
