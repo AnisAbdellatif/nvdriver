@@ -1305,6 +1305,8 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 		    lut_bar1 != 0ULL) {
 			void __iomem *lut_map = ioremap_wc(lut_bar1, 32768U);
 
+			bool lut_core_bound = false;
+
 			if (lut_map) {
 				bool lut_mem_ok, lut_ctx_ok = false;
 
@@ -1322,10 +1324,11 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 						NV_KMS_H_SUBDEVICE, NV_KMS_H_LUT_CTX,
 						NV_KMS_H_LUT_MEM, 0, 0,
 						lut_va.size - 1) == 0;
-				if (lut_ctx_ok &&
-				    nv_rs_modeset_gsp_bind_ctxdma(
-					    dev->gpu_id, h_client, NV_KMS_H_CORE_CH,
-					    NV_KMS_H_LUT_CTX) == 0) {
+				if (lut_ctx_ok)
+					lut_core_bound = nv_rs_modeset_gsp_bind_ctxdma(
+						dev->gpu_id, h_client, NV_KMS_H_CORE_CH,
+						NV_KMS_H_LUT_CTX) == 0;
+				if (lut_core_bound) {
 					bool lut_bind_ok = true;
 
 					for (h = 0; h < NV_RS_KMS_MAX_HEADS && lut_bind_ok; h++) {
@@ -1336,20 +1339,21 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 							    NV_KMS_H_LUT_CTX) != 0)
 							lut_bind_ok = false;
 					}
+					/* Retain VRAM token if any channel already holds a bind to
+					 * NV_KMS_H_LUT_CTX; teardown destroys h_client before freeing. */
+					dev->identity_lut_vram_token = lut_va.token;
 					if (lut_bind_ok) {
-						dev->identity_lut_vram_token = lut_va.token;
 						dev->identity_lut_ctxdma = NV_KMS_H_LUT_CTX;
 						dev->identity_lut_ready = true;
 					}
-				}
-				if (!dev->identity_lut_ready) {
+				} else {
 					if (lut_ctx_ok)
 						kms_rm_free(h_client, NV_KMS_H_DEVICE, NV_KMS_H_LUT_CTX);
 					if (lut_mem_ok)
 						kms_rm_free(h_client, NV_KMS_H_DEVICE, NV_KMS_H_LUT_MEM);
 				}
 			}
-			if (!dev->identity_lut_ready && lut_va.token)
+			if (!lut_core_bound && lut_va.token)
 				nv_rs_modeset_vram_free(dev->gpu_id, lut_va.token);
 		} else if (lut_va.token) {
 			nv_rs_modeset_vram_free(dev->gpu_id, lut_va.token);
