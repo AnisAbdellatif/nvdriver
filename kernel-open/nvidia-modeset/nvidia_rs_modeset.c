@@ -1584,6 +1584,32 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 	kfree(entry);
 }
 
+static void kms_release_dev_backing(struct nv_rs_kms_device *dev)
+{
+	int i;
+
+	dev->identity_lut_ready = false;
+	dev->identity_lut_ctxdma = 0;
+	if (dev->identity_lut_vram_token) {
+		nv_rs_modeset_vram_free(dev->gpu_id, dev->identity_lut_vram_token);
+		dev->identity_lut_vram_token = 0;
+	}
+	if (dev->core_pb.os_handle)
+		nv_rs_modeset_dma_free(&dev->core_pb);
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+		dev->heads[i].crc_notifier_ready = false;
+		dev->heads[i].crc_notifier_ctxdma = 0;
+		if (dev->heads[i].crc_notifier_buf.os_handle)
+			nv_rs_modeset_dma_free(&dev->heads[i].crc_notifier_buf);
+		if (dev->win_pb[i].os_handle)
+			nv_rs_modeset_dma_free(&dev->win_pb[i]);
+	}
+	if (dev->rm_open) {
+		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
+		dev->rm_open = false;
+	}
+}
+
 static void kms_close_device(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry, *tmp;
@@ -1637,27 +1663,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			pr_warn_ratelimited("nvidia_rs_modeset: failed to free RM root 0x%x on close\n",
 					    dev->h_client);
 	}
-	dev->identity_lut_ready = false;
-	dev->identity_lut_ctxdma = 0;
-	if (dev->identity_lut_vram_token) {
-		nv_rs_modeset_vram_free(dev->gpu_id, dev->identity_lut_vram_token);
-		dev->identity_lut_vram_token = 0;
-	}
-	if (dev->core_pb.os_handle)
-		nv_rs_modeset_dma_free(&dev->core_pb);
-	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-		dev->heads[i].crc_notifier_ready = false;
-		dev->heads[i].crc_notifier_ctxdma = 0;
-		if (dev->heads[i].crc_notifier_buf.os_handle)
-			nv_rs_modeset_dma_free(&dev->heads[i].crc_notifier_buf);
-		if (dev->win_pb[i].os_handle)
-			nv_rs_modeset_dma_free(&dev->win_pb[i]);
-	}
-	if (dev->rm_open) {
-		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
-		dev->rm_open = false;
-	}
 	if (dev->h_client == 0) {
+		kms_release_dev_backing(dev);
 		kfree(dev);
 	} else {
 		mutex_lock(&nv_rs_kms_lock);
@@ -3634,7 +3641,7 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	return ret;
 }
 
-static void kms_retry_pending_roots_locked(bool force_free)
+static void kms_retry_pending_roots_locked(bool force_free, struct list_head *freed_list)
 {
 	struct nv_rs_kms_device *dev, *tmp;
 
@@ -3642,26 +3649,38 @@ static void kms_retry_pending_roots_locked(bool force_free)
 		if (dev->h_client == 0 ||
 		    kms_rm_free(dev->h_client, 0, dev->h_client) == 0U) {
 			dev->h_client = 0;
-			list_del_init(&dev->link);
-			kfree(dev);
+			list_move_tail(&dev->link, freed_list);
 		} else if (force_free) {
 			pr_warn("nvidia_rs_modeset: dropping unfreed RM root 0x%x on exit\n",
 				dev->h_client);
-			list_del_init(&dev->link);
-			kfree(dev);
+			list_move_tail(&dev->link, freed_list);
 		}
+	}
+}
+
+static void kms_drain_freed_roots(struct list_head *freed_list)
+{
+	struct nv_rs_kms_device *dev, *tmp;
+
+	list_for_each_entry_safe(dev, tmp, freed_list, link) {
+		list_del_init(&dev->link);
+		kms_release_dev_backing(dev);
+		kfree(dev);
 	}
 }
 
 static void kms_root_retry_fn(struct work_struct *work)
 {
+	LIST_HEAD(freed_list);
+
 	(void)work;
 	mutex_lock(&nv_rs_kms_lock);
-	kms_retry_pending_roots_locked(false);
+	kms_retry_pending_roots_locked(false, &freed_list);
 	if (!list_empty(&nv_rs_kms_pending_roots) && nv_rs_kms_wq)
 		queue_delayed_work(nv_rs_kms_wq, &nv_rs_kms_root_retry_work,
 				   msecs_to_jiffies(100));
 	mutex_unlock(&nv_rs_kms_lock);
+	kms_drain_freed_roots(&freed_list);
 }
 
 static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
@@ -3673,6 +3692,11 @@ static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 		return 0;
 	mutex_lock(&nv_rs_kms_lock);
 	dev->retired = true;
+	if (dev->refcount > 1U) {
+		/* Preserve shared KMS session while surviving modeset clients hold refs. */
+		mutex_unlock(&nv_rs_kms_lock);
+		return -EBUSY;
+	}
 	if (dev->h_client != 0) {
 		if (kms_rm_free(dev->h_client, 0, dev->h_client) == 0U)
 			dev->h_client = 0;
@@ -8345,6 +8369,8 @@ static int __init nv_rs_modeset_init(void)
 
 static void __exit nv_rs_modeset_exit(void)
 {
+	LIST_HEAD(freed_list);
+
 	nv_rs_modeset_set_callbacks(NULL);
 	if (nv_rs_modeset_compat_registered) {
 		misc_deregister(&nv_rs_modeset_compat_misc);
@@ -8353,8 +8379,9 @@ static void __exit nv_rs_modeset_exit(void)
 	misc_deregister(&nv_rs_modeset_misc);
 	cancel_delayed_work_sync(&nv_rs_kms_root_retry_work);
 	mutex_lock(&nv_rs_kms_lock);
-	kms_retry_pending_roots_locked(true);
+	kms_retry_pending_roots_locked(true, &freed_list);
 	mutex_unlock(&nv_rs_kms_lock);
+	kms_drain_freed_roots(&freed_list);
 	if (nv_rs_kms_wq) {
 		destroy_workqueue(nv_rs_kms_wq);
 		nv_rs_kms_wq = NULL;
