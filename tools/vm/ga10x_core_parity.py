@@ -357,6 +357,15 @@ def check_fp64_int32_shfl(g):
     return "fp64 fma, int32, shfl.sync.bfly.b32"
 
 
+def _cleanup_cuda(cleanup_errors, c, fn, *args):
+    try:
+        rc = c.raw(fn, *args)
+        if rc:
+            cleanup_errors.append(f"{fn} rc={rc}")
+    except Exception as e:
+        cleanup_errors.append(f"{fn} raised {e}")
+
+
 def check_streams_pinned(g):
     c, n, S = g.cu, 1024, 4
     nb = n * 4
@@ -404,30 +413,21 @@ def check_streams_pinned(g):
                 raise RuntimeError(f"stream {s}: D2D gather result mismatch")
         return f"{S} streams, event_ms={ms.value:.3f}"
     finally:
+        cleanup_errors = []
         for st in ([final] if final is not None else []) + streams:
-            try:
-                c.raw("cuStreamSynchronize", st)
-            except Exception:
-                pass
-            try:
-                c.raw("cuStreamDestroy_v2", st)
-            except Exception:
-                pass
+            _cleanup_cuda(cleanup_errors, c, "cuStreamSynchronize", st)
+            _cleanup_cuda(cleanup_errors, c, "cuStreamDestroy_v2", st)
         for ev in evs:
-            try:
-                c.raw("cuEventDestroy_v2", ev)
-            except Exception:
-                pass
+            _cleanup_cuda(cleanup_errors, c, "cuEventDestroy_v2", ev)
         for p in src + dst + ([pin_big] if pin_big is not None and pin_big.value else []):
-            try:
-                c.raw("cuMemFreeHost", p)
-            except Exception:
-                pass
+            _cleanup_cuda(cleanup_errors, c, "cuMemFreeHost", p)
         for dbuf in d + ([big] if big is not None else []):
             try:
                 g.free(dbuf)
-            except Exception:
-                pass
+            except Exception as e:
+                cleanup_errors.append(f"free raised {e}")
+        if cleanup_errors and sys.exc_info()[0] is None:
+            raise RuntimeError(f"cleanup failed: {'; '.join(cleanup_errors)}")
 
 
 def check_async_alloc(g):
@@ -461,24 +461,15 @@ def check_async_alloc(g):
             raise RuntimeError(f"cuMemAllocAsync buffer wrong: distinct values {sorted(vals)[:4]} want {{42}}")
         return "alloc/memset/kernel/D2H/free all stream-ordered"
     finally:
+        cleanup_errors = []
         if p is not None:
-            try:
-                c.raw("cuMemFreeAsync", p, st)
-            except Exception:
-                pass
-        try:
-            c.raw("cuStreamSynchronize", st)
-        except Exception:
-            pass
+            _cleanup_cuda(cleanup_errors, c, "cuMemFreeAsync", p, st)
+        _cleanup_cuda(cleanup_errors, c, "cuStreamSynchronize", st)
         if pin is not None and pin.value:
-            try:
-                c.raw("cuMemFreeHost", pin)
-            except Exception:
-                pass
-        try:
-            c.raw("cuStreamDestroy_v2", st)
-        except Exception:
-            pass
+            _cleanup_cuda(cleanup_errors, c, "cuMemFreeHost", pin)
+        _cleanup_cuda(cleanup_errors, c, "cuStreamDestroy_v2", st)
+        if cleanup_errors and sys.exc_info()[0] is None:
+            raise RuntimeError(f"cleanup failed: {'; '.join(cleanup_errors)}")
 
 
 def check_managed(g):
@@ -1122,25 +1113,34 @@ def pm_cycle(name, nv, st):
         if not os.access("/sys/power/pm_test", os.W_OK) or "freeze" not in states:
             raise Skip("/sys/power/pm_test not writable or freeze unsupported (needs CONFIG_PM_DEBUG)")
         prev_pm_test = open("/sys/power/pm_test").read().strip()
+        selected = [tok[1:-1] for tok in prev_pm_test.split() if tok.startswith("[") and tok.endswith("]")]
+        prev_pm_test_sel = selected[0] if selected else (prev_pm_test.split()[0] if prev_pm_test else "none")
         wrote_pm_test = False
         orig_err = None
         try:
-            open("/sys/power/pm_test", "w").write("devices")
+            with open("/sys/power/pm_test", "w") as f:
+                f.write("devices")
             wrote_pm_test = True
-            open("/sys/power/state", "w").write("freeze")  # resumes by itself after the test delay
+            with open("/sys/power/state", "w") as f:
+                f.write("freeze")  # resumes by itself after the test delay
         except OSError as e:
             orig_err = Skip(f"pm_test devices suspend refused: {e}")
             raise orig_err
         finally:
             if wrote_pm_test:
                 try:
-                    open("/sys/power/pm_test", "w").write(prev_pm_test)
+                    with open("/sys/power/pm_test", "w") as f:
+                        f.write(prev_pm_test_sel)
                 except OSError as restore_err:
                     if orig_err is None:
-                        raise RuntimeError(f"failed to restore /sys/power/pm_test to {prev_pm_test!r}: {restore_err}") from restore_err
+                        raise RuntimeError(f"failed to restore /sys/power/pm_test to {prev_pm_test_sel!r}: {restore_err}") from restore_err
     else:
         if name not in states:
             raise Skip(f"'{name}' not in /sys/power/state ({' '.join(states)})")
+        if os.path.exists("/sys/power/pm_test"):
+            pm_test_val = open("/sys/power/pm_test").read().strip()
+            if "[none]" not in pm_test_val.split() and pm_test_val != "none":
+                raise Skip(f"/sys/power/pm_test is not 'none' ({pm_test_val!r}); refusing fake {name} suspend")
         if name == "freeze" and has_9p_root_or_repo() and os.path.exists("/proc/acpi/wakeup"):
             wake_lines = [l for l in open("/proc/acpi/wakeup").read().splitlines()[1:] if "*enabled" in l]
             if not wake_lines:
