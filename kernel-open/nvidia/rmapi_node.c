@@ -7866,7 +7866,11 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     if (!context)
         return -ENOMEM;
     mutex_lock(&nv_rs_rmapi_lock);
+#ifndef NV_RS_PCI_TEST_EDU
     if (!node->live || (!node->owner && !node->is_platform)) {
+#else
+    if (!node->live) {
+#endif
         mutex_unlock(&nv_rs_rmapi_lock);
         kfree(context);
         return -ENODEV;
