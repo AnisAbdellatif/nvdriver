@@ -2621,11 +2621,12 @@ static void nv_rs_crtc_clear_pending_locked(struct nv_rs_drm_crtc *nv_crtc,
 	nv_crtc->has_pending_commit = false;
 	nv_crtc->pending_retries = 0;
 	if (cancel_event && nv_crtc->pending_event) {
-		struct drm_device *dev = nv_crtc->base.dev;
 		struct drm_pending_vblank_event *ev = nv_crtc->pending_event;
 
 		nv_crtc->pending_event = NULL;
-		drm_event_cancel_free(dev, &ev->base);
+		if (ev->base.fence)
+			dma_fence_set_error(ev->base.fence, -EIO);
+		nv_rs_crtc_complete_event(&nv_crtc->base, ev);
 	}
 }
 
