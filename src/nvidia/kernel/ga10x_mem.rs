@@ -334,14 +334,19 @@ impl Ga10xMem {
         }
     }
 
-    /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
-    /// and pulses `NV_UFLUSH_FB_FLUSH` (`BAR0 + 0x70000`) so Display FE and GPU engines observe
-    /// updated instance memory and page tables immediately before `tlb_invalidate()`.
+    /// Drains any posted BAR1 WC writes (matching `kbusFlushSingle_GV100` `BUS_FLUSH_VIDEO_MEMORY`)
+    /// or BAR0 PRAMIN writes (`BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW`) and pulses
+    /// `NV_UFLUSH_FB_FLUSH` (`BAR0 + 0x70000`) so GSP-RM, Display FE, and GPU engines observe
+    /// updated instance memory, zeroed VRAM, and page tables before consumption or `tlb_invalidate()`.
     /// Returns `Err(ETIMEDOUT)` if the flush busy bits remain set after polling.
     pub fn fb_flush(&self) -> Result<(), i32> {
+        let mut bar1_drained = false;
         if self.pt_wc {
             let mut dummy = 0u64;
-            let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
+            bar1_drained = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) } == 0;
+        }
+        if !bar1_drained {
+            let _ = self.regs.rd(PRAMIN);
         }
         self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
         if fw::fb_flush_wait(
@@ -619,7 +624,7 @@ impl Ga10xMem {
             self.int_used += (n as u64) << 12;
             self.int_peak = self.int_peak.max(self.int_used);
             let pa = self.int_floor + ((i as u64) << 12);
-            if self.fill(pa, 0, (n as u64) << 12).is_err() {
+            if self.fill(pa, 0, (n as u64) << 12).is_err() || self.fb_flush().is_err() {
                 self.free(pa, size);
                 return None;
             }
@@ -833,12 +838,15 @@ impl Ga10xMem {
             small = Some(pt);
         }
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
-        let r = kind.replace_bar1_root(self, root, old, entry, self.info.fb_length, || {
-            self.bar1_check(vram)
+        // Drain the BAR1 WC page-table writes before the root swap makes them walkable.
+        let r = self.fb_flush().map_err(|e| (e, Ok(()))).and_then(|()| {
+            kind.replace_bar1_root(self, root, old, entry, self.info.fb_length, || {
+                self.bar1_check(vram)
+            })
         });
         if let Err((e, rollback)) = r {
             // without the invalidate the GPU may still walk these tables: then they stay allocated
-            if rollback.is_ok() {
+            if self.fb_flush().is_ok() && rollback.is_ok() {
                 self.free(pd0, (n_pd0 as u64) << 12);
                 self.free(pd1, uppers << 12);
                 if let Some(pt) = small {
@@ -890,13 +898,14 @@ impl Ga10xMem {
     /// for any tail at or above `bar1_mapped`, failing closed if any byte cannot be zeroed.
     #[inline(never)]
     pub fn zero(&self, phys: u64, bytes: u64) -> Result<(), i32> {
-        fw::zero_vram_range(
+        fw::zero_vram_range_and_flush(
             phys,
             bytes,
             self.bar1_mapped,
             EINVAL,
             |at, len| unsafe { nv_rs_pci_bar1_zero(self.regs.0, at, len) } == 0,
             |at, len| self.fill(at, 0, len),
+            || self.fb_flush(),
         )
     }
 
