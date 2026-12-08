@@ -142,6 +142,8 @@ class ReplayDiffTests(unittest.TestCase):
         s3 = rd.step_of(_rm_control_rec(0x2080a097, 520, 0, bytes(buf2)), keep_payload=True)
         issues_u2, _ = rd.analyze_workload("util_id", [s1], [s3], masks=masks, diff_payload=True)
         self.assertEqual(len(issues_u2), 1)
+        with self.assertRaises(FileNotFoundError):
+            rd.load_field_masks("/nonexistent/field_masks.json")
 
     def test_nv_ioctl_capture_c_compiles_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as td:

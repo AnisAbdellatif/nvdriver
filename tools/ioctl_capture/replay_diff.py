@@ -48,6 +48,8 @@ def u32(b, off):
 def load_field_masks(path=None):
     target = Path(path) if path else DEFAULT_MASKS_PATH
     if not target.is_file():
+        if path is not None:
+            raise FileNotFoundError(f"field masks file not found: {target}")
         return {"controls": {}, "allocs": {}}
     data = json.loads(target.read_text())
     return {
