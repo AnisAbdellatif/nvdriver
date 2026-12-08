@@ -382,6 +382,7 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NVDISP_HEAD_SET_RASTER_SYNC    0x0068U
 #define NVDISP_HEAD_SET_RASTER_BLK_END 0x006cU
 #define NVDISP_HEAD_SET_RASTER_BLK_ST  0x0070U
+#define NVDISP_HEAD_SET_DITHER_CTRL    0x0018U
 #define NVDISP_HEAD_SET_CTX_CURSOR0    0x0088U
 #define NVDISP_HEAD_SET_CTX_CURSOR1    0x008cU
 #define NVDISP_HEAD_SET_OFF_CURSOR0    0x0090U
@@ -389,6 +390,14 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NVDISP_HEAD_SET_STORAGE_CURSOR 0x0098U
 #define NVDISP_HEAD_SET_CTRL_CURSOR    0x009cU
 #define NVDISP_HEAD_SET_CTRL_CURSOR_COMP 0x00a0U
+#define NVDISP_HEAD_SET_CURSOR_COMPOSITION 0x00a0U
+#define NVDISP_HEAD_SET_OCSC0_CONTROL  0x0240U
+#define NVDISP_HEAD_SET_OCSC0_C00      0x0244U
+#define NVDISP_HEAD_SET_OCSC0_C11      0x0258U
+#define NVDISP_HEAD_SET_OCSC0_C22      0x026cU
+#define NVDISP_HEAD_SET_OLUT_CONTROL   0x0280U
+#define NVDISP_HEAD_SET_CTX_DMA_OLUT   0x0288U
+#define NVDISP_HEAD_SET_OFFSET_OLUT    0x028cU
 #define NVDISP_HEAD_SET_PCLK_FREQ_HI   0x00c0U
 #define NVDISP_HEAD_SET_PCLK_MAX_HI    0x00c4U
 #define NVDISP_HEAD_SET_CUR_ADDR_HI    0x0170U
@@ -418,6 +427,9 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NVDISP_WIN_SET_COMP_ALPHA      0x02f0U
 #define NVDISP_WIN_SET_COMP_FACTOR     0x02f4U
 #define NVDISP_WIN_SET_CONTROL         0x0308U
+#define NVDISP_WIN_SET_ILUT_CONTROL    0x0440U
+#define NVDISP_WIN_SET_CTX_DMA_ILUT    0x0444U
+#define NVDISP_WIN_SET_OFFSET_ILUT     0x0448U
 #define NVDISP_WIN_SET_SURF_HI_ISO0    0x0658U
 #define NVDISP_WIN_SET_SURF_LO_ISO0    0x0670U
 
@@ -450,6 +462,8 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NV_KMS_H_CURSOR_CH_BASE  0x00080040U
 #define NV_KMS_H_CRC_MEM_BASE    0x00080050U
 #define NV_KMS_H_CRC_CTX_BASE    0x00080058U
+#define NV_KMS_H_LUT_MEM         0x00080060U
+#define NV_KMS_H_LUT_CTX         0x00080061U
 #define NVDISP_HEAD_SET_CONTEXT_DMA_CRC 0x0180U
 #define NVDISP_HEAD_SET_CRC_CONTROL     0x0184U
 #define NV_KMS_H_FB_MEM_BASE     0x00090000U
@@ -686,6 +700,9 @@ struct nv_rs_kms_device {
 	struct nv_rs_kms_gpu_caps caps;
 	void __iomem *disp_bar0;
 	struct nv_rs_modeset_dma_buf core_pb;
+	u64 identity_lut_vram_token;
+	u32 identity_lut_ctxdma;
+	bool identity_lut_ready;
 	u32 core_put;
 	struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
 	u32 win_put[NV_RS_KMS_MAX_HEADS];
@@ -1076,6 +1093,43 @@ static u32 kms_get_boot_displays(u32 h_client)
 	return params.boot_display_mask;
 }
 
+/* Populate 1029-entry NV_LUT_V2 identity ramps:
+ *  - +0x0000 (16 KiB): FP16 (matches _nv000378kms) for Window ILUT (SEGMENTED)
+ *  - +0x4000 (16 KiB): 16-bit UNORM for Core OLUT (DIRECT10)
+ */
+static void nvdisp_fill_identity_lut_v2(void *cpu_va)
+{
+	u16 *entries = (u16 *)cpu_va;
+	u16 *olut = (u16 *)((u8 *)cpu_va + 16384U);
+	u32 i;
+
+	memset(cpu_va, 0, 32768U);
+	for (i = 0; i < 1024U; i++) {
+		u16 fp16 = 0U;
+		u16 unorm16 = (u16)((i << 6) | (i >> 4));
+
+		if (i > 0U) {
+			u32 msb = (u32)(fls(i) - 1);
+			u32 exp = 5U + msb;
+			u32 mant = (i << (10U - msb)) & 0x3ffU;
+			fp16 = (u16)((exp << 10) | mant);
+		}
+		entries[(4U + i) * 4U + 0U] = fp16;
+		entries[(4U + i) * 4U + 1U] = fp16;
+		entries[(4U + i) * 4U + 2U] = fp16;
+		olut[(4U + i) * 4U + 0U] = unorm16;
+		olut[(4U + i) * 4U + 1U] = unorm16;
+		olut[(4U + i) * 4U + 2U] = unorm16;
+	}
+	entries[(4U + 1024U) * 4U + 0U] = entries[(4U + 1023U) * 4U + 0U];
+	entries[(4U + 1024U) * 4U + 1U] = entries[(4U + 1023U) * 4U + 1U];
+	entries[(4U + 1024U) * 4U + 2U] = entries[(4U + 1023U) * 4U + 2U];
+	olut[(4U + 1024U) * 4U + 0U] = 0xffffU;
+	olut[(4U + 1024U) * 4U + 1U] = 0xffffU;
+	olut[(4U + 1024U) * 4U + 2U] = 0xffffU;
+	wmb();
+}
+
 static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 {
 	u32 h_client = 0;
@@ -1232,6 +1286,65 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 				}
 			}
 		}
+	}
+
+	if (dev->hw_channels_ready &&
+	    dev->caps.core_channel_class >= 0xc57dU &&
+	    dev->caps.core_channel_class < 0xc97dU) {
+		struct nv_rs_modeset_vram_alloc lut_va;
+		u64 lut_bar1 = 0;
+		void *lut_tmp = kmalloc(32768U, GFP_KERNEL);
+
+		memset(&lut_va, 0, sizeof(lut_va));
+		if (lut_tmp &&
+		    nv_rs_modeset_vram_alloc(dev->gpu_id, 65536ULL, 65536ULL,
+					     1U, &lut_va) == 0 &&
+		    lut_va.size >= 32768ULL &&
+		    nv_rs_modeset_vram_bar1_info(dev->gpu_id, lut_va.vram_offset,
+						 lut_va.size, &lut_bar1) == 0 &&
+		    lut_bar1 != 0ULL) {
+			void __iomem *lut_map = ioremap_wc(lut_bar1, 32768U);
+
+			if (lut_map) {
+				nvdisp_fill_identity_lut_v2(lut_tmp);
+				memcpy_toio(lut_map, lut_tmp, 32768U);
+				wmb();
+				iounmap(lut_map);
+				if (nv_rs_modeset_gsp_register_mem(
+					    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
+					    NV_KMS_H_LUT_MEM, 0x0040U,
+					    lut_va.vram_offset, lut_va.size, 0, 0) == 0 &&
+				    nv_rs_modeset_gsp_alloc_ctxdma(
+					    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
+					    NV_KMS_H_SUBDEVICE, NV_KMS_H_LUT_CTX,
+					    NV_KMS_H_LUT_MEM, 0, 0,
+					    lut_va.size - 1) == 0 &&
+				    nv_rs_modeset_gsp_bind_ctxdma(
+					    dev->gpu_id, h_client, NV_KMS_H_CORE_CH,
+					    NV_KMS_H_LUT_CTX) == 0) {
+					bool lut_bind_ok = true;
+
+					for (h = 0; h < NV_RS_KMS_MAX_HEADS && lut_bind_ok; h++) {
+						if (dev->win_ready[h] &&
+						    nv_rs_modeset_gsp_bind_ctxdma(
+							    dev->gpu_id, h_client,
+							    NV_KMS_H_WIN_CH_BASE + h,
+							    NV_KMS_H_LUT_CTX) != 0)
+							lut_bind_ok = false;
+					}
+					if (lut_bind_ok) {
+						dev->identity_lut_vram_token = lut_va.token;
+						dev->identity_lut_ctxdma = NV_KMS_H_LUT_CTX;
+						dev->identity_lut_ready = true;
+					}
+				}
+			}
+			if (!dev->identity_lut_ready && lut_va.token)
+				nv_rs_modeset_vram_free(dev->gpu_id, lut_va.token);
+		} else if (lut_va.token) {
+			nv_rs_modeset_vram_free(dev->gpu_id, lut_va.token);
+		}
+		kfree(lut_tmp);
 	}
 
 	dev->rm_disp_ready = true;
@@ -1509,6 +1622,12 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		else
 			pr_warn_ratelimited("nvidia_rs_modeset: failed to free RM root 0x%x on close\n",
 					    dev->h_client);
+	}
+	dev->identity_lut_ready = false;
+	dev->identity_lut_ctxdma = 0;
+	if (dev->identity_lut_vram_token) {
+		nv_rs_modeset_vram_free(dev->gpu_id, dev->identity_lut_vram_token);
+		dev->identity_lut_vram_token = 0;
 	}
 	if (dev->core_pb.os_handle)
 		nv_rs_modeset_dma_free(&dev->core_pb);
@@ -2880,6 +2999,24 @@ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 {
 	bool cur_valid = false;
 
+	if (dev->caps.core_channel_class == 0xc77dU) {
+		u32 ctx = commit->cursor_mem && commit->cursor_w ?
+			commit->cursor_mem->rm_ctxdma_handle : 0U;
+		u32 ctrl = ctx ? 0x800000cfU | (nvdisp_cursor_size_code(commit->cursor_w) << 8) :
+			nvdisp_cursor_ctrl_disabled(dev);
+
+		/* R580 Evo3 writes both cursor slots even in mono mode. */
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_STORAGE_CURSOR, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_CTX_CURSOR0, ctx);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_CTX_CURSOR0 + 4U, ctx);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_OFF_CURSOR0, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_OFF_CURSOR0 + 4U, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_CTRL_CURSOR, ctrl);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_CURSOR_COMPOSITION,
+				ctx ? 0x72ffU : 0x02ffU);
+		return;
+	}
+
 	if (commit->cursor_mem && commit->cursor_w > 0) {
 		u32 sz_code = nvdisp_cursor_size_code(commit->cursor_w);
 		/* ENABLE=1 (bit 31) | SIZE (sz_code << 8, bits 9:8) | FORMAT=A8R8G8B8 (0xcf, bits 7:0). */
@@ -3117,7 +3254,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		kms_set_monitor_power_gsp(dev, commit->dpy_id, true);
 
-		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 384U)) {
+		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put,
+					 dev->caps.core_channel_class == 0xc77dU ? 448U : 384U)) {
 			hs->hw_active = false;
 			return -EBUSY;
 		}
@@ -3241,6 +3379,26 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					(crc_src << 12) | (win & 0x1fU));
 		}
 
+		if (dev->caps.core_channel_class == 0xc77dU && dev->identity_lut_ready) {
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_DITHER_CTRL, 0x00000411U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_OCSC0_CONTROL, 0x00000001U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_OCSC0_C00, 0x00010000U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_OCSC0_C11, 0x00010000U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_OCSC0_C22, 0x00010000U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_OLUT_CONTROL, 0x00040509U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_CTX_DMA_OLUT,
+					dev->identity_lut_ctxdma);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_OFFSET_OLUT, 16384U >> 8);
+		}
+
 		kms_hw_push_cursor_core(dev, hbase, commit);
 
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
@@ -3270,8 +3428,28 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_cursor_w = commit->cursor_w;
 	} else if (cursor_changed) {
 		/* Fast Core update for cursor image/enable change without modeset or link retrain. */
-		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U))
+		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 128U))
 			return -EBUSY;
+		if (dev->caps.core_channel_class == 0xc77dU && dev->identity_lut_ready) {
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_DITHER_CTRL, 0x00000411U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_OCSC0_CONTROL, 0x00000001U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_OCSC0_C00, 0x00010000U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_OCSC0_C11, 0x00010000U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_OCSC0_C22, 0x00010000U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_OLUT_CONTROL, 0x00040509U);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_CTX_DMA_OLUT,
+					dev->identity_lut_ctxdma);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					hbase + NVDISP_HEAD_SET_OFFSET_OLUT, 16384U >> 8);
+		}
+
 		kms_hw_push_cursor_core(dev, hbase, commit);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_UPDATE, 1U);
@@ -3345,7 +3523,17 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				NVDISP_WIN_SET_INPUT_SCALER, 0x00000011U);
 		/* NVC57E+ (NvDisplay 3+): without an ILUT ContextDMA, non-FP16 surfaces
 		 * require SET_COMPOSITION_CONTROL_BYPASS_ENABLE (bit 16 = 0x00010000). */
-		if (dev->caps.window_channel_class >= 0xc57eU) {
+		if (dev->caps.core_channel_class == 0xc77dU && dev->identity_lut_ready) {
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					NVDISP_WIN_SET_COMP_CTRL, 0x00000000U);
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					NVDISP_WIN_SET_ILUT_CONTROL, 0x00040509U);
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					NVDISP_WIN_SET_CTX_DMA_ILUT,
+					dev->identity_lut_ctxdma);
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					NVDISP_WIN_SET_OFFSET_ILUT, 0U);
+		} else if (dev->caps.window_channel_class >= 0xc57eU) {
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_COMP_CTRL, 0x00010000U);
 		} else {
