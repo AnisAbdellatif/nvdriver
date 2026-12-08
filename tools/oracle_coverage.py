@@ -246,9 +246,11 @@ def main(argv: list[str] | None = None) -> int:
         out_path.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
     exit_code = report.get("exit_code", 0)
-    if isinstance(exit_code, int):
+    if isinstance(exit_code, int) and exit_code != 0:
         return exit_code
-    return 1 if exit_code else 0
+    if exit_code or report.get("error"):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

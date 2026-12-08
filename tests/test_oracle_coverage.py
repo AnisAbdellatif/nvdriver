@@ -70,7 +70,7 @@ class OracleCoverageTests(unittest.TestCase):
         self.assertEqual(len(cov["uncovered_blocks"]), 1)
         self.assertEqual(cov["uncovered_blocks"][0]["start"], "0x10001004")
 
-    def test_nonzero_system_exit_propagates_through_main(self) -> None:
+    def test_nonzero_system_exit_and_no_emulator_error_propagate(self) -> None:
         import tempfile
         from unittest.mock import patch
 
@@ -80,6 +80,12 @@ class OracleCoverageTests(unittest.TestCase):
             with patch("sys.modules", sys.modules.copy()):
                 rc = oc.main([str(script)])
             self.assertEqual(rc, 2)
+
+            noop_script = Path(tmp) / "noop_oracle.py"
+            noop_script.write_text("pass\n")
+            with patch("sys.modules", sys.modules.copy()):
+                rc2 = oc.main([str(noop_script)])
+            self.assertEqual(rc2, 1)
 
 
 if __name__ == "__main__":
