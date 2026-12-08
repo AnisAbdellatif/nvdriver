@@ -4,7 +4,7 @@ import ctypes as C, sys, time
 
 PTX = b"""
 .version 8.0
-.target sm_89
+.target sm_86
 .address_size 64
 .visible .entry spin(.param .u64 out, .param .u32 iters)
 {
