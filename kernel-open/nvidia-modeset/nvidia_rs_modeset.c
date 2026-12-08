@@ -1106,7 +1106,7 @@ static void nvdisp_fill_identity_lut_v2(void *cpu_va)
 	memset(cpu_va, 0, 32768U);
 	for (i = 0; i < 1024U; i++) {
 		u16 fp16 = 0U;
-		u16 unorm16 = (u16)((i << 6) | (i >> 4));
+		u16 unorm16 = (u16)(i << 6);
 
 		if (i > 0U) {
 			u32 msb = (u32)(fls(i) - 1);
@@ -1124,9 +1124,9 @@ static void nvdisp_fill_identity_lut_v2(void *cpu_va)
 	entries[(4U + 1024U) * 4U + 0U] = entries[(4U + 1023U) * 4U + 0U];
 	entries[(4U + 1024U) * 4U + 1U] = entries[(4U + 1023U) * 4U + 1U];
 	entries[(4U + 1024U) * 4U + 2U] = entries[(4U + 1023U) * 4U + 2U];
-	olut[(4U + 1024U) * 4U + 0U] = 0xffffU;
-	olut[(4U + 1024U) * 4U + 1U] = 0xffffU;
-	olut[(4U + 1024U) * 4U + 2U] = 0xffffU;
+	olut[(4U + 1024U) * 4U + 0U] = olut[(4U + 1023U) * 4U + 0U];
+	olut[(4U + 1024U) * 4U + 1U] = olut[(4U + 1023U) * 4U + 1U];
+	olut[(4U + 1024U) * 4U + 2U] = olut[(4U + 1023U) * 4U + 2U];
 	wmb();
 }
 
@@ -3170,7 +3170,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (!idle_ok) {
 			hs->hw_active = false;
 			hs->hw_disable_pending = true;
-			return -EBUSY;
+			return -ETIMEDOUT;
 		}
 		if (prev_dpy != 0)
 			kms_set_monitor_power_gsp(dev, prev_dpy, false);
@@ -3395,7 +3395,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 		if (dev->caps.core_channel_class == 0xc77dU && dev->identity_lut_ready) {
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_DITHER_CTRL, 0x00000411U);
+					hbase + NVDISP_HEAD_SET_DITHER_CTRL,
+					is_10bpc ? 0x00000421U : 0x00000411U);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					hbase + NVDISP_HEAD_SET_OCSC0_CONTROL, 0x00000001U);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
@@ -3425,7 +3426,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_dpy_id = commit->dpy_id;
 			hs->hw_sor = sor;
 			hs->hw_sor_proto = sor_proto;
-			return -EBUSY;
+			return -ETIMEDOUT;
 		}
 		hs->hw_hdmi_packets_ok = (commit->connector_type != NV_RS_KMS_CONN_HDMI) ||
 					 kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
@@ -3445,8 +3446,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 128U))
 			return -EBUSY;
 		if (dev->caps.core_channel_class == 0xc77dU && dev->identity_lut_ready) {
+			bool cursor_10bpc = nvdisp_fourcc_is_10bpc(
+				commit->fb_format ? commit->fb_format : hs->hw_fb_format);
+
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_DITHER_CTRL, 0x00000411U);
+					hbase + NVDISP_HEAD_SET_DITHER_CTRL,
+					cursor_10bpc ? 0x00000421U : 0x00000411U);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					hbase + NVDISP_HEAD_SET_OCSC0_CONTROL, 0x00000001U);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
