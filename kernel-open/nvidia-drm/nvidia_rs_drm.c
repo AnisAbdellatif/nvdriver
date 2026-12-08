@@ -394,6 +394,8 @@ struct nv_rs_drm_crtc {
 	struct nv_rs_kms_head_commit pending_commit;
 	struct drm_framebuffer *pending_primary_fb;
 	struct drm_framebuffer *pending_cursor_fb;
+	struct drm_framebuffer *active_primary_fb;
+	struct drm_framebuffer *active_cursor_fb;
 	struct drm_pending_vblank_event *pending_event;
 	bool has_pending_commit;
 	u32 pending_retries;
@@ -2607,6 +2609,22 @@ static void nv_rs_crtc_complete_event(struct drm_crtc *crtc,
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 }
 
+static void nv_rs_crtc_swap_active_fbs_locked(struct nv_rs_drm_crtc *nv_crtc,
+					      struct drm_framebuffer *new_primary,
+					      struct drm_framebuffer *new_cursor)
+{
+	if (new_primary)
+		drm_framebuffer_get(new_primary);
+	if (new_cursor)
+		drm_framebuffer_get(new_cursor);
+	if (nv_crtc->active_primary_fb)
+		drm_framebuffer_put(nv_crtc->active_primary_fb);
+	if (nv_crtc->active_cursor_fb)
+		drm_framebuffer_put(nv_crtc->active_cursor_fb);
+	nv_crtc->active_primary_fb = new_primary;
+	nv_crtc->active_cursor_fb = new_cursor;
+}
+
 static void nv_rs_crtc_clear_pending_locked(struct nv_rs_drm_crtc *nv_crtc,
 					    bool cancel_event)
 {
@@ -2648,6 +2666,9 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 	if (rc == 0) {
 		ev = nv_crtc->pending_event;
 		nv_crtc->pending_event = NULL;
+		nv_rs_crtc_swap_active_fbs_locked(nv_crtc,
+						  nv_crtc->pending_primary_fb,
+						  nv_crtc->pending_cursor_fb);
 		nv_rs_crtc_clear_pending_locked(nv_crtc, false);
 		mutex_unlock(&nv_crtc->pending_lock);
 		nv_rs_crtc_complete_event(crtc, ev);
@@ -2672,6 +2693,7 @@ static void nv_rs_crtc_destroy(struct drm_crtc *crtc)
 	cancel_delayed_work_sync(&nv_crtc->flip_retry_work);
 	mutex_lock(&nv_crtc->pending_lock);
 	nv_rs_crtc_clear_pending_locked(nv_crtc, true);
+	nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);
 	mutex_unlock(&nv_crtc->pending_lock);
 	drm_crtc_cleanup(crtc);
 }
@@ -2702,9 +2724,14 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 				break;
 			usleep_range(1000, 2000);
 		}
-		if (rc != 0)
+		if (rc == 0) {
+			mutex_lock(&nv_crtc->pending_lock);
+			nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);
+			mutex_unlock(&nv_crtc->pending_lock);
+		} else {
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, rc);
+		}
 	}
 	drm_crtc_vblank_off(crtc);
 }
@@ -2795,7 +2822,14 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					break;
 				usleep_range(1000, 2000);
 			}
-			if (rc != 0) {
+			if (rc == 0) {
+				mutex_lock(&nv_crtc->pending_lock);
+				nv_rs_crtc_swap_active_fbs_locked(
+					nv_crtc,
+					(ps && ps->fb) ? ps->fb : NULL,
+					(cs && cs->fb && cs->visible) ? cs->fb : NULL);
+				mutex_unlock(&nv_crtc->pending_lock);
+			} else {
 				commit_ok = 0;
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d); deferring\n",
 						    commit.head, rc);
