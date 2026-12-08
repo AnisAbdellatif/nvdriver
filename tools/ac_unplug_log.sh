@@ -26,8 +26,8 @@ AC=$(ls -d $PS/A* 2>/dev/null | head -1); BAT=$(ls -d $PS/BAT* 2>/dev/null | hea
 
 OUT=reports/ac-unplug-stock/$(date +%Y%m%d-%H%M%S); mkdir -p "$OUT"
 B() { timeout 10 "$@"; }
-GPU_IDX=${CUDA_VISIBLE_DEVICES%%,*}
-GPU_IDX=${GPU_IDX:-0}
+GPU_IDX=${CUDA_VISIBLE_DEVICES:-0}
+GPU_IDX=${GPU_IDX%%,*}
 {
   date -Is; uname -r; cat /proc/sys/kernel/tainted; cat /proc/driver/nvidia/version
   cat /sys/class/dmi/id/{sys_vendor,product_name,bios_version} 2>/dev/null
