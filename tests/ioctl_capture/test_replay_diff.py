@@ -144,6 +144,8 @@ class ReplayDiffTests(unittest.TestCase):
         self.assertEqual(len(issues_u2), 1)
         with self.assertRaises(FileNotFoundError):
             rd.load_field_masks("/nonexistent/field_masks.json")
+        with self.assertRaises(FileNotFoundError):
+            rd.load_field_masks("")
 
     def test_nv_ioctl_capture_c_compiles_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as td:

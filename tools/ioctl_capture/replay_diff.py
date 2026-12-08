@@ -46,11 +46,16 @@ def u32(b, off):
 
 
 def load_field_masks(path=None):
-    target = Path(path) if path else DEFAULT_MASKS_PATH
-    if not target.is_file():
-        if path is not None:
+    if path is None:
+        target = DEFAULT_MASKS_PATH
+        if not target.is_file():
+            return {"controls": {}, "allocs": {}}
+    else:
+        if not str(path).strip():
+            raise FileNotFoundError("field masks path must not be empty")
+        target = Path(path)
+        if not target.is_file():
             raise FileNotFoundError(f"field masks file not found: {target}")
-        return {"controls": {}, "allocs": {}}
     data = json.loads(target.read_text())
     return {
         kind: {int(k, 16): v for k, v in data.get(kind, {}).items()}
@@ -316,10 +321,18 @@ def cmd_diff(a):
     for i in new[: a.limit]:
         print("  NEW", i)
     if a.json_report:
+        mask_target = (DEFAULT_MASKS_PATH if a.masks is None else Path(a.masks)).resolve()
+        if Path(a.json_report).resolve() == mask_target:
+            print(f"error: refusing to overwrite masks file {mask_target} with --json-report", file=sys.stderr)
+            return 2
         report = {"metrics": metrics, "divergences": issues, "new": new, "fixed": sorted(fixed)}
         Path(a.json_report).parent.mkdir(parents=True, exist_ok=True)
         Path(a.json_report).write_text(json.dumps(report, indent=2) + "\n")
     if a.update_baseline:
+        mask_target = (DEFAULT_MASKS_PATH if a.masks is None else Path(a.masks)).resolve()
+        if Path(a.baseline).resolve() == mask_target:
+            print(f"error: refusing to overwrite masks file {mask_target} with --baseline", file=sys.stderr)
+            return 2
         with open(a.baseline, "w") as fh:
             json.dump(sorted(issues), fh, indent=0)
         print("baseline written", a.baseline)
@@ -347,6 +360,10 @@ def cmd_score(a):
         results.append({"metrics": metrics, "divergence_count": len(issues)})
     summary = {"workloads": results}
     if a.json_report:
+        mask_target = (DEFAULT_MASKS_PATH if a.masks is None else Path(a.masks)).resolve()
+        if Path(a.json_report).resolve() == mask_target:
+            print(f"error: refusing to overwrite masks file {mask_target} with --json-report", file=sys.stderr)
+            return 2
         Path(a.json_report).parent.mkdir(parents=True, exist_ok=True)
         Path(a.json_report).write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
