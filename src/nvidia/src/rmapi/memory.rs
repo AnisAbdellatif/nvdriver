@@ -2190,7 +2190,7 @@ pub trait OsMemory {
     fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus;
     /// Hardware: the three cache operations the original issues when GPU-cacheable system
     /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled).
-    fn flush_gpu_cache(&mut self, gpu: u32);
+    fn flush_gpu_cache(&mut self, gpu: u32) -> bool;
     /// Resolves a POSIX file descriptor in the calling process to the `owner` token of the
     /// `/dev/nvidiactl` file it refers to, or `None` if invalid or not a control node file.
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {
@@ -2563,7 +2563,9 @@ impl OsMemory for NoOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::NOT_SUPPORTED
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32) -> bool {
+        true
+    }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
@@ -6914,13 +6916,13 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             if kernel_mapped {
                 os.kernel_unmap(object.gpu, pages);
             }
-            if gpu_cacheable {
-                os.flush_gpu_cache(object.gpu);
-            }
+            let flushed = !gpu_cacheable || os.flush_gpu_cache(object.gpu);
             if shared {
                 os.release_shared_pages(pages);
-            } else {
+            } else if flushed {
                 os.free_pages(object.gpu, pages, object.size / PAGE_4K, contiguous, cache);
+            } else {
+                os.abandon_pages(object.gpu, pages);
             }
         }
         Backing::UserPages {
@@ -9298,7 +9300,9 @@ mod tests {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
             status::NOT_SUPPORTED
         }
-        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn flush_gpu_cache(&mut self, _: u32) -> bool {
+            true
+        }
         fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
