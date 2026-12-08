@@ -47,11 +47,25 @@ class Skip(Exception):
     pass
 
 
+def pm_tmp_dir(create=False):
+    env_dir = os.environ.get("GA10X_PM_TMPDIR")
+    if env_dir:
+        return env_dir
+    if create:
+        dst = tempfile.mkdtemp(prefix="ga10x-pm-", dir="/tmp")
+        os.chmod(dst, 0o700)
+        os.environ["GA10X_PM_TMPDIR"] = dst
+        return dst
+    return None
+
+
 def load_lib(name):
     if os.environ.get("GA10X_RAM_STAGED") == "1":
-        staged = os.path.join("/tmp/pmtmp", name)
-        if os.path.exists(staged):
-            return ctypes.CDLL(staged)
+        dst = pm_tmp_dir()
+        if dst:
+            staged = os.path.join(dst, name)
+            if os.path.exists(staged):
+                return ctypes.CDLL(staged)
     try:
         return ctypes.CDLL(name)
     except OSError as first:
@@ -347,54 +361,73 @@ def check_streams_pinned(g):
     c, n, S = g.cu, 1024, 4
     nb = n * 4
     streams, evs, d, src, dst = [], [], [], [], []
-    for s in range(S):
-        st = ctypes.c_void_p()
-        c.call("cuStreamCreate", ctypes.byref(st), 1)  # CU_STREAM_NON_BLOCKING
-        streams.append(st)
-        ev = ctypes.c_void_p()
-        c.call("cuEventCreate", ctypes.byref(ev), 0)
-        evs.append(ev)
-        d.append(g.alloc(nb))
-        for lst in (src, dst):
-            p = ctypes.c_void_p()
-            c.call("cuMemHostAlloc", ctypes.byref(p), sz(nb), ctypes.c_uint(0))
-            lst.append(p)
-        ctypes.memmove(src[s], struct.pack(f"<{n}I", *[i + s * 1000 for i in range(n)]), nb)
-        ctypes.memset(dst[s], 0, nb)
-    big, pin_big = g.alloc(nb * S), ctypes.c_void_p()
-    c.call("cuMemHostAlloc", ctypes.byref(pin_big), sz(nb * S), ctypes.c_uint(0))
-    for s in range(S):
-        c.call("cuMemcpyHtoDAsync_v2", d[s], src[s], sz(nb), streams[s])
-        g.launch("inc_u32", n // 256, 256, streams[s], d[s], ctypes.c_uint32(n))
-        c.call("cuEventRecord", evs[s], streams[s])
-        c.call("cuMemcpyDtoHAsync_v2", dst[s], d[s], sz(nb), streams[s])
-    final = ctypes.c_void_p()
-    c.call("cuStreamCreate", ctypes.byref(final), 1)
-    for s in range(S):  # cross-stream dependency through events
-        c.call("cuStreamWaitEvent", final, evs[s], ctypes.c_uint(0))
-        c.call("cuMemcpyDtoDAsync_v2", u64(big.value + s * nb), d[s], sz(nb), final)
-    c.call("cuMemcpyDtoHAsync_v2", pin_big, big, sz(nb * S), final)
-    for st in streams + [final]:
-        c.call("cuStreamSynchronize", st)
-    ms = ctypes.c_float()
-    c.call("cuEventElapsedTime", ctypes.byref(ms), evs[0], evs[S - 1])
-    allw = struct.unpack(f"<{n * S}I", ctypes.string_at(pin_big, nb * S))
-    for s in range(S):
-        want = [i + s * 1000 + 1 for i in range(n)]
-        if list(struct.unpack(f"<{n}I", ctypes.string_at(dst[s], nb))) != want:
-            raise RuntimeError(f"stream {s}: async D2H result mismatch")
-        if list(allw[s * n:(s + 1) * n]) != want:
-            raise RuntimeError(f"stream {s}: D2D gather result mismatch")
-    for s in range(S):
-        c.call("cuMemFreeHost", src[s])
-        c.call("cuMemFreeHost", dst[s])
-        g.free(d[s])
-        c.call("cuEventDestroy_v2", evs[s])
-        c.call("cuStreamDestroy_v2", streams[s])
-    c.call("cuMemFreeHost", pin_big)
-    g.free(big)
-    c.call("cuStreamDestroy_v2", final)
-    return f"{S} streams, event_ms={ms.value:.3f}"
+    big, pin_big, final = None, None, None
+    try:
+        for s in range(S):
+            st = ctypes.c_void_p()
+            c.call("cuStreamCreate", ctypes.byref(st), 1)  # CU_STREAM_NON_BLOCKING
+            streams.append(st)
+            ev = ctypes.c_void_p()
+            c.call("cuEventCreate", ctypes.byref(ev), 0)
+            evs.append(ev)
+            d.append(g.alloc(nb))
+            for lst in (src, dst):
+                p = ctypes.c_void_p()
+                c.call("cuMemHostAlloc", ctypes.byref(p), sz(nb), ctypes.c_uint(0))
+                lst.append(p)
+            ctypes.memmove(src[s], struct.pack(f"<{n}I", *[i + s * 1000 for i in range(n)]), nb)
+            ctypes.memset(dst[s], 0, nb)
+        big = g.alloc(nb * S)
+        pin_big = ctypes.c_void_p()
+        c.call("cuMemHostAlloc", ctypes.byref(pin_big), sz(nb * S), ctypes.c_uint(0))
+        for s in range(S):
+            c.call("cuMemcpyHtoDAsync_v2", d[s], src[s], sz(nb), streams[s])
+            g.launch("inc_u32", n // 256, 256, streams[s], d[s], ctypes.c_uint32(n))
+            c.call("cuEventRecord", evs[s], streams[s])
+            c.call("cuMemcpyDtoHAsync_v2", dst[s], d[s], sz(nb), streams[s])
+        final = ctypes.c_void_p()
+        c.call("cuStreamCreate", ctypes.byref(final), 1)
+        for s in range(S):  # cross-stream dependency through events
+            c.call("cuStreamWaitEvent", final, evs[s], ctypes.c_uint(0))
+            c.call("cuMemcpyDtoDAsync_v2", u64(big.value + s * nb), d[s], sz(nb), final)
+        c.call("cuMemcpyDtoHAsync_v2", pin_big, big, sz(nb * S), final)
+        for st in streams + [final]:
+            c.call("cuStreamSynchronize", st)
+        ms = ctypes.c_float()
+        c.call("cuEventElapsedTime", ctypes.byref(ms), evs[0], evs[S - 1])
+        allw = struct.unpack(f"<{n * S}I", ctypes.string_at(pin_big, nb * S))
+        for s in range(S):
+            want = [i + s * 1000 + 1 for i in range(n)]
+            if list(struct.unpack(f"<{n}I", ctypes.string_at(dst[s], nb))) != want:
+                raise RuntimeError(f"stream {s}: async D2H result mismatch")
+            if list(allw[s * n:(s + 1) * n]) != want:
+                raise RuntimeError(f"stream {s}: D2D gather result mismatch")
+        return f"{S} streams, event_ms={ms.value:.3f}"
+    finally:
+        for st in ([final] if final is not None else []) + streams:
+            try:
+                c.raw("cuStreamSynchronize", st)
+            except Exception:
+                pass
+            try:
+                c.raw("cuStreamDestroy_v2", st)
+            except Exception:
+                pass
+        for ev in evs:
+            try:
+                c.raw("cuEventDestroy_v2", ev)
+            except Exception:
+                pass
+        for p in src + dst + ([pin_big] if pin_big is not None and pin_big.value else []):
+            try:
+                c.raw("cuMemFreeHost", p)
+            except Exception:
+                pass
+        for dbuf in d + ([big] if big is not None else []):
+            try:
+                g.free(dbuf)
+            except Exception:
+                pass
 
 
 def check_async_alloc(g):
@@ -404,25 +437,48 @@ def check_async_alloc(g):
     n = 4096
     st = ctypes.c_void_p()
     c.call("cuStreamCreate", ctypes.byref(st), 1)
-    p = ctypes.c_uint64()
-    rc = c.raw("cuMemAllocAsync", ctypes.byref(p), sz(n * 4), st)
-    if rc == CUDA_ERROR_NOT_SUPPORTED:
-        raise Skip("stream-ordered allocator not supported (CUDA_ERROR_NOT_SUPPORTED)")
-    if rc:
-        raise CudaError("cuMemAllocAsync", rc, "unexpected")
-    c.call("cuMemsetD32Async", p, ctypes.c_uint(41), sz(n), st)
-    g.launch("inc_u32", n // 256, 256, st, p, ctypes.c_uint32(n))
-    pin = ctypes.c_void_p()
-    c.call("cuMemHostAlloc", ctypes.byref(pin), sz(n * 4), ctypes.c_uint(0))
-    c.call("cuMemcpyDtoHAsync_v2", pin, p, sz(n * 4), st)
-    c.call("cuMemFreeAsync", p, st)
-    c.call("cuStreamSynchronize", st)
-    vals = set(struct.unpack(f"<{n}I", ctypes.string_at(pin, n * 4)))
-    c.call("cuMemFreeHost", pin)
-    c.call("cuStreamDestroy_v2", st)
-    if vals != {42}:
-        raise RuntimeError(f"cuMemAllocAsync buffer wrong: distinct values {sorted(vals)[:4]} want {{42}}")
-    return "alloc/memset/kernel/D2H/free all stream-ordered"
+    p = None
+    pin = None
+    try:
+        alloc_p = ctypes.c_uint64()
+        rc = c.raw("cuMemAllocAsync", ctypes.byref(alloc_p), sz(n * 4), st)
+        if rc == CUDA_ERROR_NOT_SUPPORTED:
+            raise Skip("stream-ordered allocator not supported (CUDA_ERROR_NOT_SUPPORTED)")
+        if rc:
+            raise CudaError("cuMemAllocAsync", rc, "unexpected")
+        p = alloc_p
+        c.call("cuMemsetD32Async", p, ctypes.c_uint(41), sz(n), st)
+        g.launch("inc_u32", n // 256, 256, st, p, ctypes.c_uint32(n))
+        pin_p = ctypes.c_void_p()
+        c.call("cuMemHostAlloc", ctypes.byref(pin_p), sz(n * 4), ctypes.c_uint(0))
+        pin = pin_p
+        c.call("cuMemcpyDtoHAsync_v2", pin, p, sz(n * 4), st)
+        c.call("cuMemFreeAsync", p, st)
+        p = None
+        c.call("cuStreamSynchronize", st)
+        vals = set(struct.unpack(f"<{n}I", ctypes.string_at(pin, n * 4)))
+        if vals != {42}:
+            raise RuntimeError(f"cuMemAllocAsync buffer wrong: distinct values {sorted(vals)[:4]} want {{42}}")
+        return "alloc/memset/kernel/D2H/free all stream-ordered"
+    finally:
+        if p is not None:
+            try:
+                c.raw("cuMemFreeAsync", p, st)
+            except Exception:
+                pass
+        try:
+            c.raw("cuStreamSynchronize", st)
+        except Exception:
+            pass
+        if pin is not None and pin.value:
+            try:
+                c.raw("cuMemFreeHost", pin)
+            except Exception:
+                pass
+        try:
+            c.raw("cuStreamDestroy_v2", st)
+        except Exception:
+            pass
 
 
 def check_managed(g):
@@ -570,11 +626,12 @@ def check_vmm(g):
 
 def run_child(args, timeout=120):
     if os.environ.get("GA10X_RAM_STAGED") == "1":
-        dst = "/tmp/pmtmp"
-        ld = os.path.join(dst, "ld-linux-x86-64.so.2")
-        prefix = [ld, "--inhibit-cache", "--library-path", dst] if os.path.exists(ld) else []
-        cmd = prefix + [sys.executable, "-S", os.path.abspath(__file__), "--child"] + args
-        return subprocess.run(cmd, cwd="/tmp", capture_output=True, text=True, timeout=timeout)
+        dst = pm_tmp_dir()
+        if dst:
+            ld = os.path.join(dst, "ld-linux-x86-64.so.2")
+            prefix = [ld, "--inhibit-cache", "--library-path", dst] if os.path.exists(ld) else []
+            cmd = prefix + [sys.executable, "-S", os.path.abspath(__file__), "--child"] + args
+            return subprocess.run(cmd, cwd="/tmp", capture_output=True, text=True, timeout=timeout)
     return subprocess.run([sys.executable, os.path.abspath(__file__), "--child"] + args,
                           capture_output=True, text=True, timeout=timeout)
 
@@ -795,8 +852,9 @@ def check_nvml_power(nv, st):
         raise RuntimeError(f"power {src_name} {orig} mW outside constraints [{mn.value}, {mx.value}]")
     note = f"usage={use}mW {src_name}={orig}mW constraints=[{mn.value},{mx.value}]"
     target = max(mn.value, orig - 2000) if orig > mn.value else min(mx.value, orig + 2000)
-    if target == orig or lim is None:
-        return note + (" set=skipped(min==max)" if target == orig else " set=skipped(no_pm_limit)")
+    if target == orig or lim is None or os.environ.get("GA10X_ALLOW_POWER_LIMIT_TEST") != "1":
+        reason = "min==max" if target == orig else ("no_pm_limit" if lim is None else "read-only")
+        return note + f" set=skipped({reason})"
     rc = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(target))
     if rc == NVML_NOT_SUPPORTED:
         return note + " set=NOT_SUPPORTED"
@@ -912,12 +970,11 @@ def check_proc(nv, st):
 
 # ----------------------------------------------------------------------------- PM
 def stage_pm_tmp():
-    """Stage python3, stdlib, ctypes, and NVIDIA userspace libs into /tmp/pmtmp (tmpfs)
+    """Stage python3, stdlib, ctypes, and NVIDIA userspace libs into a private tmpfs dir
     so PM cycles in 9p-mounted QEMU guests never touch frozen /usr or /repo mounts."""
-    dst = "/tmp/pmtmp"
+    dst = pm_tmp_dir(create=True)
     if os.path.exists(os.path.join(dst, "ready")):
         return dst
-    os.makedirs(dst, exist_ok=True)
     py_exe = os.path.realpath(sys.executable)
     shutil.copy2(py_exe, os.path.join(dst, "python3"))
     shutil.copy2(os.path.abspath(__file__), os.path.join(dst, "ga10x_core_parity.py"))
@@ -956,11 +1013,12 @@ def stage_pm_tmp():
     return dst
 
 
-def ram_staged_env(dst="/tmp/pmtmp"):
+def ram_staged_env(dst):
     py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
     py_dst = os.path.join(dst, "lib", py_ver)
     env = dict(os.environ)
     env["GA10X_RAM_STAGED"] = "1"
+    env["GA10X_PM_TMPDIR"] = dst
     env["PYTHONHOME"] = dst
     env["PYTHONPATH"] = f"{dst}:{py_dst}:{os.path.join(py_dst, 'lib-dynload')}"
     env["LD_LIBRARY_PATH"] = dst
@@ -981,10 +1039,12 @@ def isolate_9p_mounts(dst="/tmp/pmtmp"):
     MS_PRIVATE = 0x40000
     if libc.unshare(CLONE_NEWNS) != 0:
         return False
-    libc.mount(b"none", b"/", None, ctypes.c_ulong(MS_REC | MS_PRIVATE), None)
+    if libc.mount(b"none", b"/", None, ctypes.c_ulong(MS_REC | MS_PRIVATE), None) != 0:
+        return False
     if libc.mount(b"tmpfs", b"/usr", b"tmpfs", ctypes.c_ulong(0), None) != 0:
         return False
-    libc.mount(b"tmpfs", b"/repo", b"tmpfs", ctypes.c_ulong(0), None)
+    if libc.mount(b"tmpfs", b"/repo", b"tmpfs", ctypes.c_ulong(0), None) != 0:
+        return False
     os.makedirs("/usr/lib64", exist_ok=True)
     os.makedirs("/usr/lib", exist_ok=True)
     ld_src = os.path.join(dst, "ld-linux-x86-64.so.2")
@@ -1005,15 +1065,18 @@ def reexec_ram_staged():
     script = os.path.join(dst, "ga10x_core_parity.py")
     env = ram_staged_env(dst)
     os.chdir("/tmp")
-    isolate_9p_mounts(dst)
+    if not isolate_9p_mounts(dst):
+        raise RuntimeError("isolate_9p_mounts failed; refusing RAM-staged PM re-exec")
     if os.path.exists(ld):
         os.execve(ld, [ld, "--inhibit-cache", "--library-path", dst, py, "-u", "-S", script] + sys.argv[1:], env)
     os.execve(py, [py, "-u", "-S", script] + sys.argv[1:], env)
 
 
 def post_resume_verify_ram(st):
-    """Run fresh-process CUDA vec_add + hwmon directly from staged /tmp/pmtmp."""
-    dst = "/tmp/pmtmp"
+    """Run fresh-process CUDA vec_add + hwmon directly from the private staged dir."""
+    dst = pm_tmp_dir()
+    if not dst:
+        raise RuntimeError("GA10X_PM_TMPDIR not set for RAM-staged post-resume check")
     ld = os.path.join(dst, "ld-linux-x86-64.so.2")
     py = os.path.join(dst, "python3")
     script = os.path.join(dst, "ga10x_core_parity.py")
@@ -1031,7 +1094,8 @@ def post_resume_verify_ram(st):
 
 
 def post_resume_verify(nv, st):
-    if os.path.exists("/tmp/pmtmp/ready"):
+    dst = pm_tmp_dir()
+    if dst and os.path.exists(os.path.join(dst, "ready")):
         return post_resume_verify_ram(st)
     cp = run_child(["vec-add"])
     if cp.returncode != 0 or "VEC_ADD_CHILD_OK" not in cp.stdout:
@@ -1057,16 +1121,23 @@ def pm_cycle(name, nv, st):
     if name == "devices":
         if not os.access("/sys/power/pm_test", os.W_OK) or "freeze" not in states:
             raise Skip("/sys/power/pm_test not writable or freeze unsupported (needs CONFIG_PM_DEBUG)")
+        prev_pm_test = open("/sys/power/pm_test").read().strip()
+        wrote_pm_test = False
+        orig_err = None
         try:
             open("/sys/power/pm_test", "w").write("devices")
+            wrote_pm_test = True
             open("/sys/power/state", "w").write("freeze")  # resumes by itself after the test delay
         except OSError as e:
-            raise Skip(f"pm_test devices suspend refused: {e}")
+            orig_err = Skip(f"pm_test devices suspend refused: {e}")
+            raise orig_err
         finally:
-            try:
-                open("/sys/power/pm_test", "w").write("none")
-            except OSError:
-                pass
+            if wrote_pm_test:
+                try:
+                    open("/sys/power/pm_test", "w").write(prev_pm_test)
+                except OSError as restore_err:
+                    if orig_err is None:
+                        raise RuntimeError(f"failed to restore /sys/power/pm_test to {prev_pm_test!r}: {restore_err}") from restore_err
     else:
         if name not in states:
             raise Skip(f"'{name}' not in /sys/power/state ({' '.join(states)})")
@@ -1074,16 +1145,18 @@ def pm_cycle(name, nv, st):
             wake_lines = [l for l in open("/proc/acpi/wakeup").read().splitlines()[1:] if "*enabled" in l]
             if not wake_lines:
                 raise Skip("no ACPI wakeup sources enabled for s2idle in QEMU")
-        rtcwake = "/tmp/pmtmp/rtcwake" if os.path.exists("/tmp/pmtmp/rtcwake") else shutil.which("rtcwake")
+        dst = pm_tmp_dir()
+        staged_rtcwake = os.path.join(dst, "rtcwake") if dst else ""
+        rtcwake = staged_rtcwake if staged_rtcwake and os.path.exists(staged_rtcwake) else shutil.which("rtcwake")
         if not rtcwake or not os.path.exists(rtcwake):
             raise Skip("rtcwake not found; no wake source to resume from " + name)
-        ld = "/tmp/pmtmp/ld-linux-x86-64.so.2"
-        cmd = ([ld, "--inhibit-cache", "--library-path", "/tmp/pmtmp", rtcwake]
-               if rtcwake.startswith("/tmp/pmtmp/") and os.path.exists(ld)
+        ld = os.path.join(dst, "ld-linux-x86-64.so.2") if dst else ""
+        cmd = ([ld, "--inhibit-cache", "--library-path", dst, rtcwake]
+               if dst and rtcwake.startswith(dst + "/") and os.path.exists(ld)
                else [rtcwake]) + ["-m", name, "-s", "8"]
         r = subprocess.run(cmd, cwd="/tmp", capture_output=True, text=True, timeout=90)
         if r.returncode:
-            raise Skip(f"rtcwake -m {name} failed ({r.stderr.strip()[:200]})")
+            raise RuntimeError(f"rtcwake -m {name} failed rc={r.returncode}: {r.stderr.strip()[:200]}")
     time.sleep(2)
     return post_resume_verify(nv, st)
 
@@ -1157,10 +1230,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--test-pm-suspend", action="store_true",
                     help="also run pm_test=devices and freeze/mem (rtcwake) suspend cycles with post-resume checks")
+    ap.add_argument("--allow-power-limit-test", action="store_true",
+                    help="allow mutating NVML power limit round-trip test")
     ap.add_argument("--child", dest="mode", choices=("vec-add", "hwmon", "rc-fault", "ipc"), help=argparse.SUPPRESS)
     ap.add_argument("--mem-handle", help=argparse.SUPPRESS)
     ap.add_argument("--evt-handle", help=argparse.SUPPRESS)
     args = ap.parse_args()
+    if args.allow_power_limit_test:
+        os.environ["GA10X_ALLOW_POWER_LIMIT_TEST"] = "1"
     if args.mode:
         child_main(args)
         return 0
