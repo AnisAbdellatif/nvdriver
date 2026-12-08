@@ -2610,8 +2610,6 @@ static void nv_rs_crtc_complete_event(struct drm_crtc *crtc,
 static void nv_rs_crtc_clear_pending_locked(struct nv_rs_drm_crtc *nv_crtc,
 					    bool cancel_event)
 {
-	unsigned long flags;
-
 	if (nv_crtc->pending_primary_fb) {
 		drm_framebuffer_put(nv_crtc->pending_primary_fb);
 		nv_crtc->pending_primary_fb = NULL;
@@ -2627,9 +2625,7 @@ static void nv_rs_crtc_clear_pending_locked(struct nv_rs_drm_crtc *nv_crtc,
 		struct drm_pending_vblank_event *ev = nv_crtc->pending_event;
 
 		nv_crtc->pending_event = NULL;
-		spin_lock_irqsave(&dev->event_lock, flags);
 		drm_event_cancel_free(dev, &ev->base);
-		spin_unlock_irqrestore(&dev->event_lock, flags);
 	}
 }
 
