@@ -168,7 +168,13 @@ def _parse_num_unit(val: Any) -> float | None:
     return float(m.group(1)) if m else None
 
 
-def extract_telemetry_metrics(smi: dict[str, Any], hwmon: dict[str, dict[str, str]], report: dict[str, Any], log_text: str) -> dict[str, Any]:
+def extract_telemetry_metrics(
+    smi: dict[str, Any],
+    hwmon: dict[str, dict[str, str]],
+    report: dict[str, Any],
+    log_text: str,
+    prefix_gpu_id: bool | None = None,
+) -> dict[str, Any]:
     summary = parse_workload_summary(log_text)
     gpus = smi.get("gpus") or []
     gpu0 = gpus[0] if gpus else {}
@@ -184,11 +190,12 @@ def extract_telemetry_metrics(smi: dict[str, Any], hwmon: dict[str, dict[str, st
             if k == "nvidia" or k.startswith("nvidia@")
         ]
     nv_hwmon: dict[str, str] = {}
-    multi_gpu = len(matched_devs) > 1
+    if prefix_gpu_id is None:
+        prefix_gpu_id = len(matched_devs) > 1 or any("@" in k for k, _ in matched_devs)
     for dev_key, chans in matched_devs:
         gpu_id = dev_key.split("@", 1)[1] if "@" in dev_key else dev_key
         for chan, val in chans.items():
-            full_chan = f"{gpu_id}/{chan}" if multi_gpu else chan
+            full_chan = f"{gpu_id}/{chan}" if prefix_gpu_id else chan
             nv_hwmon[full_chan] = val
     return {
         "elapsed_ms": report.get("elapsed_ms"),
@@ -319,8 +326,9 @@ def compare_artifacts(
         elif r_st == "FAIL":
             check_regressions.append({"check": chk, "stock": s_st, "rust": r_st})
 
-    stock_metrics = extract_telemetry_metrics(stock_smi, stock_hwmon, stock_report, stock_log)
-    rust_metrics = extract_telemetry_metrics(rust_smi, rust_hwmon, rust_report, rust_log)
+    both_tagged = any("@" in k for k in stock_hwmon) and any("@" in k for k in rust_hwmon)
+    stock_metrics = extract_telemetry_metrics(stock_smi, stock_hwmon, stock_report, stock_log, prefix_gpu_id=both_tagged)
+    rust_metrics = extract_telemetry_metrics(rust_smi, rust_hwmon, rust_report, rust_log, prefix_gpu_id=both_tagged)
 
     passed = (
         bool(stock_report.get("passed"))
