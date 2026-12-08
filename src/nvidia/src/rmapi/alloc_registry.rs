@@ -757,6 +757,10 @@ pub struct DmaMapRecord {
     /// second bounced mapping), so CPU sync on reads cannot copy a stale bounce buffer
     /// over newer writes from another GPU.
     pub needs_sync: bool,
+    /// `true` once the owning allocation's pages were abandoned on L2 flush timeout:
+    /// kept in the ledger so alias admission scans still see the installed mapping,
+    /// while device teardown skips unmapping/freeing it.
+    pub abandoned: bool,
 }
 
 /// Failure reason returned by [`DmaMapLedger::insert_with_sync`].
@@ -902,6 +906,7 @@ impl DmaMapLedger {
                         dev_ptr,
                         dm_ptr,
                         needs_sync,
+                        abandoned: false,
                     });
                     return Ok(());
                 }
@@ -1083,11 +1088,31 @@ impl DmaMapLedger {
         }
         match slots
             .iter()
-            .position(|s| s.is_some_and(|r| r.dev_ptr == dev_ptr))
+            .position(|s| s.is_some_and(|r| r.dev_ptr == dev_ptr && !r.abandoned))
         {
             Some(i) => Self::remove_at_record(slots, i),
             None => None,
         }
+    }
+
+    /// Marks every DMA map attached to `alloc_ptr` as abandoned so alias admission
+    /// checks continue to see the installed mapping while device teardown skips it.
+    pub fn mark_abandoned_for_alloc(slots: &mut [Option<DmaMapRecord>], alloc_ptr: usize) -> usize {
+        if alloc_ptr == 0 || slots.is_empty() {
+            return 0;
+        }
+        let mut count = 0usize;
+        for i in Self::probe(slots.len(), alloc_ptr) {
+            match &mut slots[i] {
+                None => break,
+                Some(rec) if rec.alloc_ptr == alloc_ptr && !rec.abandoned => {
+                    rec.abandoned = true;
+                    count += 1;
+                }
+                Some(_) => {}
+            }
+        }
+        count
     }
 
     /// Linear in the slot count; it runs only when a device goes away.

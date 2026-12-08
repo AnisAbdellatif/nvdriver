@@ -2061,11 +2061,14 @@ pub(crate) fn media_object_alloc(
                         g.mem.unmap4k(vas_root, va + u);
                         u += 0x1000;
                     }
-                    if off > 0 {
-                        let _ = g.mem.fb_flush();
-                        let _ = g.mem.tlb_invalidate_downgrade(vas_root);
+                    let retired = if off > 0 {
+                        g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate_downgrade(vas_root).is_ok()
+                    } else {
+                        true
+                    };
+                    if retired {
+                        g.mem.free(pa, sz);
                     }
-                    g.mem.free(pa, sz);
                     return Err(err);
                 }
                 off += 0x1000;
@@ -2076,8 +2079,9 @@ pub(crate) fn media_object_alloc(
                     g.mem.unmap4k(vas_root, va + u);
                     u += 0x1000;
                 }
-                let _ = g.mem.tlb_invalidate_downgrade(vas_root);
-                g.mem.free(pa, sz);
+                if g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate_downgrade(vas_root).is_ok() {
+                    g.mem.free(pa, sz);
+                }
                 return Err(err);
             }
             let _ = g.mem.tlb_invalidate(vas_root);
@@ -2094,16 +2098,19 @@ pub(crate) fn media_object_alloc(
         }
         let st = g.rm_control(client, subdevice, 0x2080_012b, p);
         if st != Ok(0) {
-            if vas_root != 0 {
+            let retired = if vas_root != 0 {
                 let mut off = 0u64;
                 while off < sz {
                     g.mem.unmap4k(vas_root, va + off);
                     off += 0x1000;
                 }
-                let _ = g.mem.fb_flush();
-                let _ = g.mem.tlb_invalidate_downgrade(vas_root);
+                g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate_downgrade(vas_root).is_ok()
+            } else {
+                true
+            };
+            if retired {
+                g.mem.free(pa, sz);
             }
-            g.mem.free(pa, sz);
             return st;
         }
         // Retained on the channel until `chan_release` (even if `rm_alloc` below fails)
