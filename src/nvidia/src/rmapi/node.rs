@@ -5441,6 +5441,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// A `gsp_host_side_control` is answered by this server, but on the legacy `ga10x_gsp=0` path the device and
     /// subdevice it targets were forwarded to GSP-RM and recorded only in `self.classes`: mirror the target (and a
     /// subdevice's device parent) into `self.server` first, so `control_target` finds it instead of `OBJECT_NOT_FOUND`.
+    ///
+    /// Liveness: a confirmed forwarded free removes the `classes` entry (`on_gsp_object_free`), so the control then
+    /// fails as before. After an AMBIGUOUS free (timeout / 0x65) the entry stays and only `gpu_nice` marks the object
+    /// `free_pending`; the target's lifetime is unknown, so the reply is the chip-constant capability word (stock
+    /// answers it from the live OBJDMA, and would fail for a freed device) rather than a liveness proof. Refusing
+    /// would be as much a guess (firmware may not have freed it) and needs per-object pending state; the same
+    /// retained metadata already serves `ensure_server_device` for `import_resource` parents. Known, legacy path only.
     fn ensure_server_host_target(&mut self, caller: &Caller, client: u32, object: u32) {
         if self.server.resource_meta(client, object).is_some() {
             return;
