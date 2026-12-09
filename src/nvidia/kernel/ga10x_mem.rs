@@ -307,8 +307,9 @@ impl Ga10xMem {
             return fw::flush_l2_sysmem_gh100(
                 200_000,
                 ETIMEDOUT,
+                EIO,
                 || self.fb_flush(),
-                |reg| self.regs.rd(reg),
+                |reg| self.regs.try_rd(reg),
             );
         }
         fw::flush_l2_sysmem_tu102(

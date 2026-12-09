@@ -306,6 +306,12 @@ impl Regs {
         v
     }
 
+    /// Like `rd`, but `None` when the BAR0 read itself failed (not just a value of all ones).
+    pub fn try_rd(&self, a: u32) -> Option<u32> {
+        let mut v = u32::MAX;
+        (unsafe { nv_rs_pci_read32_irq(self.0, u64::from(a), &mut v) } == 0).then_some(v)
+    }
+
     pub fn wr(&self, a: u32, v: u32) {
         unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
     }
