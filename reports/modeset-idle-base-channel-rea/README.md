@@ -8,7 +8,7 @@ tag `580.178.04` (an oracle for values, not copied code). Categories: `[D]` stat
 ## Wire layout [D]
 - ioctl table `_nv002458kms` (rodata 0x11d7e0, 72-byte entries); entry 14: paramSize `0x24`, copy-in `0x14` at +0, copy-out `0x10` at +0x14; handler `.text+0x1cb0`.
 - Handler reads `deviceHandle` at +0 and `subDevicesPerHead[head]` at +4+4*head (head 0..3), zeroes 16 bytes at +0x14 on every pass and ORs `1<<sd` into `+0x14+4*head` for each head still busy. There is no disp handle and no mask range check.
-- [S] `nvkms.c` `IdleBaseChannel`/`IdleBaseChannelAll`/`IdleBaseChannelCheckIdle` (lines 2438-2545): same flow; `nvkms-modeset`: unknown device handle or a caller below `nvKmsOpenDevHasSubOwnerPermissionOrBetter` returns FALSE; `nvidia-modeset-linux.c:1515` maps FALSE to `-EPERM`.
+- [S] `nvkms.c` `IdleBaseChannel`/`IdleBaseChannelAll`/`IdleBaseChannelCheckIdle` (lines 2438-2545): same flow; `nvkms.c` `IdleBaseChannel`: unknown device handle or a caller below `nvKmsOpenDevHasSubOwnerPermissionOrBetter` returns FALSE; `nvidia-modeset-linux.c:1515` maps FALSE to `-EPERM`.
 
 ## Timeout and result [D][S]
 - Poll loop: 2,000,000 us (`0x1e8480`) with `nvkms_yield()`; `0xbebc200` (200 s) when pDevEvo field `0x272` is neither 0 nor 7 (simulation platform in `nvExceedsTimeoutUSec`). After the timeout the function returns TRUE with the last pass's reply.
