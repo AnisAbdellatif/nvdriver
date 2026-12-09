@@ -3130,8 +3130,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * surface possibly still scanned: the disable must report failure. */
 		bool win_idle = !(dev->win_ready[head] && dev->win_pb[head].cpu_va);
 
-		if (!win_idle &&
-		    nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 32U)) {
+		if (!win_idle) {
+			/* Transient: fail before any Core work so the caller retries. */
+			if (!nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head],
+						 &dev->win_put[head], 32U))
+				return -EBUSY;
 			if (dev->caps.window_channel_class >= 0xc97eU) {
 				nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 						NVDISP_WIN_SET_SURF_HI_ISO0, 0U);
@@ -3485,8 +3488,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	}
 	if (!needs_modeset && commit->connector_type == NV_RS_KMS_CONN_HDMI && !hs->hw_hdmi_packets_ok)
 		hs->hw_hdmi_packets_ok = kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
-	if (!needs_modeset && commit->connector_type == NV_RS_KMS_CONN_HDMI && !hs->hw_hdmi_packets_ok)
-		hs->hw_hdmi_packets_ok = kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
 
 	/* 2. Program Window[head] channel surface geometry, format, storage & address (fast flip path). */
 	if (will_flip) {
@@ -3651,9 +3652,12 @@ static void kms_retry_pending_roots_locked(bool force_free, struct list_head *fr
 			dev->h_client = 0;
 			list_move_tail(&dev->link, freed_list);
 		} else if (force_free) {
-			pr_warn("nvidia_rs_modeset: dropping unfreed RM root 0x%x on exit\n",
+			/* The RM root may still hold the pushbuffer/LUT ContextDMAs bound to
+			 * live channels: leak the device and its backing rather than free
+			 * memory the display engine can still fetch. */
+			pr_warn("nvidia_rs_modeset: leaking device with unfreed RM root 0x%x on exit\n",
 				dev->h_client);
-			list_move_tail(&dev->link, freed_list);
+			list_del_init(&dev->link);
 		}
 	}
 }
