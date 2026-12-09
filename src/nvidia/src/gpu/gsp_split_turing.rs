@@ -81,17 +81,42 @@ mod tests {
         assert!(!engine_exposed(&[0, 1 << 6, 0], 0, false, 0x26));
     }
 
+    /// Engine types of the stock GET_ENGINES_V2 reply [O] (`captures/gfx580/ad106m-engines-stock-580.json`, record 182).
+    fn stock_ad106m_engines() -> ([u32; 3], [u32; 10]) {
+        let json = include_str!("../../../../captures/gfx580/ad106m-engines-stock-580.json");
+        let hex = json.split_once("\"pout\": \"").expect("no pout").1;
+        let hex = &hex[..hex.find('"').expect("pout unterminated")];
+        let word = |i: usize| {
+            (0..4).fold(0u32, |a, k| {
+                a | u32::from_str_radix(&hex[8 * i + 2 * k..8 * i + 2 * k + 2], 16).expect("hex")
+                    << (8 * k)
+            })
+        };
+        assert_eq!(word(0), 10);
+        let mut caps = [0u32; 3];
+        let mut list = [0u32; 10];
+        for (i, e) in list.iter_mut().enumerate() {
+            *e = word(1 + i);
+            caps[(*e / 32) as usize] |= 1 << (*e % 32);
+        }
+        (caps, list)
+    }
+
     #[test]
     fn sec2_follows_the_class_table() {
-        // AD106M [O]: stock GET_ENGINES_V2 (captures/gfx580/eglinfo.1.jsonl record 182) lists GR0, COPY0..3, NVDEC0,
-        // NVENC0, SW, SEC2, OFA0 on a chip whose class table has SEC2 (0xb6b9, 0x95a1)
-        let caps = [
-            1 << 1 | 0xf << 9 | 1 << 0x13 | 1 << 0x1b,
-            1 << 2 | 1 << 6 | 1 << 0x13,
-            0,
-        ];
-        assert!(engine_exposed(&caps, 0, true, 0x26));
+        // AD106M [O]: with the SEC2 class, the exposed engines are exactly the stock reply, SEC2 (0x26) included
+        let (caps, list) = stock_ad106m_engines();
+        assert!(list.contains(&ENGINE_SEC2));
+        for t in 0..100u32 {
+            assert_eq!(
+                engine_exposed(&caps, 0, true, t),
+                list.contains(&t),
+                "{t:#x}"
+            );
+        }
+        // without the class (TU116 [S], unverified chips) SEC2 alone goes
         assert!(!engine_exposed(&caps, 0, false, 0x26));
+        assert!(engine_exposed(&caps, 0, false, 0x33));
         // the class does not conjure an engine the caps lack
         assert!(!engine_exposed(&[0, 0, 0], 0, true, 0x26));
     }
