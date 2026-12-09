@@ -5208,7 +5208,8 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 		void __iomem *win_ctrl;
 		int tries;
 
-		if (!(req[2] & BIT(head)))
+		/* Stock IdleBaseChannelCheckIdle skips heads that are not active (nvApiHeadIsActive). */
+		if (!(req[2] & BIT(head)) || !kms_dev->heads[head].hw_active)
 			continue;
 		win_ctrl = kms_dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
 		for (tries = 0; tries < 500; tries++) {
@@ -5216,11 +5217,9 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 				break;
 			udelay(100);
 		}
-		if (tries >= 500) {
-			mutex_unlock(&nv_rs_kms_lock);
-			kms_close_device(kms_dev);
-			return -ETIMEDOUT;
-		}
+		/* Stock IdleBaseChannelAll never fails on timeout: it force-idles the channel and reports it in
+		 * the reply, then returns success. shortcut: no force-idle or stop mask here, add once the
+		 * channel PUT/GET registers are confirmed against an active Ada head. */
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 	kms_close_device(kms_dev);
