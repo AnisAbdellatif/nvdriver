@@ -24,3 +24,10 @@ tag `580.178.04` (an oracle for values, not copied code). Categories: `[D]` stat
 ## Not established
 - RM `GET_CHANNEL_INFO` vs `PUT == GET` equivalence on silicon (needs a capture of both while a flip is in flight).
 - Privileged and sub-owner permission levels are not modeled by this driver; only the modeset owner passes.
+
+## Guest VM capture (emulated device, no host GPU)
+`NV_RS_VMLINUZ=target/vm/vmlinuz python3 tools/vm/run_desktop_drm_guest.py` (QEMU/KVM guest, project modules built from this
+tree, `nvidia_rs_modeset.ko` after the owner-gate commit) passed all checks including `modeset_ioctl` (stage 41), clean unload, no
+oops. Stage 41 now requires cmd 14 to return 0, each reply word at +20 to be 0 or 1 over a 0xaa sentinel, and all-zero on the
+virtual device. This exercises the wire layout, owner gate and no-hardware path in a real kernel. It does not exercise a busy
+channel, and it cannot compare RM `GET_CHANNEL_INFO` with `PUT`/`GET` (the emulated device has no display RM).
