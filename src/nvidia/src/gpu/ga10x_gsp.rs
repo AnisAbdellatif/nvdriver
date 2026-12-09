@@ -2199,6 +2199,9 @@ pub struct StaticInfo {
     /// GSP-RM 615: `BRANDING_IS_TESLA` of the static config (`bIsTesla`, `gpuIsTeslaBranded`); false when not
     /// decoded (580).
     pub is_tesla: bool,
+    /// GSP-RM 615/620: `BRANDING_IS_MOBILE` of the static config (`bIsMobile`, `PDB_PROP_GPU_IS_MOBILE`); false when
+    /// not decoded (580).
+    pub is_mobile: bool,
 }
 
 fn hex_digit(c: u8) -> Option<u8> {

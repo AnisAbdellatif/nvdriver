@@ -211,6 +211,7 @@ impl GpuTable {
             };
             let flags = IdFlags {
                 primary: gsp && gpu.facts.as_ref().is_some_and(|f| f.primary_device),
+                mobile: gsp && gpu.facts.as_ref().is_some_and(|f| f.mobile),
                 ..IdFlags::default()
             };
             gpu.attached = Some(AttachedGpu {
@@ -235,6 +236,16 @@ impl GpuTable {
             if let Some(attached) = gpu.attached.as_mut() {
                 if attached.gpu_id == gpu_id {
                     attached.flags.in_use = in_use;
+                }
+            }
+        }
+    }
+    /// `PDB_PROP_GPU_IS_MOBILE` arrived with the GSP-RM static config: the MOBILE bit of an already attached GPU.
+    pub fn set_mobile(&mut self, gpu_id: u32, mobile: bool) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            if let Some(attached) = gpu.attached.as_mut() {
+                if attached.gpu_id == gpu_id {
+                    attached.flags.mobile = mobile;
                 }
             }
         }

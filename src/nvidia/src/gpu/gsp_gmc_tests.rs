@@ -603,6 +603,10 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     s.branding = [true; 9];
     s.branding[4] = false;
     assert!(!static_info_for_ga10x(&s).unwrap().is_tesla);
+    // BRANDING bit 6 (`bIsMobile`) is the MOBILE bit of the GPU id info; all-true but bit 6 clear is not mobile
+    assert!(static_info_for_ga10x(&s).unwrap().is_mobile);
+    s.branding[6] = false;
+    assert!(!static_info_for_ga10x(&s).unwrap().is_mobile);
     // all-zero GID: no UUID; no usable region: refused, as the 580 parser does
     s.gid.fill(0);
     assert_eq!(static_info_for_ga10x(&s).unwrap().uuid, None);
