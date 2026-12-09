@@ -5426,11 +5426,13 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         (0x2080_012fu32, 1_664u32),
         (0x2080_019f, 400),
         (0x2080_3002, 13_864),
+        (0x2080_a618, 8_632),
+        (0x2080_a0a7, 17_676),
+        (0x2080_852e, 596),
+        (0x2080_9019, 12_336),
     ] {
         assert!(control_size_matches(cmd, r595_sz));
     }
-    assert!(!control_size_matches(0x2080_852e, 596));
-    assert!(!control_size_matches(0x2080_a618, 8_632));
     assert!(!control_size_matches(0x2080_1362, 48));
 
     // Multi-gen GSP-RM bootloader & booter firmware names cover Turing through Blackwell.

@@ -36,6 +36,8 @@ pub const CMD_NVLINK_GET_STATUS: u32 = 0x2080_3002;
 pub const CMD_FAN_COOLER_GET_INFO: u32 = 0x2080_852e;
 pub const CMD_FAN_COOLER_GET_STATUS: u32 = 0x2080_852f;
 pub const CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
+pub const CMD_PERF_PSTATES_GET_INFO: u32 = 0x2080_a0a7;
+pub const CMD_CLK_DOMAINS_GET_INFO: u32 = 0x2080_9019;
 pub const CMD_BINARY_API_108: u32 = 0x2081_0108;
 
 pub const SIZE_580_DISP_GET_ACTIVE: usize = 16;
@@ -107,8 +109,34 @@ pub const SIZE_620_FAN_COOLER_STATUS: usize = 844;
 const FAN_COOLER_STATUS_ENTRY_580: usize = 48;
 const FAN_COOLER_STATUS_ENTRY_620: usize = 52;
 
+/// 595 fan-cooler info: 580's 16-byte header and 32-byte entries become a 20-byte header and
+/// 36-byte entries (16 entries), so only the empty (no cooler) reply is translated.
+pub const SIZE_595_FAN_COOLER_INFO: usize = 596;
+
+/// `PERF_PSTATES_GET_INFO`: a 12-byte header and 32 entries of 468 (580) or 552 (595) bytes. The
+/// 84 added bytes sit after entry offset `0x128`, the last non-zero word seen in the stock 595 vs
+/// 580 captures; a 580 entry with data past it is refused rather than guessed.
+pub const SIZE_580_PERF_PSTATES_INFO: usize = 14_988;
+pub const SIZE_595_PERF_PSTATES_INFO: usize = 17_676;
+const PERF_PSTATES_HEADER: usize = 12;
+const PERF_PSTATES_COUNT: usize = 32;
+const PERF_PSTATES_ENTRY_580: usize = 468;
+const PERF_PSTATES_ENTRY_595: usize = 552;
+const PERF_PSTATES_ENTRY_DATA: usize = 0x12c;
+
+/// `CLK_CLK_DOMAINS_GET_INFO`: a 48-byte header and 32 entries of 336 (580) or 384 (595) bytes,
+/// the same evidence rule as above (last non-zero entry word at `0xbc`).
+pub const SIZE_580_CLK_DOMAINS_INFO: usize = 10_800;
+pub const SIZE_595_CLK_DOMAINS_INFO: usize = 12_336;
+const CLK_DOMAINS_HEADER: usize = 48;
+const CLK_DOMAINS_ENTRY_580: usize = 336;
+const CLK_DOMAINS_ENTRY_595: usize = 384;
+const CLK_DOMAINS_ENTRY_DATA: usize = 0xc0;
+
 pub const SIZE_580_PMGR_PWR_POLICY_INFO: usize = 8_620;
 pub const SIZE_620_PMGR_PWR_POLICY_INFO: usize = 20_512;
+/// The 580 reply plus a 12-byte tail (`[0x21ac..0x21b8]`): copies of the 580 words at `+4`, `+8`, `+0x10`.
+pub const SIZE_595_PMGR_PWR_POLICY_INFO: usize = 8_632;
 const PWR_POLICY_COUNT_580: usize = 32;
 const PWR_POLICY_ENTRY_580: usize = 228;
 const PWR_POLICY_ENTRY_620: usize = 260;
@@ -269,14 +297,19 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_NVLINK_GET_STATUS, SIZE_620_NVLINK_STATUS | SIZE_595_NVLINK_STATUS) => {
             Some(SIZE_580_NVLINK_STATUS)
         }
-        (CMD_FAN_COOLER_GET_INFO, SIZE_620_FAN_COOLER_INFO) => Some(SIZE_580_FAN_COOLER_INFO),
+        (CMD_FAN_COOLER_GET_INFO, SIZE_620_FAN_COOLER_INFO | SIZE_595_FAN_COOLER_INFO) => {
+            Some(SIZE_580_FAN_COOLER_INFO)
+        }
+        (CMD_PERF_PSTATES_GET_INFO, SIZE_595_PERF_PSTATES_INFO) => Some(SIZE_580_PERF_PSTATES_INFO),
+        (CMD_CLK_DOMAINS_GET_INFO, SIZE_595_CLK_DOMAINS_INFO) => Some(SIZE_580_CLK_DOMAINS_INFO),
         (CMD_FAN_COOLER_GET_STATUS, SIZE_620_FAN_COOLER_STATUS) => Some(SIZE_580_FAN_COOLER_STATUS),
         (CMD_PMGR_PWR_MONITOR_GET_INFO, SIZE_620_PMGR_PWR_MONITOR_INFO) => {
             Some(SIZE_580_PMGR_PWR_MONITOR_INFO)
         }
-        (CMD_PMGR_PWR_POLICY_GET_INFO, SIZE_620_PMGR_PWR_POLICY_INFO) => {
-            Some(SIZE_580_PMGR_PWR_POLICY_INFO)
-        }
+        (
+            CMD_PMGR_PWR_POLICY_GET_INFO,
+            SIZE_620_PMGR_PWR_POLICY_INFO | SIZE_595_PMGR_PWR_POLICY_INFO,
+        ) => Some(SIZE_580_PMGR_PWR_POLICY_INFO),
         (CMD_BINARY_API_108, SIZE_620_BINAPI_108) => Some(SIZE_580_BINAPI_108),
         _ => None,
     }
@@ -303,6 +336,30 @@ const fn skyline_entry(len: usize) -> Option<usize> {
 }
 
 #[inline(never)]
+/// Header plus `count` entries of `e580` bytes widened to `e595`: the first `data` bytes of each
+/// entry are copied, the rest of the entry stays zero. An entry with a non-zero byte past `data`
+/// (outside the evidenced layout) is refused.
+fn widen_entries(
+    v580: &[u8],
+    r595: &mut [u8],
+    (header, count): (usize, usize),
+    (e580, e595, data): (usize, usize, usize),
+) -> Result<(), u32> {
+    zero(r595);
+    copy(&mut r595[..header], &v580[..header]);
+    let mut i = 0usize;
+    while i < count {
+        let s = header + i * e580;
+        let d = header + i * e595;
+        if !all_zero(&v580[s + data..s + e580]) {
+            return Err(status::NOT_SUPPORTED.0);
+        }
+        copy(&mut r595[d..d + data], &v580[s..s + data]);
+        i += 1;
+    }
+    Ok(())
+}
+
 fn all_zero(buf: &[u8]) -> bool {
     for &b in buf {
         if b != 0 {
@@ -385,8 +442,24 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             Ok(())
         }
         CMD_FAN_COOLER_GET_INFO
-            if r620_in.len() == SIZE_620_FAN_COOLER_INFO
-                && v580_out.len() == SIZE_580_FAN_COOLER_INFO =>
+            if matches!(
+                r620_in.len(),
+                SIZE_620_FAN_COOLER_INFO | SIZE_595_FAN_COOLER_INFO
+            ) && v580_out.len() == SIZE_580_FAN_COOLER_INFO =>
+        {
+            // Output-only control.
+            Ok(())
+        }
+        CMD_PERF_PSTATES_GET_INFO
+            if r620_in.len() == SIZE_595_PERF_PSTATES_INFO
+                && v580_out.len() == SIZE_580_PERF_PSTATES_INFO =>
+        {
+            // Output-only control.
+            Ok(())
+        }
+        CMD_CLK_DOMAINS_GET_INFO
+            if r620_in.len() == SIZE_595_CLK_DOMAINS_INFO
+                && v580_out.len() == SIZE_580_CLK_DOMAINS_INFO =>
         {
             // Output-only control.
             Ok(())
@@ -407,8 +480,10 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             Ok(())
         }
         CMD_PMGR_PWR_POLICY_GET_INFO
-            if r620_in.len() == SIZE_620_PMGR_PWR_POLICY_INFO
-                && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_INFO =>
+            if matches!(
+                r620_in.len(),
+                SIZE_620_PMGR_PWR_POLICY_INFO | SIZE_595_PMGR_PWR_POLICY_INFO
+            ) && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_INFO =>
         {
             // Output-only control.
             Ok(())
@@ -573,6 +648,47 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
         }
         CMD_FAN_COOLER_GET_INFO
             if v580_in.len() == SIZE_580_FAN_COOLER_INFO
+                && r620_out.len() == SIZE_595_FAN_COOLER_INFO =>
+        {
+            if !all_zero(v580_in) {
+                // The 595 cooler record layout is not derived; only the no-cooler reply is.
+                return Err(status::NOT_SUPPORTED.0);
+            }
+            zero(r620_out);
+            Ok(())
+        }
+        CMD_PERF_PSTATES_GET_INFO
+            if v580_in.len() == SIZE_580_PERF_PSTATES_INFO
+                && r620_out.len() == SIZE_595_PERF_PSTATES_INFO =>
+        {
+            widen_entries(
+                v580_in,
+                r620_out,
+                (PERF_PSTATES_HEADER, PERF_PSTATES_COUNT),
+                (
+                    PERF_PSTATES_ENTRY_580,
+                    PERF_PSTATES_ENTRY_595,
+                    PERF_PSTATES_ENTRY_DATA,
+                ),
+            )
+        }
+        CMD_CLK_DOMAINS_GET_INFO
+            if v580_in.len() == SIZE_580_CLK_DOMAINS_INFO
+                && r620_out.len() == SIZE_595_CLK_DOMAINS_INFO =>
+        {
+            widen_entries(
+                v580_in,
+                r620_out,
+                (CLK_DOMAINS_HEADER, PERF_PSTATES_COUNT),
+                (
+                    CLK_DOMAINS_ENTRY_580,
+                    CLK_DOMAINS_ENTRY_595,
+                    CLK_DOMAINS_ENTRY_DATA,
+                ),
+            )
+        }
+        CMD_FAN_COOLER_GET_INFO
+            if v580_in.len() == SIZE_580_FAN_COOLER_INFO
                 && r620_out.len() == SIZE_620_FAN_COOLER_INFO =>
         {
             zero(r620_out);
@@ -641,6 +757,18 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             copy(&mut r620_out[0xd3f0..0xd3f4], &v580_in[0x0000..0x0004]);
             copy(&mut r620_out[0xd410..0xd414], &v580_in[0x0008..0x000c]);
             copy(&mut r620_out[0xd430..0xd434], &v580_in[0x279c..0x27a0]);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_INFO
+            if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_INFO
+                && r620_out.len() == SIZE_595_PMGR_PWR_POLICY_INFO =>
+        {
+            zero(r620_out);
+            copy(&mut r620_out[..SIZE_580_PMGR_PWR_POLICY_INFO], v580_in);
+            let t = SIZE_580_PMGR_PWR_POLICY_INFO;
+            copy(&mut r620_out[t..t + 4], &v580_in[0x0004..0x0008]);
+            copy(&mut r620_out[t + 4..t + 8], &v580_in[0x0008..0x000c]);
+            copy(&mut r620_out[t + 8..t + 12], &v580_in[0x0010..0x0014]);
             Ok(())
         }
         CMD_PMGR_PWR_POLICY_GET_INFO
@@ -1561,6 +1689,87 @@ mod tests {
         assert_eq!(rd32(&r620, 0x4f70), 0x7fff_ffff);
         assert_eq!(rd32(&r620, 0x4fa0), 0x3ffff);
         assert_eq!(rd32(&r620, 0x5000), 0x7bff);
+    }
+
+    #[test]
+    fn r595_perf_pstates_and_fan_info_follow_the_live_capture_layout() {
+        assert_eq!(
+            target_580_size(CMD_PERF_PSTATES_GET_INFO, SIZE_595_PERF_PSTATES_INFO),
+            Some(SIZE_580_PERF_PSTATES_INFO)
+        );
+        assert_eq!(target_580_size(CMD_FAN_COOLER_GET_INFO, 596), Some(528));
+        let mut v580 = vec![0u8; SIZE_580_PERF_PSTATES_INFO];
+        wr32(&mut v580, 0x00, 5);
+        wr32(&mut v580, 0x04, 0x4f);
+        wr32(&mut v580, 0x1e0, 4); // entry 1 +0x00c in the capture
+        wr32(&mut v580, 0x1e0 + 0x128 - 0xc, 0xc96a8);
+        let mut r595 = vec![0xaau8; SIZE_595_PERF_PSTATES_INFO];
+        decode_single_reply(CMD_PERF_PSTATES_GET_INFO, &v580, &mut r595).unwrap();
+        assert_eq!(rd32(&r595, 0x00), 5);
+        assert_eq!(rd32(&r595, 0x04), 0x4f);
+        assert_eq!(rd32(&r595, 0x234), 4);
+        assert_eq!(rd32(&r595, 0x234 + 0x128 - 0xc), 0xc96a8);
+        assert_eq!(rd32(&r595, 0x238 + 0x130), 0);
+        wr32(&mut v580, 0x1e0 + 0x180, 1); // data past the evidenced region
+        assert_eq!(
+            decode_single_reply(CMD_PERF_PSTATES_GET_INFO, &v580, &mut r595),
+            Err(status::NOT_SUPPORTED.0)
+        );
+        let mut fan = vec![0xaau8; SIZE_595_FAN_COOLER_INFO];
+        let mut fan580 = vec![0u8; SIZE_580_FAN_COOLER_INFO];
+        decode_single_reply(CMD_FAN_COOLER_GET_INFO, &fan580, &mut fan).unwrap();
+        assert!(fan.iter().all(|&b| b == 0));
+        wr32(&mut fan580, 0, 1);
+        assert_eq!(
+            decode_single_reply(CMD_FAN_COOLER_GET_INFO, &fan580, &mut fan),
+            Err(status::NOT_SUPPORTED.0)
+        );
+    }
+
+    #[test]
+    fn r595_clk_domains_info_widens_entries_and_refuses_unknown_data() {
+        assert_eq!(
+            target_580_size(CMD_CLK_DOMAINS_GET_INFO, SIZE_595_CLK_DOMAINS_INFO),
+            Some(SIZE_580_CLK_DOMAINS_INFO)
+        );
+        let mut v580 = vec![0u8; SIZE_580_CLK_DOMAINS_INFO];
+        wr32(&mut v580, 0x00, 0xff);
+        wr32(&mut v580, 0x30, 0x10b0b);
+        wr32(&mut v580, 0x180, 0x1234); // entry 1 +0x0000 + 48 + 336
+        wr32(&mut v580, 0x180 + 0xbc - 0x0, 0x77); // inside the evidenced entry data
+        let mut r595 = vec![0xaau8; SIZE_595_CLK_DOMAINS_INFO];
+        decode_single_reply(CMD_CLK_DOMAINS_GET_INFO, &v580, &mut r595).unwrap();
+        assert_eq!(rd32(&r595, 0x00), 0xff);
+        assert_eq!(rd32(&r595, 0x30), 0x10b0b);
+        assert_eq!(rd32(&r595, 0x30 + 384), 0x1234);
+        assert_eq!(rd32(&r595, 0x30 + 384 + 0xbc), 0x77);
+        assert_eq!(rd32(&r595, 0x30 + 0xc0), 0);
+        wr32(&mut v580, 0x30 + 336 + 0xc0, 1);
+        assert_eq!(
+            decode_single_reply(CMD_CLK_DOMAINS_GET_INFO, &v580, &mut r595),
+            Err(status::NOT_SUPPORTED.0)
+        );
+    }
+
+    #[test]
+    fn r595_pmgr_pwr_policy_info_keeps_580_reply_and_appends_three_header_copies() {
+        // Words and tail from a live stock 595.112.07 vs 580 GSP-RM capture (AD106M).
+        assert_eq!(
+            target_580_size(CMD_PMGR_PWR_POLICY_GET_INFO, SIZE_595_PMGR_PWR_POLICY_INFO),
+            Some(SIZE_580_PMGR_PWR_POLICY_INFO)
+        );
+        let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_INFO];
+        wr32(&mut v580, 0x00, 0x130);
+        wr32(&mut v580, 0x04, 0x5f29f);
+        wr32(&mut v580, 0x08, 0xd001);
+        wr32(&mut v580, 0x10, 0x10206);
+        wr32(&mut v580, 0x217c, 0x7fff_ffff);
+        let mut r595 = vec![0xaau8; SIZE_595_PMGR_PWR_POLICY_INFO];
+        decode_single_reply(CMD_PMGR_PWR_POLICY_GET_INFO, &v580, &mut r595).unwrap();
+        assert_eq!(&r595[..SIZE_580_PMGR_PWR_POLICY_INFO], &v580[..]);
+        assert_eq!(rd32(&r595, 0x21ac), 0x5f29f);
+        assert_eq!(rd32(&r595, 0x21b0), 0xd001);
+        assert_eq!(rd32(&r595, 0x21b4), 0x10206);
     }
 
     #[test]
