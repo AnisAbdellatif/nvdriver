@@ -455,3 +455,41 @@ fn a_580_list_capped_at_its_length_or_one_short() {
         );
     }
 }
+
+#[test]
+fn boot_probe_fails_bring_up_only_when_the_transport_stopped() {
+    let mut r = [0u8; 4 + 4 * CLASSLIST_MAX];
+    r[..4].copy_from_slice(&2u32.to_le_bytes());
+    r[4..8].copy_from_slice(&0xc56fu32.to_le_bytes());
+    r[8..12].copy_from_slice(&PMU_CLASS.to_le_bytes());
+    let listed = r;
+    r[8..12].copy_from_slice(&0u32.to_le_bytes());
+    // a stopped transport fails bring-up whatever the reply said
+    for (st, reply) in [(0, Some(&listed[..])), (0, None), (0x40, None)] {
+        assert_eq!(
+            boot_class_list_probe(st, reply, false),
+            Err(TransportStopped)
+        );
+    }
+    // ordinary failures leave the PMU class unknown (GSP-RM's list), nonfatal
+    assert_eq!(boot_class_list_probe(0, None, true), Ok(None));
+    assert_eq!(
+        boot_class_list_probe(0x1f, Some(&listed[..]), true),
+        Ok(None)
+    );
+    assert_eq!(
+        boot_class_list_probe(0, Some(&listed[..]), true),
+        Ok(Some(true))
+    );
+    assert_eq!(
+        boot_class_list_probe(0, Some(&r[..]), true),
+        Ok(Some(false))
+    );
+    // an entry past numClasses does not count
+    r[..4].copy_from_slice(&1u32.to_le_bytes());
+    r[8..12].copy_from_slice(&PMU_CLASS.to_le_bytes());
+    assert_eq!(
+        boot_class_list_probe(0, Some(&r[..]), true),
+        Ok(Some(false))
+    );
+}

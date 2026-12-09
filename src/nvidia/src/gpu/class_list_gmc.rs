@@ -81,6 +81,33 @@ pub const PMU_CLASS: u32 = 0x85b6;
 /// `NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE`.
 pub const CLASSLIST_MAX: usize = 200;
 
+/// The GSP-RM transport stopped (a reply it could not skip): bring-up fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportStopped;
+
+/// nvdriver's boot decision on GSP-RM's own NV0080 GET_CLASSLIST_V2 reply (`status`, `reply` = the parameters when
+/// copied back in full) [modelled, not stock]: [`TransportStopped`] when the GSP-RM transport stopped, so bring-up
+/// fails and the GPU is not published; `Ok(None)` when the reply is not trusted (GSP-RM's list stays in use);
+/// otherwise whether it lists [`PMU_CLASS`]. Only a status-0 reply copied back in full is trusted.
+pub fn boot_class_list_probe(
+    status: u32,
+    reply: Option<&[u8]>,
+    transport_running: bool,
+) -> Result<Option<bool>, TransportStopped> {
+    if !transport_running {
+        return Err(TransportStopped);
+    }
+    let Some(b) = reply.filter(|_| status == 0) else {
+        return Ok(None);
+    };
+    let word = |i: usize| {
+        b.get(4 * i..4 * i + 4)
+            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+    };
+    let n = (word(0).unwrap_or(0) as usize).min(CLASSLIST_MAX);
+    Ok(Some((1..=n).any(|i| word(i) == Some(PMU_CLASS))))
+}
+
 /// What GSP-RM reported about the GPU's engines.
 pub trait Engines {
     /// The engine of this NV2080 type is in FIFO's device info table (`kfifoCheckEngine`).
