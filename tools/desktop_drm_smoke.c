@@ -1808,8 +1808,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 
 		memset(idle, 0, sizeof(idle));
 		memcpy(idle + 0, &dev_h, 4);
-		memcpy(idle + 4, &disp_h, 4);
-		memcpy(idle + 8, &hmask, 4);
+		memcpy(idle + 4, &hmask, 4); /* subDevicesPerHead[0]; reply stopSubDevicesPerHead[] at +20 */
 		if (nvkms_call(ms_fd, 14, idle, sizeof(idle)) != 0 && errno != ENODEV)
 			MS_FAIL(41);
 
