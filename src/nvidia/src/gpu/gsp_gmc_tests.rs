@@ -597,6 +597,13 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     assert_ne!(want.pma_total, 0);
     assert_eq!(static_info_for_ga10x(&s), Some(want));
     assert_eq!(want.heap_base, 0x2_0000_0000);
+    // the 580 layout: bIsTesla 0x673, bIsMobile 0x674 (kgspInitRm reads +0x674 into PDB_PROP_GPU_IS_MOBILE)
+    assert!(!want.is_mobile && !want.is_tesla);
+    wr8(&mut b, IS_MOBILE, 1).unwrap();
+    let p580 = parse_static_info(&b).unwrap();
+    assert!(p580.is_mobile && !p580.is_tesla);
+    wr8(&mut b, IS_TESLA, 1).unwrap();
+    assert!(parse_static_info(&b).unwrap().is_tesla);
     // the Tesla branding (BRANDING bit 4) sets the RUSD default poll interval
     s.branding[4] = true;
     assert!(static_info_for_ga10x(&s).unwrap().is_tesla);
