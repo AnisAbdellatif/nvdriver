@@ -5193,7 +5193,10 @@ static bool kms_head_base_idle(struct nv_rs_kms_device *dev, u32 head)
 #define NV_RS_KMS_IDLE_TIMEOUT_US 2000000LL
 
 /* NvKmsIdleBaseChannelParams, 36 bytes: request {deviceHandle, subDevicesPerHead[4]} at +0, reply
- * {stopSubDevicesPerHead[4]} at +20, the heads still busy at the timeout. The ioctl succeeds either way. */
+ * {stopSubDevicesPerHead[4]} at +20, the heads still busy at the timeout. The ioctl succeeds either way.
+ * [D] Stock waits 200 s instead of 2 s when pDevEvo field 0x272 is neither 0 nor 7 (likely a simulation
+ * platform; not applicable to real GPUs). Stock also refuses callers that are neither privileged nor the
+ * device owner; that check is not implemented here (pre-existing gap shared with cmd 13). */
 static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 					    const struct nv_rs_kms_ioctl_params *p)
 {
@@ -5218,10 +5221,10 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 		all_idle = true;
 		memset(stop, 0, sizeof(stop));
 		mutex_lock(&nv_rs_kms_lock);
+		/* Stock reports success with an empty reply when there is no display hardware to poll. */
 		if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
 			mutex_unlock(&nv_rs_kms_lock);
-			kms_close_device(kms_dev);
-			return -ENODEV;
+			break;
 		}
 		for (head = 0; head < kms_dev->num_heads && head < 4u; head++) {
 			if (!(req[1 + head] & 1u) ||
@@ -5239,7 +5242,8 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 		usleep_range(100, 200);
 	}
 	kms_close_device(kms_dev);
-	/* shortcut: stock also force-idles the busy channels at the timeout; here they are only reported. */
+	/* shortcut: busy channels are only reported; whether stock also stops them (what its per-head idle
+	 * callees do) is not decompiled yet. */
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 20u, stop, sizeof(stop)))
 		return -EFAULT;
 	return 0;
