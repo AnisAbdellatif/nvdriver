@@ -378,7 +378,14 @@ impl OsMemory for KernelOs {
     /// (`memdescFree` -> `kmemsysCacheOp_GM200(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE)`),
     /// and updates the C counter.
     fn flush_gpu_cache(&mut self, gpu: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
         let ok = crate::ga10x::flush_l2_sysmem(gpu);
+        // The EDU guest build has no GA10x GPU (`ga10x` is cfg'd out): nothing to flush.
+        #[cfg(nv_rs_edu_guest)]
+        let ok = {
+            let _ = gpu;
+            true
+        };
         // SAFETY: no arguments; node mutex held.
         unsafe { nv_rs_rmapi_os_flush_gpu_cache() };
         ok
