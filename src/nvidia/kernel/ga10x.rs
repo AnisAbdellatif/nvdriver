@@ -1607,6 +1607,7 @@ impl Ga10xGpu {
                     | nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2
             )
         );
+        self.mem.sec2_class = arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Ada);
         ga10x_gsp::note(
             self.pci,
             b"heap split: user video memory to, kernel-side from, to, stock CPU-RM heap size (GMCAPI release)\0",

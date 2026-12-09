@@ -141,6 +141,8 @@ pub(crate) struct Ga10xMem {
     /// A TU10x / TU11x or a GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the RTX 3090's
     /// answers.
     pub ce_class_db: bool,
+    /// The chip's class table has a SEC2 class (AD10x: 0xb6b9 / 0x95a1 [O]): SEC2 is then an exposed engine.
+    pub sec2_class: bool,
     /// Turing: `NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS.stubbedCeMask` (bit i: COPYi has no physical engine), with
     /// the copy engines GSP-RM gave no runlist added.
     pub ce_stubbed: u32,
@@ -1692,11 +1694,12 @@ impl Ga10xMem {
     /// GET_ENGINES_V2 and CE_GET_ALL_CAPS answers on this card; CE4 work faults with RC 71 when a client uses it).
     pub fn engine_exposed(&self, t: u32) -> bool {
         if self.ce_class_db {
-            // every engine with a class (no SEC2 class) but the copy engines GSP-RM reports stubbed
+            // every engine with a class (SEC2 only where the chip has a SEC2 class) but the copy engines GSP-RM reports stubbed
             // (`kceUpdateClassDB_KERNEL`, `gpuUpdateEngineTable_IMPL`); COPY4 is a real engine on a TU116 and on a GB205
             return nv_rs_core::gpu::gsp_split_turing::engine_exposed(
                 &self.info.engine_caps,
                 self.ce_stubbed,
+                self.sec2_class,
                 t,
             );
         }
