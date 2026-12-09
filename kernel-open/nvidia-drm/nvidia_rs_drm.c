@@ -2502,6 +2502,17 @@ typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 #endif
 #endif
 
+static bool nv_rs_fb_has_scanout_source(const struct nv_rs_drm_fb *nv_fb)
+{
+	const struct nv_rs_gem_object *g = nv_fb->nv_gem;
+
+	if (!g)
+		return false;
+	if (g->kind == NV_RS_GEM_DMABUF)
+		return g->import_sgt && g->import_sgt->nents == 1 && g->import_sgt->sgl;
+	return g->kms_mem != NULL;
+}
+
 static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 				    nv_rs_drm_atomic_state_t *state)
 {
@@ -2511,6 +2522,12 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	if (!new_state->crtc || !new_state->fb)
 		return 0;
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
+		return -EINVAL;
+	/* A primary fb with no scanout source (e.g. user memory) would make KMS
+	 * skip Window programming and return 0 while DRM swapped the active fb
+	 * and released the pins on the surface still being scanned. */
+	if (plane->type == DRM_PLANE_TYPE_PRIMARY &&
+	    !nv_rs_fb_has_scanout_source(to_nv_fb(new_state->fb)))
 		return -EINVAL;
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
@@ -2747,6 +2764,7 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 	struct drm_pending_vblank_event *ev = NULL;
 	struct nv_rs_inflight_fb *spare[NV_RS_INFLIGHT_RESERVE] = { NULL };
+	bool reserved;
 	int rc;
 
 	mutex_lock(&nv_crtc->pending_lock);
@@ -2755,7 +2773,8 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 		return;
 	}
 	rc = nv_rs_inflight_reserve(spare);
-	if (rc == 0)
+	reserved = rc == 0;
+	if (reserved)
 		rc = nv_kms.commit_head(nv_dev->kms_dev, &nv_crtc->pending_commit);
 	if (rc == 0) {
 		nv_rs_inflight_unreserve(spare);
@@ -2770,7 +2789,10 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 		nv_rs_crtc_complete_event(crtc, ev);
 		return;
 	}
-	if (rc == -ETIMEDOUT) {
+	/* Any failure after the reservation may follow a kickoff (a Core
+	 * completion wait fails with -EBUSY after the cursor was submitted), so
+	 * pin until a confirmed idle or quiesce. Over-pinning is safe. */
+	if (reserved) {
 		nv_rs_crtc_hold_inflight_locked(nv_crtc, nv_crtc->pending_primary_fb, spare);
 		nv_rs_crtc_hold_inflight_locked(nv_crtc, nv_crtc->pending_cursor_fb, spare);
 	}
@@ -2918,10 +2940,12 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		}
 		{
 			struct nv_rs_inflight_fb *spare[NV_RS_INFLIGHT_RESERVE] = { NULL };
+			bool reserved;
 			int rc, tries;
 
 			rc = nv_rs_inflight_reserve(spare);
-			for (tries = 0; rc != -ENOMEM && tries < 3; tries++) {
+			reserved = rc == 0;
+			for (tries = 0; reserved && tries < 3; tries++) {
 				rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
 				if (rc != -EBUSY)
 					break;
@@ -2941,7 +2965,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d); deferring\n",
 						    commit.head, rc);
 				mutex_lock(&nv_crtc->pending_lock);
-				if (rc == -ETIMEDOUT) {
+				if (reserved) {
 					nv_rs_crtc_hold_inflight_locked(nv_crtc, ps ? ps->fb : NULL, spare);
 					nv_rs_crtc_hold_inflight_locked(
 						nv_crtc, (cs && cs->visible) ? cs->fb : NULL, spare);
@@ -3695,11 +3719,19 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 	if (dev) {
 		/* Release active-FB refs only after the hardware confirms detach;
 		 * otherwise the retry worker keeps the list-ownership ref. */
-		bool done = nv_rs_drm_quiesce_or_defer(found);
+		bool done = nv_rs_drm_quiesce_crtcs(found);
 
 		drm_dev_put(dev); /* temporary ref */
-		if (done)
+		if (done) {
 			drm_dev_put(dev); /* list ownership ref -> nv_rs_drm_release() */
+		} else {
+			/* PCI access is retired right after this callback returns, so a
+			 * deferred retry would touch a dead BAR. Keep the list-ownership
+			 * reference (and the framebuffer pins) instead: a leak is safe, a
+			 * free under possibly-live scanout is not. */
+			pr_err("nvidia_rs_drm: leaking drm device for gpu_id=0x%x: scanout not quiesced before GPU removal\n",
+			       found->gpu_id);
+		}
 		return;
 	}
 	nv_rs_drm_destroy_device(found);

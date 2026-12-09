@@ -678,6 +678,7 @@ struct nv_rs_kms_device {
 	u32 gpu_id;
 	u32 h_client;
 	bool rm_open;
+	bool retired;	/* teardown started: never hand this session to a new opener */
 	bool rm_disp_ready;
 	bool hw_channels_ready;
 	bool has_physical_connectors;
@@ -1303,7 +1304,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	mutex_lock(&nv_rs_kms_open_lock);
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry(existing, &nv_rs_kms_devices, link) {
-		if (existing->gpu_id == gpu_id && existing->refcount > 0) {
+		if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
+		    !existing->retired) {
 			existing->refcount++;
 			mutex_unlock(&nv_rs_kms_lock);
 			mutex_unlock(&nv_rs_kms_open_lock);
@@ -3461,6 +3463,7 @@ static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 	if (!dev)
 		return 0;
 	mutex_lock(&nv_rs_kms_lock);
+	dev->retired = true;
 	if (dev->h_client != 0) {
 		if (kms_rm_free(dev->h_client, 0, dev->h_client) == 0U)
 			dev->h_client = 0;
