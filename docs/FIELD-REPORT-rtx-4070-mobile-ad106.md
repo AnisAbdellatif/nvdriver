@@ -48,9 +48,13 @@ supported userspace) and every figure below was re-measured on 580.178.04 usersp
 - **Resizable BAR:** BAR1 is already 8 GiB; nothing to test.
 
 ## Divergences / rough edges found `[O]`
-1. **`gpc_clk_offset_mhz=400 mem_clk_offset_mhz=4000`:** the offsets are accepted unchanged by the driver (the applied
-   values reach GSP-RM as requested, status 0), then CUDA fails (`module -> 700`, MMU faults). The RM-reported VBIOS
-   bounds were not captured, so "clamped" is neither confirmed nor excluded; `+200/+2000` was the highest working value.
+1. **`gpc_clk_offset_mhz=400 mem_clk_offset_mhz=4000`:** CUDA fails (`module -> 700`, GSP-RM MMU fault + RC). Isolated
+   in the VM: **`gpc_clk_offset_mhz=400` alone fails; `mem_clk_offset_mhz=4000` alone passes the smoke.** The VBIOS
+   bounds read from `0x2080_9029` are GPC `[-1000000, +1000000]` kHz and MCLK `[-1000000, +3000000]` kHz, so both
+   requests are inside them and are applied unchanged (`gpc_khz=0x61a80`, `mclk_khz=0x1e8480`, status 0). The clamp
+   works; the VBIOS bounds are just far wider than what this silicon sustains (`+200` GPC reached 2505 MHz stable). Treat
+   the VBIOS bounds as a hardware limit, not a safe limit: stay at or below `+200/+2000` on this card. Whether MCLK
+   `+4000` actually reached 10 GHz was not measured.
 2. **`desktop_drm_smoke`: 2 of 19 fail** (`crtc_crc32`, `modeset_ioctl`, stage 15, errno 22); inconclusive whether it is
    the test/connector selection or the driver. No stock comparison (see Environment).
 3. **VRAM:** `nvidia_rs` 7621 MiB usable vs stock 7805 MiB, ~184 MiB less.
