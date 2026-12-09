@@ -32,9 +32,10 @@ static ktime_t ktime_get(void) { return now_us += 700000; } /* each poll "takes"
 #define ktime_after(a, b) ((a) > (b))
 struct nv_rs_kms_head_state { bool active, hw_active; };
 struct nv_rs_kms_device { void *disp_bar0; bool hw_channels_ready; u32 num_heads; struct nv_rs_kms_head_state heads[4]; };
-struct nv_rs_modeset_file { struct nv_rs_kms_device *dev; };
+struct nv_rs_modeset_file { struct nv_rs_kms_device *dev; bool owner; };
 struct nv_rs_kms_ioctl_params { uintptr_t address; u32 size; };
 static int closes;
+static bool nv_rs_modeset_file_is_owner(struct nv_rs_modeset_file *f, u32 h) { return h == 1 && f->owner; }
 static void kms_close_device(struct nv_rs_kms_device *d) { (void)d; closes++; }
 static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h, void *a, void *b, void *c,
 					  struct nv_rs_kms_device **out)
@@ -51,7 +52,7 @@ static u32 *ctrl(struct nv_rs_kms_device *d, u32 head) { return (u32 *)((u8 *)d-
 int main(void) {
     static u8 bar[0x10000 + 4 * 0x1000];
     struct nv_rs_kms_device dev = { .disp_bar0 = bar, .hw_channels_ready = true, .num_heads = 4 };
-    struct nv_rs_modeset_file f = { &dev };
+    struct nv_rs_modeset_file f = { &dev, true };
     u32 args[9];
     struct nv_rs_kms_ioctl_params p = { (uintptr_t)args, sizeof(args) };
     long rc;
@@ -79,8 +80,9 @@ int main(void) {
     now_us = 0; RUN(1, 0, 1); assert(rc == 0 && args[5] == 0 && args[6] == 1);
     now_us = 0; RUN(1, 0, 0); assert(rc == 0 && args[6] == 0);
     /* errors */
-    RUN(2, 1, 0); assert(rc == -ENODEV);
+    RUN(2, 1, 0); assert(rc == -EPERM); /* stock: unknown device handle returns FALSE -> -EPERM */
     RUN(0, 1, 0); assert(rc == -EINVAL);
+    f.owner = false; closes = 0; RUN(1, 1, 0); assert(rc == -EPERM && closes == 0 && args[5] == 0xaa); f.owner = true;
     /* no display hardware to poll: stock succeeds with an empty reply */
     dev.hw_channels_ready = false; closes = 0;
     RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && args[6] == 0 && closes == 1);
