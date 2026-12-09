@@ -373,8 +373,8 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// Flushes dirty L2 lines and invalidates L2 sysmem lines on Turing/Ampere/Ada GSP GPUs (MMU v3
-    /// GPUs get only the framebuffer flush; their L2 sequence is not derived yet)
+    /// Flushes dirty L2 lines and invalidates L2 sysmem lines on GA10x+ GSP GPUs (MMU v3 GPUs wait
+    /// the GH100 clean and sysmem-invalidate tickets; static evidence only)
     /// (`memdescFree` -> `kmemsysCacheOp_GM200(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE)`),
     /// and updates the C counter.
     fn flush_gpu_cache(&mut self, gpu: u32) -> bool {

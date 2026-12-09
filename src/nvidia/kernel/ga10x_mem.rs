@@ -295,14 +295,21 @@ impl Ga10xMem {
 
     /// Writes back dirty GPU L2 lines and invalidates clean L2 sysmem lines on Turing/Ampere/Ada
     /// (`kmemsysCacheOp_GM200` + `kmemsysWriteL2SysmemInvalidateReg_TU102`).
-    /// On MMU v3 (Hopper and later) the TU102 `NV_UFLUSH_L2_*` sequence is NOT performed: no L2
-    /// writeback/invalidate sequence for those chips has been derived from the 580.178.04
-    /// binaries, so the result is only an `fb_flush()` (BAR1/PRAMIN + `NV_UFLUSH_FB_FLUSH`)
-    /// completion. Callers must not read `Ok` on v3 as "dirty L2 sysmem lines were written back".
+    /// On MMU v3 (GH100/GB10x/GB20x) the `NV_UFLUSH_L2_*` registers are not used: this follows
+    /// `_nv041574rm` (the v3 `kmemsysCacheOp`, evict sysmem) via `fw::flush_l2_sysmem_gh100`, waiting
+    /// the `0x10f810` clean ticket then the `0xb80f10` sysmem-invalidate ticket after `fb_flush()`
+    /// (evidence: `reports/ga10x-v3-l2-flush-rea/`, static objdump only, no hardware oracle).
+    /// Caveat: the original v3 pre-flush is kbus vfunc +0x398 (GSP control `0x20800a70` on most
+    /// Hopper/Blackwell), which `fb_flush()` (BAR0 `0x70000`) is not proven equal to.
     #[inline(never)]
     pub fn flush_l2_sysmem(&self) -> Result<(), i32> {
         if self.v3 {
-            return self.fb_flush();
+            return fw::flush_l2_sysmem_gh100(
+                200_000,
+                ETIMEDOUT,
+                || self.fb_flush(),
+                |reg| self.regs.rd(reg),
+            );
         }
         fw::flush_l2_sysmem_tu102(
             200_000,

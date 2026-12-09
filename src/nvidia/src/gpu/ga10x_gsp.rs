@@ -347,6 +347,47 @@ pub fn flush_l2_sysmem_tu102<E>(
     Ok(())
 }
 
+/// GH100+ (MMU v3) L2 maintenance ticket registers `(issue, status)` read by `_nv041587rm`
+/// (`kmemsysCacheOp` poller, 580.178.04): the L2 clean (`0x10f810`/`0x10f814`) and the sysmem
+/// invalidate (`NV_VF_PRIV_L2_SYSMEM_INVALIDATE_ISSUE` = VF base `0xb80000` + `0xf10`/`0xf14`).
+pub const GH100_L2_CLEAN_TICKET: (u32, u32) = (0x10_f810, 0x10_f814);
+pub const GH100_L2_SYSMEM_INV_TICKET: (u32, u32) = (0xb8_0000 + 0xf10, 0xb8_0000 + 0xf14);
+
+/// One `_nv041587rm` ticket wait: read `issue` (no write; the read returns the ticket), then poll
+/// `status` until bit 31 is clear or the 31-bit distance `first - status` exceeds `0x8c`.
+fn gh100_wait_ticket(
+    poll_limit: u32,
+    (issue, status): (u32, u32),
+    rd32: &mut impl FnMut(u32) -> u32,
+) -> core::result::Result<(), ()> {
+    let first = rd32(issue) & 0x7fff_ffff;
+    for _ in 0..poll_limit {
+        let st = rd32(status);
+        if st & 0x8000_0000 == 0 || first.wrapping_sub(st & 0x7fff_ffff) & 0x7fff_ffff > 0x8c {
+            return Ok(());
+        }
+    }
+    Err(())
+}
+
+/// GH100+/GB10x/GB20x sysmem `FB_CACHE_EVICT`: `_nv041574rm` (`kmemsysCacheOp` for MMU v3) =
+/// pre-flush (`fb_flush`; not proven identical to the original kbus +0x398 pre-flush), then the
+/// L2 clean ticket (`0x10f810`) and the sysmem invalidate ticket (`0xb80f10`), in that order.
+pub fn flush_l2_sysmem_gh100<E>(
+    poll_limit: u32,
+    etimedout: E,
+    mut fb_flush: impl FnMut() -> core::result::Result<(), E>,
+    mut rd32: impl FnMut(u32) -> u32,
+) -> core::result::Result<(), E> {
+    fb_flush()?;
+    for t in [GH100_L2_CLEAN_TICKET, GH100_L2_SYSMEM_INV_TICKET] {
+        if gh100_wait_ticket(poll_limit, t, &mut rd32).is_err() {
+            return Err(etimedout);
+        }
+    }
+    Ok(())
+}
+
 /// Main GR context buffer size matching 580.178.04 `kgraphicsGetMainCtxBufferSize_IMPL`
 /// (`bIncludeSubctxHeader = true`): when per-subcontext headers are supported (`0x20800a48`),
 /// round `gr_size[0]` (`0x20800a32`) up to 4 KiB and append `max_subctx * 4 KiB`
@@ -4478,6 +4519,66 @@ mod tests {
         assert!(jt_sbios_caps_enabled((0x200 << 20) | 1));
         assert!(!jt_sbios_caps_enabled(0x103 << 20));
         assert!(!jt_sbios_caps_enabled((0x100 << 20) | 1));
+    }
+
+    #[test]
+    fn flush_l2_sysmem_gh100_orders_tickets_and_completion_rules() {
+        // clean ticket first, issue read before status read, bit31 clear completes at once
+        let mut log = [0u32; 8];
+        let mut n = 0;
+        let r = flush_l2_sysmem_gh100(
+            4,
+            -110i32,
+            || Ok(()),
+            |reg| {
+                log[n] = reg;
+                n += 1;
+                0
+            },
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(&log[..n], &[0x10_f810, 0x10_f814, 0xb8_0f10, 0xb8_0f14]);
+        // bit31 set but distance > 0x8c completes
+        let r = flush_l2_sysmem_gh100(
+            4,
+            -110i32,
+            || Ok(()),
+            |reg| match reg {
+                0x10_f810 | 0xb8_0f10 => 0x1000,
+                _ => 0x8000_0000 | 0x0100, // 0x1000-0x100 = 0xf00 > 0x8c
+            },
+        );
+        assert_eq!(r, Ok(()));
+        // bit31 set and distance <= 0x8c polls until timeout
+        let mut polls = 0;
+        let r = flush_l2_sysmem_gh100(
+            3,
+            -110i32,
+            || Ok(()),
+            |reg| match reg {
+                0x10_f810 => 0x1000,
+                0x10_f814 => {
+                    polls += 1;
+                    0x8000_0000 | 0x0fc0 // distance 0x40
+                }
+                _ => 0,
+            },
+        );
+        assert_eq!(r, Err(-110));
+        assert_eq!(polls, 3);
+        // pre-flush failure stops before any ticket read
+        let mut reads = 0;
+        let r = flush_l2_sysmem_gh100(
+            3,
+            -110i32,
+            || Err(-5),
+            |_| {
+                reads += 1;
+                0
+            },
+        );
+        assert_eq!(r, Err(-5));
+        assert_eq!(reads, 0);
     }
 
     #[test]
