@@ -2640,15 +2640,47 @@ static void nv_rs_crtc_clear_inflight_locked(struct nv_rs_drm_crtc *nv_crtc)
 	nv_crtc->win_update_in_flight = false;
 }
 
+/* Tracking nodes are reserved BEFORE a commit is kicked off (a failed
+ * reservation means nothing is submitted), so pinning a fb after a timed-out
+ * update can never fail and never has to leak a reference. */
+#define NV_RS_INFLIGHT_RESERVE 2
+
+static int nv_rs_inflight_reserve(struct nv_rs_inflight_fb *spare[NV_RS_INFLIGHT_RESERVE])
+{
+	unsigned int i;
+
+	for (i = 0; i < NV_RS_INFLIGHT_RESERVE; i++) {
+		spare[i] = kzalloc(sizeof(*spare[i]), GFP_KERNEL);
+		if (!spare[i])
+			break;
+	}
+	if (i == NV_RS_INFLIGHT_RESERVE)
+		return 0;
+	while (i--)
+		kfree(spare[i]);
+	memset(spare, 0, NV_RS_INFLIGHT_RESERVE * sizeof(*spare));
+	return -ENOMEM;
+}
+
+static void nv_rs_inflight_unreserve(struct nv_rs_inflight_fb *spare[NV_RS_INFLIGHT_RESERVE])
+{
+	unsigned int i;
+
+	for (i = 0; i < NV_RS_INFLIGHT_RESERVE; i++) {
+		kfree(spare[i]);
+		spare[i] = NULL;
+	}
+}
+
 /* Pin a fb the hardware may still read after a timed-out update. Every fb
  * kicked off since the last confirmed idle stays pinned, so a newer flush that
- * supersedes the pending commit cannot drop the last reference. If the node
- * allocation fails the extra reference is taken and intentionally leaked:
- * a leak is safe, a premature free is not. */
+ * supersedes the pending commit cannot drop the last reference. */
 static void nv_rs_crtc_hold_inflight_locked(struct nv_rs_drm_crtc *nv_crtc,
-					    struct drm_framebuffer *fb)
+					    struct drm_framebuffer *fb,
+					    struct nv_rs_inflight_fb *spare[NV_RS_INFLIGHT_RESERVE])
 {
 	struct nv_rs_inflight_fb *n;
+	unsigned int i;
 
 	nv_crtc->win_update_in_flight = true;
 	if (!fb)
@@ -2656,13 +2688,14 @@ static void nv_rs_crtc_hold_inflight_locked(struct nv_rs_drm_crtc *nv_crtc,
 	list_for_each_entry(n, &nv_crtc->inflight_fbs, link)
 		if (n->fb == fb)
 			return;
-	drm_framebuffer_get(fb);
-	n = kzalloc(sizeof(*n), GFP_KERNEL);
-	if (!n) {
-		pr_warn_ratelimited("nvidia_rs_drm: head %u in-flight fb tracking failed; pinning fb permanently\n",
-				    nv_crtc->head);
+	for (i = 0; i < NV_RS_INFLIGHT_RESERVE; i++)
+		if (spare[i])
+			break;
+	if (WARN_ON_ONCE(i == NV_RS_INFLIGHT_RESERVE))
 		return;
-	}
+	n = spare[i];
+	spare[i] = NULL;
+	drm_framebuffer_get(fb);
 	n->fb = fb;
 	list_add_tail(&n->link, &nv_crtc->inflight_fbs);
 }
@@ -2713,6 +2746,7 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 	struct drm_crtc *crtc = &nv_crtc->base;
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 	struct drm_pending_vblank_event *ev = NULL;
+	struct nv_rs_inflight_fb *spare[NV_RS_INFLIGHT_RESERVE] = { NULL };
 	int rc;
 
 	mutex_lock(&nv_crtc->pending_lock);
@@ -2720,8 +2754,11 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 		mutex_unlock(&nv_crtc->pending_lock);
 		return;
 	}
-	rc = nv_kms.commit_head(nv_dev->kms_dev, &nv_crtc->pending_commit);
+	rc = nv_rs_inflight_reserve(spare);
+	if (rc == 0)
+		rc = nv_kms.commit_head(nv_dev->kms_dev, &nv_crtc->pending_commit);
 	if (rc == 0) {
+		nv_rs_inflight_unreserve(spare);
 		ev = nv_crtc->pending_event;
 		nv_crtc->pending_event = NULL;
 		nv_rs_crtc_swap_active_fbs_locked(nv_crtc,
@@ -2734,10 +2771,11 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 		return;
 	}
 	if (rc == -ETIMEDOUT) {
-		nv_rs_crtc_hold_inflight_locked(nv_crtc, nv_crtc->pending_primary_fb);
-		nv_rs_crtc_hold_inflight_locked(nv_crtc, nv_crtc->pending_cursor_fb);
+		nv_rs_crtc_hold_inflight_locked(nv_crtc, nv_crtc->pending_primary_fb, spare);
+		nv_rs_crtc_hold_inflight_locked(nv_crtc, nv_crtc->pending_cursor_fb, spare);
 	}
-	if ((rc == -EBUSY || rc == -ETIMEDOUT) && nv_crtc->pending_retries < 20U) {
+	nv_rs_inflight_unreserve(spare);
+	if ((rc == -EBUSY || rc == -ETIMEDOUT || rc == -ENOMEM) && nv_crtc->pending_retries < 20U) {
 		nv_crtc->pending_retries++;
 		mutex_unlock(&nv_crtc->pending_lock);
 		schedule_delayed_work(&nv_crtc->flip_retry_work, msecs_to_jiffies(10));
@@ -2879,15 +2917,18 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 		}
 		{
-			int rc = 0, tries;
+			struct nv_rs_inflight_fb *spare[NV_RS_INFLIGHT_RESERVE] = { NULL };
+			int rc, tries;
 
-			for (tries = 0; tries < 3; tries++) {
+			rc = nv_rs_inflight_reserve(spare);
+			for (tries = 0; rc != -ENOMEM && tries < 3; tries++) {
 				rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
 				if (rc != -EBUSY)
 					break;
 				usleep_range(1000, 2000);
 			}
 			if (rc == 0) {
+				nv_rs_inflight_unreserve(spare);
 				mutex_lock(&nv_crtc->pending_lock);
 				nv_rs_crtc_swap_active_fbs_locked(
 					nv_crtc,
@@ -2901,10 +2942,11 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 						    commit.head, rc);
 				mutex_lock(&nv_crtc->pending_lock);
 				if (rc == -ETIMEDOUT) {
-					nv_rs_crtc_hold_inflight_locked(nv_crtc, ps ? ps->fb : NULL);
+					nv_rs_crtc_hold_inflight_locked(nv_crtc, ps ? ps->fb : NULL, spare);
 					nv_rs_crtc_hold_inflight_locked(
-						nv_crtc, (cs && cs->visible) ? cs->fb : NULL);
+						nv_crtc, (cs && cs->visible) ? cs->fb : NULL, spare);
 				}
+				nv_rs_inflight_unreserve(spare);
 				nv_crtc->pending_commit = commit;
 				if (ps && ps->fb) {
 					drm_framebuffer_get(ps->fb);
