@@ -18925,10 +18925,11 @@ mod pr10_tests {
     }
 }
 
-/// `0x0080_180d` through `Node::execute_full` on an AD106M-shaped GSP-family device under every GMCAPI profile and
-/// the 580 tables: the CPU-RM's own `_nv022162rm` answer, caps byte 0x19 (GSP-RM's 0x18 lacks 0x01).
+/// Pins `Node`'s native answer to `0x0080_180d` (OK, caps byte 0x19) on an AD106-shaped device under the 580 tables and
+/// each GMCAPI profile. It does NOT cover routing: that `gsp_route::pre` no longer forwards the control to GSP-RM is
+/// pinned only by the `gsp_host_side_control` membership assert in `server_tests.rs` (kernel/ is compiled-only here).
 #[test]
-fn dma_get_caps_is_the_cpu_rm_answer_on_a_gsp_device_under_every_abi() {
+fn node_answers_dma_get_caps_0x19_under_every_abi_table() {
     use crate::rmapi::channel::NoEngine;
     use crate::rmapi::memory::NoOs;
 
