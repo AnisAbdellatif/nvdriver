@@ -15,6 +15,10 @@
 //!
 //! The list then skips consecutive duplicates of a class id (the database keeps the instances of one class
 //! together) and fails with INVALID_PARAM_STRUCT when it does not fit, the count still reported.
+//!
+//! 580.178.04 builds the answer the same way from its own AD10x database ([`super::class_db_580`], closed-only engines
+//! included: Gsp, OBJVMMU and Pmu fall to the unsupported branches and go), then re-adds the PMU's class at the end
+//! when GSP-RM's own list has it ([`class_list_580_into`]).
 
 /// The engine descriptor of a class database entry; indexed engines carry their NV2080 engine type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +38,15 @@ pub enum Eng {
     Nvenc(u32),
     Nvjpeg(u32),
     Ofa(u32),
+    /// `OBJFIFO` (ENG_CLASS_FIFO: always supported).
+    Fifo,
+    /// `OBJSEC2`: supported when the static info's engine caps have `NV2080_ENGINE_TYPE_SEC2`.
+    Sec2,
+    /// `Gsp`, `OBJVMMU`: no engine state in CPU-RM, the default branch: not supported.
+    Gsp,
+    Vmmu,
+    /// `Pmu`: explicitly not supported (re-added by [`class_list_580_into`]).
+    Pmu,
     /// Explicitly classified future firmware-owned engine instance. An extractor
     /// must establish the report source before emitting this descriptor.
     Reported(ReportedEngine),
@@ -59,6 +72,10 @@ impl ReportedEngine {
 pub const GRID_DISPLAYLESS: u32 = 0xa083;
 /// `NV2080_ENGINE_TYPE_GR0`.
 const GR0: u32 = 1;
+/// `NV2080_ENGINE_TYPE_SEC2`.
+const SEC2: u32 = 0x26;
+/// The class of the 580.178.04 AD10x database's `Pmu` row (`_nv042134rm` looks for it in GSP-RM's list).
+pub const PMU_CLASS: u32 = 0x85b6;
 /// `NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE`.
 pub const CLASSLIST_MAX: usize = 200;
 
@@ -83,8 +100,10 @@ pub fn kept(eng: Eng, engines: &impl Engines) -> bool {
         | Eng::Sw
         | Eng::KernelMemorySystem
         | Eng::ConfCompute
-        | Eng::KernelDisplay => true,
-        Eng::HdaCodec => false,
+        | Eng::KernelDisplay
+        | Eng::Fifo => true,
+        Eng::HdaCodec | Eng::Gsp | Eng::Vmmu | Eng::Pmu => false,
+        Eng::Sec2 => ReportedEngine::Caps(SEC2).present(engines),
         Eng::Gr(t) => t == GR0 || ReportedEngine::Fifo(t).present(engines),
         Eng::Ce(t) => ReportedEngine::Fifo(t).present(engines),
         Eng::Nvdec(t) | Eng::Nvenc(t) | Eng::Nvjpeg(t) | Eng::Ofa(t) => {
@@ -111,15 +130,48 @@ pub fn class_list_into(
     db: &[(u32, Eng)],
     engines: &impl Engines,
     max: usize,
+    put: impl FnMut(usize, u32),
+) -> Result<usize, usize> {
+    list_rows(db.iter().map(|&(c, e)| (c, Some(e))), engines, max, put)
+}
+
+/// 580.178.04 on AD10x: [`class_list_into`], the database first edited by `_nv042134rm` (a GSP client's state
+/// init): when GSP-RM's own GET_CLASSLIST_V2 answer has [`PMU_CLASS`] (`gsp_has_pmu_class`), `_nv013518rm` appends
+/// the `Pmu` row at the end of the database (after deleting any row of that class: the removal pass already did).
+/// When GSP-RM's answer fails, nothing is re-added.
+pub fn class_list_580_into(
+    db: &[(u32, Eng)],
+    engines: &impl Engines,
+    gsp_has_pmu_class: bool,
+    max: usize,
+    put: impl FnMut(usize, u32),
+) -> Result<usize, usize> {
+    let readd = db
+        .iter()
+        .filter(move |&&(_, e)| gsp_has_pmu_class && e == Eng::Pmu)
+        .map(|&(c, _)| (c, None));
+    list_rows(
+        db.iter().map(|&(c, e)| (c, Some(e))).chain(readd),
+        engines,
+        max,
+        put,
+    )
+}
+
+/// `gpuGetClassList` over the database rows `(class, engine)`; an engine of `None` (a re-added row) is kept.
+fn list_rows(
+    rows: impl Iterator<Item = (u32, Option<Eng>)>,
+    engines: &impl Engines,
+    max: usize,
     mut put: impl FnMut(usize, u32),
 ) -> Result<usize, usize> {
     let mut count = 0usize;
     let mut last = 0u32;
-    for &(class, eng) in db {
+    for (class, eng) in rows {
         // A previously emitted class is already represented, regardless of
         // the current instance's presence. If earlier instances were absent,
         // last is unchanged and this instance still gets its presence check.
-        if class == GRID_DISPLAYLESS || class == last || !kept(eng, engines) {
+        if class == GRID_DISPLAYLESS || class == last || eng.is_some_and(|e| !kept(e, engines)) {
             continue;
         }
         if count < max {
@@ -158,6 +210,11 @@ pub fn chip_db(
 /// The existing kernel call-site's architecture gate remains unchanged.
 pub fn ad10x_db(implementation: u32) -> Option<&'static [(u32, Eng)]> {
     chip_db(crate::profile::current().class_db, 0x190, implementation)
+}
+
+/// The 580.178.04 class database of an AD10x chip ([`super::class_db_580`]).
+pub fn ad10x_db_580(implementation: u32) -> Option<&'static [(u32, Eng)]> {
+    chip_db(&super::class_db_580::CHIPS, 0x190, implementation)
 }
 
 #[cfg(test)]
