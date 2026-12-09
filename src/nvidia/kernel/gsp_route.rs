@@ -872,16 +872,12 @@ fn class_list_cpu_rm(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
 }
 
 /// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (804 B) for every path that builds it (the control itself and its v1 form):
-/// on an AD10x the CPU-RM's own answer ([`class_list_cpu_rm`]), otherwise GSP-RM's. A GSP-RM success whose reply
-/// does not carry the whole block is `NV_ERR_INVALID_STATE` (`v2` would still hold the request).
+/// on an AD10x the CPU-RM's own answer ([`class_list_cpu_rm`]), otherwise GSP-RM's.
 fn class_list_v2(g: &mut Ga10xGpu, client: u32, object: u32, v2: &mut [u8]) -> Result<u32, i32> {
     if let Some(st) = class_list_cpu_rm(g, v2) {
         return Ok(st);
     }
-    match g.rm_control_with_copyback(client, object, 0x0080_0292, v2) {
-        Ok((0, false)) => Ok(ST_INVALID_STATE),
-        r => r.map(|(st, _)| st),
-    }
+    g.rm_control(client, object, 0x0080_0292, v2)
 }
 
 /// GSP-RM's reply to `NV2080_CTRL_CMD_BUS_GET_INFO_V2` / `NV2080_CTRL_CMD_GPU_GET_INFO_V2` completed with the entries

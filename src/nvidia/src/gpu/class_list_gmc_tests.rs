@@ -398,10 +398,27 @@ fn too_small_a_580_list_is_reported_with_the_count() {
 
 #[test]
 fn stock_580_fixture_is_the_committed_capture() {
-    // record 49's `pout`: numClasses, then classList[200], little-endian hex
+    // record 49 (the "49" key of `records`): cmd 0x800292, `pout` = numClasses, then classList[200], LE hex
     let json = include_str!("../../../../captures/gfx580/ad106m-classlist-stock-580.json");
-    let rec = &json[json.find("\"seq\": 49").unwrap()..];
-    let hex = &rec[rec.find("\"pout\": \"").unwrap() + 9..];
+    let rec = json
+        .split_once("\"49\": {")
+        .expect("capture has no record 49")
+        .1;
+    let rec = &rec[..rec.find('}').expect("record 49 unterminated")];
+    assert!(
+        rec.contains("\"cmd\": \"0x800292\""),
+        "record 49 is not GET_CLASSLIST_V2"
+    );
+    let hex = rec
+        .split_once("\"pout\": \"")
+        .expect("record 49 has no pout")
+        .1;
+    let hex = &hex[..hex.find('"').expect("pout unterminated")];
+    assert_eq!(
+        hex.len(),
+        2 * (4 + 4 * CLASSLIST_MAX),
+        "pout is not the 804-byte block"
+    );
     let word = |i: usize| {
         let b = |j: usize| u32::from_str_radix(&hex[8 * i + 2 * j..8 * i + 2 * j + 2], 16).unwrap();
         b(0) | b(1) << 8 | b(2) << 16 | b(3) << 24
@@ -420,4 +437,21 @@ fn pmu_row_is_the_only_row_of_its_class() {
     let mut rows = db.iter().filter(|&&(c, e)| c == PMU_CLASS || e == Eng::Pmu);
     assert_eq!(rows.next(), Some(&(PMU_CLASS, Eng::Pmu)));
     assert_eq!(rows.next(), None);
+}
+
+#[test]
+fn a_580_list_capped_at_its_length_or_one_short() {
+    // 121 fits exactly; at 120 the re-added PMU class is the one cut, and the count is still reported
+    for (cap, want) in [(121, Ok(121)), (120, Err(121))] {
+        let mut out = [0u32; CLASSLIST_MAX];
+        let r = class_list_580_into(ad10x_db_580(6).unwrap(), &AD106M, true, cap, |i, c| {
+            out[i] = c
+        });
+        assert_eq!(r, want, "cap {cap}");
+        assert_eq!(out[..cap], STOCK_580_AD106M[..cap], "cap {cap}");
+        assert!(
+            out[cap..].iter().all(|&c| c == 0),
+            "cap {cap}: nothing written past the cap"
+        );
+    }
 }

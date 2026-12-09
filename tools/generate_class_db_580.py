@@ -108,13 +108,24 @@ def render():
     return "\n".join(out) + "\n"
 
 
-if __name__ == "__main__":
-    if sys.argv[1:2] == ["extract"]:
-        extract(Path(sys.argv[2]))
+USAGE = "usage: generate_class_db_580.py [--check] | extract NV_KERNEL_O"
+
+
+def main(argv):
+    if argv[:1] == ["extract"]:
+        if len(argv) != 2 or argv[1].startswith("-"):
+            sys.exit(USAGE)
+        extract(Path(argv[1]))
+    elif argv not in ([], ["--check"]):
+        sys.exit(USAGE)
     text = render()
-    if "--check" in sys.argv:
+    if argv == ["--check"]:
         if not DEST.exists() or DEST.read_text() != text:
             sys.exit(f"{DEST.relative_to(ROOT)} is stale: run tools/generate_class_db_580.py")
     else:
         DEST.write_text(text)
     print(f"{DEST.relative_to(ROOT)}: up to date")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
