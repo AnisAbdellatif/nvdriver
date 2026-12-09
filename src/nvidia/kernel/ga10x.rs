@@ -2018,9 +2018,11 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     None
 }
 
-/// Flushes dirty GPU L2 lines and invalidates clean L2 sysmem lines for published GA10x GPU
+/// Flushes dirty GPU L2 lines and invalidates clean L2 sysmem lines (Turing/Ampere/Ada only) for published GA10x GPU
 /// `gpu_id` (caller holds the RM API node mutex; shared-ref only so it never aliases a `&mut`).
-/// Returns `true` when the flush completed (or no active GA10x slot owns `gpu_id`).
+/// Returns `true` when the flush completed (or no active GA10x slot owns `gpu_id`). On MMU v3
+/// (Hopper and later) "completed" means only the framebuffer flush: the L2 sequence is not
+/// derived for those chips (see `Ga10xMem::flush_l2_sysmem`).
 pub(crate) fn flush_l2_sysmem(gpu_id: u32) -> bool {
     for s in SLOTS.iter() {
         if s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id {

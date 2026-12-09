@@ -3844,7 +3844,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     )?;
     if unmap_dma_ga10x_no_flush(g, &unmap).is_err() {
         let _ = g.mem.fb_flush();
-        let _ = g.mem.tlb_invalidate_downgrade(unmap.root);
+        let _ = g.mem.tlb_invalidate_downgrade(unmap.root); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
         return Some(ST_NO_MEMORY);
     }
     if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate_downgrade(unmap.root).is_err() {
@@ -6993,7 +6993,7 @@ pub(crate) fn ga10x_unmap_root(
             // as well as 2 MiB / 64 KiB / 4 KiB leaf PTEs covering `[va, va + size)`.
             if g.mem.unsparsify_range(root, va, size).is_err() {
                 let _ = g.mem.fb_flush();
-                let _ = g.mem.tlb_invalidate_downgrade(root);
+                let _ = g.mem.tlb_invalidate_downgrade(root); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
                 return Some(nv_rs_core::rmapi::status::NO_MEMORY);
             }
         } else {
@@ -7005,7 +7005,7 @@ pub(crate) fn ga10x_unmap_root(
                 let cur_va = va + (done << 12);
                 if g.mem.unmap4k_range_opt(root, cur_va, chunk, true).is_err() {
                     let _ = g.mem.fb_flush();
-                    let _ = g.mem.tlb_invalidate_downgrade(root);
+                    let _ = g.mem.tlb_invalidate_downgrade(root); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
                     return Some(nv_rs_core::rmapi::status::NO_MEMORY);
                 }
                 done += chunk;

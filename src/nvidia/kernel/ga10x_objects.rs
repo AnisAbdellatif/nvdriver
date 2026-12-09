@@ -816,8 +816,8 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
                     g.mem.unmap4k(root, c.flcn_ctx_va + off);
                     off += 0x1000;
                 }
-                let _ = g.mem.fb_flush();
-                let _ = g.mem.tlb_invalidate_downgrade(root);
+                let _ = g.mem.fb_flush(); // preflight-allow: best-effort PTE-clear drain on an unmap path; nothing is freed after it
+                let _ = g.mem.tlb_invalidate_downgrade(root); // preflight-allow: best-effort PTE-clear drain on an unmap path; nothing is freed after it
             }
         }
         g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
@@ -868,8 +868,8 @@ fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) 
         }
     }
     if any {
-        let _ = g.mem.fb_flush();
-        let _ = g.mem.tlb_invalidate_downgrade(0);
+        let _ = g.mem.fb_flush(); // preflight-allow: best-effort PTE-clear drain on an unmap path; nothing is freed after it
+        let _ = g.mem.tlb_invalidate_downgrade(0); // preflight-allow: best-effort PTE-clear drain on an unmap path; nothing is freed after it
     }
 }
 

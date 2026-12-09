@@ -295,8 +295,10 @@ impl Ga10xMem {
 
     /// Writes back dirty GPU L2 lines and invalidates clean L2 sysmem lines on Turing/Ampere/Ada
     /// (`kmemsysCacheOp_GM200` + `kmemsysWriteL2SysmemInvalidateReg_TU102`).
-    /// On MMU v3 (Blackwell), the TU102 `NV_UFLUSH_L2_*` registers are not used and only
-    /// `fb_flush()` is performed.
+    /// On MMU v3 (Hopper and later) the TU102 `NV_UFLUSH_L2_*` sequence is NOT performed: no L2
+    /// writeback/invalidate sequence for those chips has been derived from the 580.178.04
+    /// binaries, so the result is only an `fb_flush()` (BAR1/PRAMIN + `NV_UFLUSH_FB_FLUSH`)
+    /// completion. Callers must not read `Ok` on v3 as "dirty L2 sysmem lines were written back".
     #[inline(never)]
     pub fn flush_l2_sysmem(&self) -> Result<(), i32> {
         if self.v3 {
