@@ -38,14 +38,16 @@ pub enum Eng {
     Nvenc(u32),
     Nvjpeg(u32),
     Ofa(u32),
-    /// `OBJFIFO` (ENG_CLASS_FIFO: always supported).
+    // 580.178.04 engines; arms of `gpuCheckEngineWithOrderList_KERNEL` = `_nv030192rm` [A] (switch on engdesc >> 8):
+    /// `OBJFIFO` 0xb02365: `mov $1` arm, always supported [A].
     Fifo,
-    /// `OBJSEC2`: supported when the static info's engine caps have `NV2080_ENGINE_TYPE_SEC2`.
+    /// `OBJSEC2` 0x28c408: bit 17 of RM engine caps word 1 (`RM_ENGINE_TYPE_SEC2`) [A], i.e. the static info's
+    /// `NV2080_ENGINE_TYPE_SEC2` bit [S].
     Sec2,
-    /// `Gsp`, `OBJVMMU`: no engine state in CPU-RM, the default branch: not supported.
+    /// `Gsp` 0xda3de4, `OBJVMMU` 0xdf8918: no arm, default branch with `bCheckEngineOrder` FALSE: not supported [A].
     Gsp,
     Vmmu,
-    /// `Pmu`: explicitly not supported (re-added by [`class_list_580_into`]).
+    /// `Pmu` 0xf3d722: `xor %r12d` arm, not supported [A] (re-added by [`class_list_580_into`]).
     Pmu,
     /// Explicitly classified future firmware-owned engine instance. An extractor
     /// must establish the report source before emitting this descriptor.
@@ -136,9 +138,11 @@ pub fn class_list_into(
 }
 
 /// 580.178.04 on AD10x: [`class_list_into`], the database first edited by `_nv042134rm` (a GSP client's state
-/// init): when GSP-RM's own GET_CLASSLIST_V2 answer has [`PMU_CLASS`] (`gsp_has_pmu_class`), `_nv013518rm` appends
-/// the `Pmu` row at the end of the database (after deleting any row of that class: the removal pass already did).
-/// When GSP-RM's answer fails, nothing is re-added.
+/// init, after the removal pass: [O] 0x85b6 is last in the stock answer): when GSP-RM's own GET_CLASSLIST_V2 answer
+/// has [`PMU_CLASS`] (`gsp_has_pmu_class`), `_nv013518rm` [A] adds the first static `Pmu` row (a no-op while a `Pmu`
+/// row is in the database), inserted after the last row of its class, or at the end when there is none. The removal
+/// pass has deleted the only `Pmu` row and no other row has [`PMU_CLASS`] (pinned by `tools/generate_class_db_580.py`
+/// and a test), so it goes at the end. When GSP-RM's answer fails, nothing is re-added.
 pub fn class_list_580_into(
     db: &[(u32, Eng)],
     engines: &impl Engines,

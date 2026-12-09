@@ -287,6 +287,11 @@ pub(crate) struct Ga10xGpu {
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
+    /// NV0080 GET_CLASSLIST(_V2) is answered from the 580.178.04 CPU-RM class database (`gsp_route::class_list_580`);
+    /// set once in `boot_rm`, where the evidence holds (AD10x GeForce board with display, 580 path).
+    pub class_list_580: bool,
+    /// `_nv042134rm`: GSP-RM's own class list had the PMU's class when asked once at boot (internal client).
+    pub gsp_lists_pmu_class: bool,
     /// Display instance memory (64 KiB VRAM, registered via `0x2080_0a49`).
     pub disp_instmem_pa: u64,
     /// Bound display context DMAs in `disp_instmem_pa` (hash table `[0..0x2000)`, descriptors `[0x2000..0x10000)`).
@@ -1442,6 +1447,34 @@ impl Ga10xGpu {
         Ok(())
     }
 
+    /// `_nv042134rm` (580.178.04, once at state init of a GSP client) [A]: GSP-RM's own GET_CLASSLIST_V2 (0x800292,
+    /// 804 B) on the internal client and device; whether it lists the PMU's class decides `_nv013518rm`'s re-add.
+    /// A failed or short answer re-adds nothing (stock logs and returns the status).
+    #[inline(never)]
+    fn gsp_lists_pmu_class(&mut self) -> bool {
+        use nv_rs_core::gpu::class_list_gmc::{CLASSLIST_MAX, PMU_CLASS};
+        let (c, d) = (self.mem.info.client, self.mem.info.device);
+        let (st, found) =
+            match self.rm_control_in_scratch(c, d, 0x0080_0292, 4 + 4 * CLASSLIST_MAX, |_| Ok(())) {
+                Ok((0, Some(b))) => {
+                    let n = (fw::rd32(b, 0).unwrap_or(0) as usize).min(CLASSLIST_MAX);
+                    (0, (0..n).any(|i| fw::rd32(b, 4 + 4 * i) == Ok(PMU_CLASS)))
+                }
+                Ok((0, None)) => (0x40, false), // NV_ERR_INVALID_STATE: no full copy-back
+                Ok((st, _)) => (u64::from(st), false),
+                Err((e, _)) => (e as u64, false),
+            };
+        ga10x_gsp::note(
+            self.pci,
+            b"class list: GSP-RM lists the PMU class (found, status)\0",
+            u64::from(found),
+            st,
+            0,
+            0,
+        );
+        found
+    }
+
     /// `NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE` (0x20801112): baseIndex, numEntries, bMore, then 32 entries of
     /// { engineData[16] (RM_ENGINE_TYPE 2, RUNLIST 3), pbdmaIds[2], pbdmaFaultIds[2], numPbdmas, engineName[16] }.
     #[inline(never)]
@@ -1549,6 +1582,14 @@ impl Ga10xGpu {
         self.sys.open(self.pci)?;
         self.gr_buffer_info()?;
         self.device_info()?;
+        // 580.178.04 CPU-RM class list: only where its evidence holds ([O] AD106M GeForce with display); headless or
+        // non-GeForce AD10x boards (L4/L40/L40S: `_nv030928rm` GRID-displayless predicate) keep GSP-RM's answer
+        self.class_list_580 = !self.gmc()
+            && self.boot_id().architecture == 0x190
+            && !self.display_fused_off()
+            && nv_rs_core::hardware::product(pci.device, pci.subsystem_vendor, pci.subsystem_device)
+                .is_some_and(|p| p.name.starts_with("NVIDIA GeForce"));
+        self.gsp_lists_pmu_class = self.class_list_580 && self.gsp_lists_pmu_class();
         // Allocate 64 KiB Display Instance Memory in VRAM (`instmemGetSize_v03_00`) and register
         // with GSP-RM via `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (`0x2080_0a49`, 24 B).
         if !self.display_fused_off()

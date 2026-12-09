@@ -255,9 +255,9 @@ fn repeated_emitted_class_skips_redundant_engine_queries() {
     assert_eq!(queries.get(), 2);
 }
 
-/// The class list stock 580.178.04 answered on the RTX 4070 Laptop (AD106M) [O]: `captures/gfx580/eglinfo.1.jsonl`
-/// seq 49 (NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2, 121 classes; `tools/gfx_class_db_580.py` rebuilds it from the
-/// binary's tables, R11).
+/// The class list stock 580.178.04 answered on the RTX 4070 Laptop (AD106M, 10de:2860) [O]:
+/// `captures/gfx580/ad106m-classlist-stock-580.json` record 49 (NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2, 121 classes;
+/// checked against that file by `stock_580_fixture_is_the_committed_capture`).
 #[rustfmt::skip]
 const STOCK_580_AD106M: [u32; 121] = [
     0xf, 0x906f, 0x90cc, 0x93, 0x83de, 0x90, 0x100, 0x101, 0xb1cc, 0xb2cc,
@@ -275,7 +275,7 @@ const STOCK_580_AD106M: [u32; 121] = [
     0x85b6,
 ];
 
-/// The engines of that card [O]: stock GET_ENGINES_V2 in the same capture (seq 182) lists NV2080 types GR0,
+/// The engines of that card [O]: stock GET_ENGINES_V2 in the same capture (record 182) lists NV2080 types GR0,
 /// COPY0..3, NVDEC0, NVENC0, SW, SEC2, OFA0; FIFO knows GR0 and COPY0..3.
 #[derive(Clone, Copy)]
 struct Ad106m {
@@ -351,7 +351,9 @@ fn removals_580_follow_the_engines() {
     jpeg.caps[1] |= 1 << (0x2b - 32);
     let (out, n) = list_580(&jpeg, true);
     assert!(out[..n].contains(&0xc9d1));
-    // nothing but GR0: CE, NVDEC, NVENC, OFA and SEC2 go; KERNEL_DISPLAY, FIFO and GR0 stay
+    // nothing but GR0: CE, NVDEC, NVENC, OFA and SEC2 go; KERNEL_DISPLAY, FIFO and GR0 stay. Modelled from the
+    // `_nv030192rm` arms [A], not observed: no capture of an AD10x without these engines (e.g. SEC2 absent dropping
+    // 0x95a1 / 0xb6b9)
     struct Gr0Only;
     impl Engines for Gr0Only {
         fn in_fifo(&self, t: u32) -> bool {
@@ -392,4 +394,30 @@ fn too_small_a_580_list_is_reported_with_the_count() {
     });
     assert_eq!(r, Err(121));
     assert_eq!(out[..], STOCK_580_AD106M[..10]);
+}
+
+#[test]
+fn stock_580_fixture_is_the_committed_capture() {
+    // record 49's `pout`: numClasses, then classList[200], little-endian hex
+    let json = include_str!("../../../../captures/gfx580/ad106m-classlist-stock-580.json");
+    let rec = &json[json.find("\"seq\": 49").unwrap()..];
+    let hex = &rec[rec.find("\"pout\": \"").unwrap() + 9..];
+    let word = |i: usize| {
+        let b = |j: usize| u32::from_str_radix(&hex[8 * i + 2 * j..8 * i + 2 * j + 2], 16).unwrap();
+        b(0) | b(1) << 8 | b(2) << 16 | b(3) << 24
+    };
+    let n = word(0) as usize;
+    assert_eq!(n, STOCK_580_AD106M.len());
+    for (i, &class) in STOCK_580_AD106M.iter().enumerate() {
+        assert_eq!(word(1 + i), class, "entry {i}");
+    }
+}
+
+#[test]
+fn pmu_row_is_the_only_row_of_its_class() {
+    // `_nv013518rm` appends at the end only when no other database row has the PMU's class
+    let db = ad10x_db_580(6).unwrap();
+    let mut rows = db.iter().filter(|&&(c, e)| c == PMU_CLASS || e == Eng::Pmu);
+    assert_eq!(rows.next(), Some(&(PMU_CLASS, Eng::Pmu)));
+    assert_eq!(rows.next(), None);
 }
