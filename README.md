@@ -379,11 +379,12 @@ and `ga10x_gsp=0` + `gsp_abi=620` timing out on `620.73.04/gsp_ga10x.bin`.
 
 ### RTX 4070 Laptop (AD106M, 8 GiB), Ubuntu kernel 7.0.0-48 — [full report](docs/FIELD-REPORT-rtx-4070-mobile-ad106.md)
 
-Hybrid laptop (`amdgpu` desktop, NVIDIA compute + HDMI), VFIO VM and bare metal, against stock `595.112.07`:
-77-check CUDA parity, workload matrix, NVENC/NVDEC and C hardware tests match stock digests; cold CUDA process
-~250–320 ms vs ~2100 ms; offsets `+200/+2000` give +12.8% triad. Not reproduced: NVENC 12/12 also passes on stock 595,
-`disable_cuda_p2` shows no gain, `unlock_ada_tensor` is refused (`plm=0xffffff8f`), `gpu-unlock` has no `0x2860`
-recipe. Found: NVML power/max-clock `Invalid Argument`, `vulkaninfo` segfault, `+400/+4000` offsets unclamped (CUDA 719).
+Hybrid laptop (`amdgpu` desktop, NVIDIA compute + HDMI), VFIO VM and bare metal, against stock `580.178.04`:
+CUDA parity, workload matrix, NVDEC and C hardware tests match stock; NVENC 12/12 sessions vs stock 8/12; cold CUDA
+process ~0.28 s vs ~2.15 s; offsets `+200/+2000` give +12.8% triad. Not reproduced: `disable_cuda_p2` shows no
+steady-state gain, `unlock_ada_tensor` is refused (`plm=0xffffff8f`), `gpu-unlock` has no `0x2860` recipe. Found:
+`+400/+4000` offsets accepted unchanged then CUDA 700 (bounds not measured), `desktop_drm_smoke` 17/19, ~184 MiB less
+VRAM, occasional D2D dip.
 
 ---
 
