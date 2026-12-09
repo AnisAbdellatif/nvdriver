@@ -81,8 +81,9 @@ int main(void) {
     /* errors */
     RUN(2, 1, 0); assert(rc == -ENODEV);
     RUN(0, 1, 0); assert(rc == -EINVAL);
+    /* no display hardware to poll: stock succeeds with an empty reply */
     dev.hw_channels_ready = false; closes = 0;
-    RUN(1, 1, 0); assert(rc == -ENODEV && closes == 1);
+    RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && args[6] == 0 && closes == 1);
     return 0;
 }
 '''
