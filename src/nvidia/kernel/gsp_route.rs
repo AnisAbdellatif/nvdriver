@@ -1157,7 +1157,7 @@ pub(crate) fn pre(
     // chipset's IO coherence, which GSP-RM does not see (it set EXPLICIT_CACHE_FLUSH_REQD, trial 615-9); nvdriver's
     // native `providers::kernel_bus::host_caps` answers, as for the v1 form.
     // NV0080_CTRL_CMD_DMA_GET_CAPS (`0x0080_180d`, `_nv022162rm`, flags 0x10109) is CPU-RM-only too: it reports the
-    // kernel-side `bDmaEnforce32BitPointer` (HAL, Turing+), which GSP-RM's copy lacks (0x18 vs stock 0x19).
+    // kernel-side OBJDMA flags, 0x19 on every 580.178.04 Turing+ chip (`_nv005860rm`); GSP-RM's copy lacks 0x01 (0x18).
     // `0x2080_183c` (BUS_GET_PCI_INFO_V2) is newer than the 580.178.04 export table; it has a
     // synthetic descriptor for the pre-GSP path only, so keep it on host `Node` here as before.
     // CPU-RM's compute policy query (`0x2080_0195`) stays here too: GSP-RM refuses it with

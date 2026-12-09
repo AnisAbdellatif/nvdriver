@@ -18924,3 +18924,79 @@ mod pr10_tests {
         );
     }
 }
+
+/// `0x0080_180d` through `Node::execute_full` on an AD106M-shaped GSP-family device under every GMCAPI profile and
+/// the 580 tables: the CPU-RM's own `_nv022162rm` answer, caps byte 0x19 (GSP-RM's 0x18 lacks 0x01).
+#[test]
+fn dma_get_caps_is_the_cpu_rm_answer_on_a_gsp_device_under_every_abi() {
+    use crate::rmapi::channel::NoEngine;
+    use crate::rmapi::memory::NoOs;
+
+    let mut selections: Vec<Option<&'static crate::profile::DriverProfile>> = std::vec![None];
+    selections.extend(crate::profile::PROFILES.iter().copied().map(Some));
+    for (which, selection) in selections.into_iter().enumerate() {
+        crate::profile::set_thread_override(Some(selection));
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        // AD106 PMC_BOOT_0 (arch 0x19, impl 6), device id 0x28a0
+        gpu.facts = Some(GpuFacts::new(0x1960_00a1, 0x28a0_10de, 0x1249_10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let c1 = caller(1, false, 1);
+        let client = root(&mut node, &c1);
+
+        let mut dev_req = [0u8; 0x30];
+        dev_req[0..4].copy_from_slice(&client.to_le_bytes());
+        dev_req[4..8].copy_from_slice(&client.to_le_bytes());
+        dev_req[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+        dev_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut dev_params = device_block(client).to_vec();
+        let (rc, reply) = escape_call(
+            &mut node,
+            &Call {
+                caller: c1,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            },
+            &dev_req,
+            &mut dev_params,
+        );
+        assert_eq!(
+            (rc, word(&reply, 40)),
+            (0, status::OK.0),
+            "profile slot {which}"
+        );
+        let dev = word(&reply, 8);
+
+        let mut p = [0u8; 12];
+        p[0..4].copy_from_slice(&8u32.to_le_bytes());
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&dev.to_le_bytes());
+        top[8..12].copy_from_slice(&0x0080_180du32.to_le_bytes());
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&12u32.to_le_bytes());
+        let mut writes = UserWrites::new();
+        let rc = node.execute_full(
+            &mut NoOs,
+            &mut NoEngine,
+            &Call {
+                caller: c1,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            },
+            &mut top,
+            &mut p,
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!(
+            (rc, word(&top, 28)),
+            (0, status::OK.0),
+            "profile slot {which}"
+        );
+        assert_eq!(p[4], 0x19, "profile slot {which}");
+        assert_eq!(&p[5..12], &[0u8; 7], "profile slot {which}");
+    }
+    crate::profile::set_thread_override(None);
+}

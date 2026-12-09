@@ -589,8 +589,10 @@ pub fn control_info_in(abi: abi::Abi, cmd: u32) -> Option<&'static ControlMethod
 /// host bridge and the chipset's IO coherence, which GSP-RM does not see (615 GSP-RM set
 /// EXPLICIT_CACHE_FLUSH_REQD, trial 615-9); `providers::kernel_bus` answers it, as the v1 form.
 /// 0x0080180d DMA_GET_CAPS (`_nv022162rm`, flags 0x10109, no ROUTE_TO_PHYSICAL) reads the CPU-RM's own
-/// `VirtMemAllocator` flags (`bDmaEnforce32BitPointer`, set by the HAL from Turing on): GSP-RM's copy
-/// leaves it clear and answers 0x18 where stock 580 answers 0x19 (AD106M capture).
+/// OBJDMA flags, set per chip by the HAL init `_nv005860rm` (ChipHal idx masks, same numbering as `GB10x` 0x3d/0x3e):
+/// every Turing, Ampere, Ada, Hopper and Blackwell chip of 580.178.04 (idx 37..47, 52..56, 60..63, 65..66, 69..75)
+/// gets +0x12d (0x01), +0x12b (0x08) and +0x12f (0x10), never +0x12a (0x04): 0x19 [A]. GSP-RM's copy answers 0x18
+/// (no 0x01) where stock answers 0x19 [O, AD106M capture]. Volta also yields 0x19 [O mock_gv100_diff.py, A].
 pub fn gsp_host_side_control(cmd: u32) -> bool {
     matches!(
         cmd,
