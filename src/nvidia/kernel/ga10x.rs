@@ -1706,7 +1706,18 @@ impl Ga10xGpu {
         if let Err(e) = crate::ga10x_events::setup(self) {
             ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
         }
-        Ok(())
+        // the best-effort steps above swallow RPC errors; a transport any of them stopped must not be published
+        nv_rs_core::gpu::class_list_gmc::boot_transport_check(self.transport_running()).map_err(|_| {
+            ga10x_gsp::error(
+                self.pci,
+                b"GSP-RM transport stopped during bring-up: GPU not published\0",
+                0,
+                0,
+                0,
+                0,
+            );
+            ENODEV
+        })
     }
 
     /// Best-effort discovery of PMGR channel mask, TGP policy index, and thermal slowdown/shutdown

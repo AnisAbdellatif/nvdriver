@@ -85,6 +85,17 @@ pub const CLASSLIST_MAX: usize = 200;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransportStopped;
 
+/// nvdriver's last bring-up step before the GPU is published [modelled, not stock]: a transport stopped by any boot
+/// RPC (including a late, unskippable reply to an earlier timed-out one) fails bring-up, since every forwarded control
+/// would fail on it; best-effort boot steps (display instmem, telemetry, events) do not propagate their errors.
+pub fn boot_transport_check(transport_running: bool) -> Result<(), TransportStopped> {
+    if transport_running {
+        Ok(())
+    } else {
+        Err(TransportStopped)
+    }
+}
+
 /// nvdriver's boot decision on GSP-RM's own NV0080 GET_CLASSLIST_V2 reply (`status`, `reply` = the parameters when
 /// copied back in full) [modelled, not stock]: [`TransportStopped`] when the GSP-RM transport stopped, so bring-up
 /// fails and the GPU is not published; `Ok(None)` when the reply is not trusted (GSP-RM's list stays in use);
@@ -94,9 +105,7 @@ pub fn boot_class_list_probe(
     reply: Option<&[u8]>,
     transport_running: bool,
 ) -> Result<Option<bool>, TransportStopped> {
-    if !transport_running {
-        return Err(TransportStopped);
-    }
+    boot_transport_check(transport_running)?;
     let Some(b) = reply.filter(|_| status == 0) else {
         return Ok(None);
     };
