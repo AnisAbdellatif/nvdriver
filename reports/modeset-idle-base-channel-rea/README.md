@@ -31,3 +31,12 @@ tree, `nvidia_rs_modeset.ko` after the owner-gate commit) passed all checks incl
 oops. Stage 41 now requires cmd 14 to return 0, each reply word at +20 to be 0 or 1 over a 0xaa sentinel, and all-zero on the
 virtual device. This exercises the wire layout, owner gate and no-hardware path in a real kernel. It does not exercise a busy
 channel, and it cannot compare RM `GET_CHANNEL_INFO` with `PUT`/`GET` (the emulated device has no display RM).
+
+## Physical-GPU capture (RTX 4070 Laptop, VFIO guest, rust driver) [T-replacement]
+
+`tools/vm/window_chan_sampler.c` maps BAR0 and prints `<CLOCK_MONOTONIC ns> win put get` for windows 0..3 (`BAR0+0x690000+win*0x1000`, +0 PUT, +4 GET) on every change. Run in the guest beside `desktop_drm_smoke`.
+
+- Windows 1..3 stayed 0/0. Window 0 showed two short transients, each about 0.3 ms: PUT=0x50 GET=0x4c -> 0x50, and PUT=0xa0 GET=0x84 -> 0xa0.
+- This fits "PUT != GET only while work is in flight, then equal", the assumption `kms_head_base_idle` makes. It does not prove RM `GET_CHANNEL_INFO` state == IDLE is the same condition; RM channel state could not be observed.
+- Limit: the guest read no EDID (`connected=0 edid_valid=0 edid_size=0`), so the smoke stops at stage 15 and no full modeset ran. The transients come from the stages before it.
+- Not done: the same sampling against a stock modeset client.
