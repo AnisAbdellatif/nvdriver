@@ -2966,8 +2966,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	if (!commit->enable) {
 		u32 prev_dpy = hs->hw_dpy_id;
 		bool idle_ok;
+		/* A Window detach that could not be queued or did not drain leaves the
+		 * surface possibly still scanned: the disable must report failure. */
+		bool win_idle = !(dev->win_ready[head] && dev->win_pb[head].cpu_va);
 
-		if (dev->win_ready[head] && dev->win_pb[head].cpu_va &&
+		if (!win_idle &&
 		    nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 32U)) {
 			if (dev->caps.window_channel_class >= 0xc97eU) {
 				nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
@@ -2981,7 +2984,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_UPDATE, 0x1U);
 			nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
-			(void)nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]);
+			win_idle = nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]);
 		}
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U))
 			return -EBUSY;
@@ -3010,6 +3013,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		/* Ensure the window detach + Core UPDATE completes before disable returns
 		 * so DRM does not signal completion while scanout is still active. */
 		idle_ok = nvdisp_pb_wait_idle(core_ctrl, dev->core_put) && kms_wait_core_idle_gsp(dev);
+		idle_ok = idle_ok && win_idle;
 		if (!idle_ok) {
 			hs->hw_active = false;
 			hs->hw_disable_pending = true;
