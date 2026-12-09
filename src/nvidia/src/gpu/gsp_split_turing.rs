@@ -55,6 +55,34 @@ pub const fn stubbed_without_runlist(
     mask
 }
 
+/// The engine types of the stock GET_ENGINES_V2 reply [O] (`captures/gfx580/ad106m-engines-stock-580.json`, record
+/// 182), checked like the class-list capture: command, status, length and count.
+#[cfg(test)]
+pub(crate) fn stock_ad106m_engines() -> [u32; 10] {
+    let json = include_str!("../../../../captures/gfx580/ad106m-engines-stock-580.json");
+    let rec = json.split_once("\"182\": {").expect("no record 182").1;
+    let rec = &rec[..rec.find('}').expect("record 182 unterminated")];
+    assert!(
+        rec.contains("\"cmd\": \"0x20800170\""),
+        "not GET_ENGINES_V2"
+    );
+    assert!(rec.contains("\"rc\": 0,"), "record 182 failed");
+    let hex = rec.split_once("\"pout\": \"").expect("no pout").1;
+    let hex = &hex[..hex.find('"').expect("pout unterminated")];
+    assert!(
+        hex.len() >= 2 * 4 * 11,
+        "pout shorter than count + 10 engines"
+    );
+    let word = |i: usize| {
+        (0..4).fold(0u32, |a, k| {
+            a | u32::from_str_radix(&hex[8 * i + 2 * k..8 * i + 2 * k + 2], 16).expect("hex")
+                << (8 * k)
+        })
+    };
+    assert_eq!(word(0), 10);
+    core::array::from_fn(|i| word(1 + i))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,31 +109,14 @@ mod tests {
         assert!(!engine_exposed(&[0, 1 << 6, 0], 0, false, 0x26));
     }
 
-    /// Engine types of the stock GET_ENGINES_V2 reply [O] (`captures/gfx580/ad106m-engines-stock-580.json`, record 182).
-    fn stock_ad106m_engines() -> ([u32; 3], [u32; 10]) {
-        let json = include_str!("../../../../captures/gfx580/ad106m-engines-stock-580.json");
-        let hex = json.split_once("\"pout\": \"").expect("no pout").1;
-        let hex = &hex[..hex.find('"').expect("pout unterminated")];
-        let word = |i: usize| {
-            (0..4).fold(0u32, |a, k| {
-                a | u32::from_str_radix(&hex[8 * i + 2 * k..8 * i + 2 * k + 2], 16).expect("hex")
-                    << (8 * k)
-            })
-        };
-        assert_eq!(word(0), 10);
-        let mut caps = [0u32; 3];
-        let mut list = [0u32; 10];
-        for (i, e) in list.iter_mut().enumerate() {
-            *e = word(1 + i);
-            caps[(*e / 32) as usize] |= 1 << (*e % 32);
-        }
-        (caps, list)
-    }
-
     #[test]
     fn sec2_follows_the_class_table() {
         // AD106M [O]: with the SEC2 class, the exposed engines are exactly the stock reply, SEC2 (0x26) included
-        let (caps, list) = stock_ad106m_engines();
+        let list = stock_ad106m_engines();
+        let mut caps = [0u32; 3];
+        for e in list {
+            caps[(e / 32) as usize] |= 1 << (e % 32);
+        }
         assert!(list.contains(&ENGINE_SEC2));
         for t in 0..100u32 {
             assert_eq!(

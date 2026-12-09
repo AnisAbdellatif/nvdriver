@@ -476,14 +476,8 @@ fn sec2_is_exposed_only_where_the_580_database_has_a_sec2_class() {
 #[test]
 fn ad106m_caps_literal_matches_the_committed_engine_capture() {
     // record 182 of ad106m-engines-stock-580.json: GR0, COPY0..3, NVDEC0, NVENC0, SW, SEC2, OFA0
-    let json = include_str!("../../../../captures/gfx580/ad106m-engines-stock-580.json");
-    let hex = json.split_once("\"pout\": \"").unwrap().1;
-    let hex = &hex[..hex.find('"').unwrap()];
     let mut caps = [0u32; 3];
-    for i in 1..=10 {
-        let w: u32 = (0..4).fold(0, |a, k| {
-            a | u32::from_str_radix(&hex[8 * i + 2 * k..8 * i + 2 * k + 2], 16).unwrap() << (8 * k)
-        });
+    for w in crate::gpu::gsp_split_turing::stock_ad106m_engines() {
         caps[(w / 32) as usize] |= 1 << (w % 32);
     }
     assert_eq!(caps, AD106M.caps);
