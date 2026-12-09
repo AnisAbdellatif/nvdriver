@@ -2172,10 +2172,9 @@ pub mod static_info {
     pub const FB_LENGTH: usize = 0x548;
     pub const BAR1_PDE: usize = 0x680;
     pub const BAR2_PDE: usize = 0x688;
-    /// `bIsTesla` and `bIsMobile` of `GspStaticConfigInfo` (gsp_static_config.h order after `gpuNameString_Unicode`:
-    /// `bGpuInternalSku` 0x66c ... `bIsTitan` 0x672, `bIsTesla` 0x673, `bIsMobile` 0x674). [A] `_nv041368rm` (kgspInitRm)
+    /// `bIsMobile` of `GspStaticConfigInfo` (gsp_static_config.h order after `gpuNameString_Unicode`: `bGpuInternalSku`
+    /// 0x66c ... `bIsTesla` 0x673, `bIsMobile` 0x674). [A] `_nv041368rm` (kgspInitRm)
     /// reads `+0x674` into GPU+0x94c (`PDB_PROP_GPU_IS_MOBILE`), `+0x675..0x677` into the RTD3 properties, in header order.
-    pub const IS_TESLA: usize = 0x673;
     pub const IS_MOBILE: usize = 0x674;
     pub const SPLIT_VAS: usize = 0x69d;
     pub const INTERNAL_CLIENT: usize = 0x6c0;
@@ -2201,7 +2200,8 @@ pub struct StaticInfo {
     /// GSP-RM 615: the heap size the stock CPU-RM reports for this region table (`fb_heap_gmc::pma_total`); 0 when
     /// not known (580).
     pub pma_total: u64,
-    /// `BRANDING_IS_TESLA` of the static config (`bIsTesla`, `gpuIsTeslaBranded`).
+    /// GSP-RM 615: `BRANDING_IS_TESLA` of the static config (`bIsTesla`, `gpuIsTeslaBranded`); false when not
+    /// decoded (580).
     pub is_tesla: bool,
     /// `BRANDING_IS_MOBILE` of the static config (`bIsMobile`, `PDB_PROP_GPU_IS_MOBILE`).
     pub is_mobile: bool,
@@ -2268,7 +2268,6 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
         bar1_pde: rd64(b, BAR1_PDE)?,
         bar2_pde: rd64(b, BAR2_PDE)?,
         split_vas: rd8(b, SPLIT_VAS)? != 0,
-        is_tesla: rd8(b, IS_TESLA)? != 0,
         is_mobile: rd8(b, IS_MOBILE)? != 0,
         client: rd32(b, INTERNAL_CLIENT)?,
         device: rd32(b, INTERNAL_DEVICE)?,
