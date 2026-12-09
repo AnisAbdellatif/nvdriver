@@ -588,10 +588,13 @@ pub fn control_info_in(abi: abi::Abi, cmd: u32) -> Option<&'static ControlMethod
 /// CPU-RM's own `deviceCtrlCmdHostGetCapsV2_IMPL` -> `kbusGetDeviceCaps` in 580 and 615 alike: the
 /// host bridge and the chipset's IO coherence, which GSP-RM does not see (615 GSP-RM set
 /// EXPLICIT_CACHE_FLUSH_REQD, trial 615-9); `providers::kernel_bus` answers it, as the v1 form.
+/// 0x0080180d DMA_GET_CAPS (`_nv022162rm`, flags 0x10109, no ROUTE_TO_PHYSICAL) reads the CPU-RM's own
+/// `VirtMemAllocator` flags (`bDmaEnforce32BitPointer`, set by the HAL from Turing on): GSP-RM's copy
+/// leaves it clear and answers 0x18 where stock 580 answers 0x19 (AD106M capture).
 pub fn gsp_host_side_control(cmd: u32) -> bool {
     matches!(
         cmd,
-        0x0080_1401 | 0x0080_1402 | 0x2080_8165 | 0x2080_183c | 0x2080_0195
+        0x0080_1401 | 0x0080_1402 | 0x0080_180d | 0x2080_8165 | 0x2080_183c | 0x2080_0195
     )
 }
 
