@@ -1809,8 +1809,20 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memset(idle, 0, sizeof(idle));
 		memcpy(idle + 0, &dev_h, 4);
 		memcpy(idle + 4, &hmask, 4); /* subDevicesPerHead[0]; reply stopSubDevicesPerHead[] at +20 */
-		if (nvkms_call(ms_fd, 14, idle, sizeof(idle)) != 0 && errno != ENODEV)
+		memset(idle + 20, 0xaa, 16);
+		/* Stock 580 succeeds whether or not the heads idle; the reply (stop bit per head) is at +20. */
+		if (nvkms_call(ms_fd, 14, idle, sizeof(idle)) != 0)
 			MS_FAIL(41);
+		{
+			uint32_t stop[4], i;
+
+			memcpy(stop, idle + 20, sizeof(stop));
+			for (i = 0; i < 4; i++)
+				if (stop[i] > 1u)
+					MS_FAIL(41);
+			if (r->gpu_id == 0 && (stop[0] || stop[1] || stop[2] || stop[3]))
+				MS_FAIL(41);
+		}
 
 		memset(ddpy, 0, sizeof(ddpy));
 		memcpy(ddpy + 0, &dev_h, 4);
