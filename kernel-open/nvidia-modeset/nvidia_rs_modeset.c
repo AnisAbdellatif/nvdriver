@@ -5178,6 +5178,23 @@ static long nv_rs_modeset_check_lut_notifier(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
+/* [D] stock IdleBaseChannel (nvkms.c, 580.178.04) returns FALSE, which nvkms_ioctl_common maps to -EPERM, for
+ * an unknown device handle or a caller below nvKmsOpenDevHasSubOwnerPermissionOrBetter. Only the modeset
+ * owner is modeled here (privileged and sub-owner openers are not), as in the sibling owner-gated handlers. */
+static bool nv_rs_modeset_file_is_owner(struct nv_rs_modeset_file *f, u32 device_handle)
+{
+	struct nv_rs_kms_device_slot *dev;
+	bool owner;
+
+	mutex_lock(&nv_rs_modeset_owner_lock);
+	mutex_lock(&f->lock);
+	dev = nv_rs_modeset_find_device_locked(f, device_handle);
+	owner = dev && nv_rs_modeset_is_owner_locked(f, dev);
+	mutex_unlock(&f->lock);
+	mutex_unlock(&nv_rs_modeset_owner_lock);
+	return owner;
+}
+
 /* [D] stock 580.178.04 IdleBaseChannelAll skips heads that are not active and polls every selected head
  * until all are idle or 2 s passed. hs->active is the committed state; hw_active also covers a head the
  * hardware was brought up on by a commit that then failed, so its channel is still checked. */
@@ -5194,9 +5211,13 @@ static bool kms_head_base_idle(struct nv_rs_kms_device *dev, u32 head)
 
 /* NvKmsIdleBaseChannelParams, 36 bytes: request {deviceHandle, subDevicesPerHead[4]} at +0, reply
  * {stopSubDevicesPerHead[4]} at +20, the heads still busy at the timeout. The ioctl succeeds either way.
- * [D] Stock waits 200 s instead of 2 s when pDevEvo field 0x272 is neither 0 nor 7 (likely a simulation
- * platform; not applicable to real GPUs). Stock also refuses callers that are neither privileged nor the
- * device owner; that check is not implemented here (pre-existing gap shared with cmd 13). */
+ * [D] Stock waits 200 s instead of 2 s when pDevEvo field 0x272 is neither 0 nor 7 (a simulation platform
+ * in nvExceedsTimeoutUSec; not applicable to real GPUs).
+ * [D] Stock does not stop the busy channels: IdleBaseChannelAll() only reports them, whatever its comment says.
+ * [D] Stock decides "busy" per hw head from RM NVC370 GET_CHANNEL_INFO (state != IDLE) on the main layer
+ * channel, and an RM failure counts as idle. Here the window channel's PUT (+0x000) != GET (+0x004) is used,
+ * the offsets of NVC37E/NVC57E/NVC67E_PUT/GET and of this file's own nvdisp_pb_wait_idle(); a failed
+ * (all-ones) read counts as busy instead. */
 static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 					    const struct nv_rs_kms_ioctl_params *p)
 {
@@ -5214,6 +5235,8 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 	rc = nv_rs_nvkms_validate_idle_base_channel(p->address, p->size, req[0]);
 	if (rc)
 		return rc;
+	if (!nv_rs_modeset_file_is_owner(f, req[0]))
+		return -EPERM;
 	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) || !kms_dev)
 		return -ENODEV;
 	deadline = ktime_add_us(ktime_get(), NV_RS_KMS_IDLE_TIMEOUT_US);
@@ -5242,8 +5265,8 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 		usleep_range(100, 200);
 	}
 	kms_close_device(kms_dev);
-	/* shortcut: busy channels are only reported; whether stock also stops them (what its per-head idle
-	 * callees do) is not decompiled yet. */
+	/* shortcut: PUT/GET stands in for the RM channel state; switch to NVC370 GET_CHANNEL_INFO once the
+	 * display RM control object (NVC372_DISPLAY_SW) is allocated by this driver. */
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 20u, stop, sizeof(stop)))
 		return -EFAULT;
 	return 0;
