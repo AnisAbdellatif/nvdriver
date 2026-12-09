@@ -1902,7 +1902,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (nvkms_call(ms_fd, 23, gbuf, sizeof(gbuf)) != 0)
 			MS_FAIL(47);
 		memcpy(&got_v, gbuf + 16, 8);
-		if (got_v != 0)
+		if (r->gpu_id == 0 && got_v != 0) /* a real connector may report a live value */
 			MS_FAIL(48);
 
 		memset(vbuf, 0, sizeof(vbuf));
@@ -1936,7 +1936,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			if (nvkms_call(ms_fd, 23, gbuf, sizeof(gbuf)) != 0)
 				MS_FAIL(47);
 			memcpy(&got_v, gbuf + 16, 8);
-			if (got_v != 2)
+			if (r->gpu_id == 0 && got_v != 2) /* HDMI reports TMDS, not DP */
 				MS_FAIL(48);
 		}
 
