@@ -3280,6 +3280,12 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 			kfree(conns);
 			goto err_cleanup;
 		}
+		/* has_physical_connectors is set by the query: refresh the cached scanout bit (caps.reserved). */
+		ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);
+		if (ret) {
+			kfree(conns);
+			goto err_cleanup;
+		}
 	}
 	if (conn_count > NV_RS_KMS_MAX_CONNECTORS)
 		conn_count = NV_RS_KMS_MAX_CONNECTORS;

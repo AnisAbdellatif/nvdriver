@@ -236,6 +236,11 @@ class DrmOwnership(unittest.TestCase):
     def test_f3_active_crtc_requires_primary(self):
         self.assertIn("drm_plane_mask(crtc->primary)", body(D, "nv_rs_crtc_atomic_check"))
 
+    def test_r7_caps_refreshed_after_connector_query(self):
+        # reserved bit 0 depends on has_physical_connectors, which query_connectors sets.
+        q = D.rindex("nv_kms.query_connectors(")
+        self.assertIn("nv_kms.get_gpu_caps(", D[q:q + 900])
+
 
 if __name__ == "__main__":
     unittest.main()
