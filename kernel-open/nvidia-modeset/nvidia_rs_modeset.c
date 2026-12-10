@@ -402,7 +402,6 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NVDISP_HEAD_SET_PCLK_MAX_HI    0x00c4U
 #define NVDISP_HEAD_SET_CUR_ADDR_HI    0x0170U
 #define NVDISP_HEAD_SET_CUR_ADDR_LO    0x0178U
-#define NVDISP_HEAD_SET_MIN_FRAME_IDLE 0x0218U
 #define NVDISP_HEAD_SET_HBLANK_DELAY   0x0364U
 #define NVDISP_SCALE_FACTOR_1X_XY      0x04000400U
 
@@ -3370,14 +3369,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		/* C67D/C77D+: cursor up to 256x256, OLUT allowed, two output scaler taps. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_USAGE_BOUNDS, is_c67d_plus ? 0x1014U : 0x4U);
-		{
-			u32 mfi_lead = (v_blank_end >= 2U) ? v_blank_end : 2U;
-			u32 mfi_trail = (m->vtotal > (mfi_lead + m->vdisplay)) ?
-					(m->vtotal - (mfi_lead + m->vdisplay)) : 1U;
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_MIN_FRAME_IDLE,
-					((mfi_trail & 0x7fffU) << 16) | (mfi_lead & 0x7fffU));
-		}
 		if (dev->caps.core_channel_class >= 0xc57dU) {
 			/* NVC57D+ default head color pipeline: black desktop color, full 12-bit clamp
 			 * range, OLUT_FP_NORM_SCALE = 1.0 (0xffffffff), OCSC0/OCSC1 disabled. */

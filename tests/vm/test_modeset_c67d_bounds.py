@@ -109,3 +109,7 @@ const u32 *cursor_packet(unsigned int width, u32 ctx) {
             for method, expected in [(0x1004, 0x3ffff), (0x1010, 0x120000),
                                      (0x2030, 4), (0x209c, 0), (0, 0)]:
                 self.assertEqual(run(0xc37d, 1920, 0, method), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

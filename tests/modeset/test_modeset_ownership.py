@@ -52,6 +52,11 @@ class ModesetOwnership(unittest.TestCase):
         i = b.index("Fast Core update for cursor")
         self.assertIn("nvdisp_pb_wait_idle(core_ctrl, dev->core_put)", b[i:i + 3500])
 
+    def test_f6_min_frame_idle_programmed_once(self):
+        # Stock (nvkms-evo3.c:1492) writes it once per raster programming.
+        self.assertEqual(body(M, "kms_hw_commit_head").count("NVDISP_HEAD_SET_MIN_FRAME_IDLE"), 1)
+        self.assertEqual(M.count("#define NVDISP_HEAD_SET_MIN_FRAME_IDLE"), 1)
+
 
 class DrmOwnership(unittest.TestCase):
     def test_f1_abandoned_root_free_keeps_pins(self):
