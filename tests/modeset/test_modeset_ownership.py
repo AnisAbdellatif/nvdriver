@@ -210,6 +210,18 @@ class DrmOwnership(unittest.TestCase):
         self.assertLess(q.index("nv_rs_drm_exiting"), q.index("mod_delayed_work"))
         self.assertNotIn("schedule_delayed_work(&nv_rs_drm_busy_retry_work", D)
 
+    def test_r6_f10_teardown_retry_backs_off(self):
+        b = body(D, "nv_rs_drm_teardown_run")
+        self.assertIn("nv_rs_drm_teardown_passes", b)
+        self.assertIn("1000U", b)
+
+    def test_r6_f5_enumeration_failure_is_not_removal(self):
+        self.assertIn("-ENOMEM", body(M, "kms_enumerate_gpus_err"))
+        g = body(M, "kms_gpu_present")
+        self.assertIn("kms_enumerate_gpus_err", g)
+        self.assertIn("return true", g[g.index("kms_enumerate_gpus_err"):])
+        self.assertIn("count == 0", body(D, "nv_rs_drm_busy_retry_fn"))
+
     def test_r5_f4_atomic_check_matches_commit_predicate(self):
         b = body(D, "nv_rs_fb_has_scanout_source")
         self.assertIn("window_class >= 0xc97eU", b)

@@ -3633,6 +3633,9 @@ static void nv_rs_drm_leak_device(struct nv_rs_drm_device *nv_dev)
 		(void)nv_kms.abandon_device(nv_dev->kms_dev);
 }
 
+/* Passes that left a device un-quiesced; protected by nv_rs_drm_teardown_lock. */
+static u32 nv_rs_drm_teardown_passes;
+
 static void nv_rs_drm_teardown_run(bool force)
 {
 	struct nv_rs_drm_device *nv_dev, *tmp;
@@ -3649,8 +3652,12 @@ static void nv_rs_drm_teardown_run(bool force)
 			list_del_init(&nv_dev->teardown_link);
 		}
 	}
-	if (!list_empty(&nv_rs_drm_teardown_devs) && !nv_rs_drm_exiting)
-		schedule_delayed_work(&nv_rs_drm_teardown_work, msecs_to_jiffies(200));
+	if (list_empty(&nv_rs_drm_teardown_devs))
+		nv_rs_drm_teardown_passes = 0;
+	else if (!nv_rs_drm_exiting)
+		/* 10 quick passes, then 1 Hz: each pass can issue 20 disable commits per head. */
+		schedule_delayed_work(&nv_rs_drm_teardown_work,
+				      msecs_to_jiffies(++nv_rs_drm_teardown_passes < 10U ? 200U : 1000U));
 	mutex_unlock(&nv_rs_drm_teardown_lock);
 }
 
@@ -3728,6 +3735,8 @@ static void nv_rs_drm_busy_retry_fn(struct work_struct *work)
 	bool busy = false;
 
 	count = nv_kms.enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
+	if (count == 0)
+		busy = true;	/* empty may be an allocation failure: retry within the bound */
 	for (i = 0; i < count; i++) {
 		int ret = nv_rs_drm_register_gpu(gpu_ids[i], NULL);
 

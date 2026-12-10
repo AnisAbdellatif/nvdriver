@@ -1017,23 +1017,33 @@ static const struct nv_rs_modeset_callbacks nv_rs_ms_rm_callbacks = {
 
 /* ---- KAPI Implementation ---- */
 
-static u32 kms_enumerate_gpus(u32 *gpu_ids, u32 max_gpus)
+/* -ENOMEM is distinct from an empty list: callers deciding that a GPU is gone must see it. */
+static int kms_enumerate_gpus_err(u32 *gpu_ids, u32 max_gpus, u32 *out_count)
 {
 	struct nv_rs_modeset_gpu_info *infos;
 	u32 count, i, out_n = 0;
 
+	*out_count = 0;
 	if (!gpu_ids || max_gpus == 0)
 		return 0;
 	infos = kcalloc(NV_RS_KMS_MAX_GPUS, sizeof(*infos), GFP_KERNEL);
 	if (!infos)
-		return 0;
+		return -ENOMEM;
 	count = nv_rs_modeset_enumerate_gpus(infos);
 	if (count > NV_RS_KMS_MAX_GPUS)
 		count = NV_RS_KMS_MAX_GPUS;
 	for (i = 0; i < count && out_n < max_gpus; i++)
 		gpu_ids[out_n++] = infos[i].gpu_id;
 	kfree(infos);
-	return out_n;
+	*out_count = out_n;
+	return 0;
+}
+
+static u32 kms_enumerate_gpus(u32 *gpu_ids, u32 max_gpus)
+{
+	u32 n;
+
+	return kms_enumerate_gpus_err(gpu_ids, max_gpus, &n) ? 0 : n;
 }
 
 static int kms_set_drm_callbacks(const struct nv_rs_kms_drm_callbacks *cb)
@@ -3821,7 +3831,8 @@ static bool kms_gpu_present(u32 gpu_id)
 
 	if (gpu_id == 0)
 		return true;
-	n = kms_enumerate_gpus(ids, NV_RS_KMS_MAX_GPUS);
+	if (kms_enumerate_gpus_err(ids, NV_RS_KMS_MAX_GPUS, &n))
+		return true;	/* cannot tell: keep retrying rather than leak a present GPU */
 	for (i = 0; i < n; i++)
 		if (ids[i] == gpu_id)
 			return true;
