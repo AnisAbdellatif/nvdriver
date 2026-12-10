@@ -680,6 +680,7 @@ struct nv_rs_kms_device {
 	u32 gpu_id;
 	u32 h_client;
 	bool rm_open;
+	u8   root_free_tries;	/* failed root FREE retries while parked on the pending list */
 	bool retired;	/* teardown started: never hand this session to a new opener */
 	bool rm_disp_ready;
 	bool hw_channels_ready;
@@ -3290,6 +3291,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_hdmi_packets_ok = (commit->connector_type != NV_RS_KMS_CONN_HDMI) ||
 					 kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
 		hs->hw_hdmi_pkt_tries = 0;
+		if (!hs->hw_hdmi_packets_ok)
+			pr_warn_ratelimited("nvidia_rs_modeset: head %u HDMI AVI/GCP transmit failed\n", head);
 
 		hs->hw_active = true;
 		hs->hw_disable_pending = false;
@@ -3323,6 +3326,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	    !hs->hw_hdmi_packets_ok && hs->hw_hdmi_pkt_tries < 3U) {
 		hs->hw_hdmi_pkt_tries++;
 		hs->hw_hdmi_packets_ok = kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
+		if (!hs->hw_hdmi_packets_ok)
+			pr_warn_ratelimited("nvidia_rs_modeset: head %u HDMI AVI/GCP re-send %u failed\n",
+					    head, hs->hw_hdmi_pkt_tries);
 	}
 
 	/* 2. Program Window[head] channel surface geometry, format, storage & address (fast flip path). */
@@ -3491,6 +3497,10 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	return ret;
 }
 
+/* A root FREE that keeps failing is retried for about 5 s (100 ms apart), then parked
+ * until module exit: an RM status that can never succeed must not be polled forever. */
+#define NV_RS_KMS_ROOT_FREE_TRIES 50U
+
 /* Retry the root FREE of sessions closed with live channels. A session whose FREE
  * now succeeds is torn down completely (outside nv_rs_kms_lock). With force_free
  * (module exit) one that still cannot be freed is leaked whole: freeing its pages
@@ -3511,9 +3521,17 @@ static bool kms_retry_pending_roots(bool force_free)
 			pr_err("nvidia_rs_modeset: leaking display session for gpu_id=0x%x: RM root 0x%x was never freed\n",
 			       dev->gpu_id, dev->h_client);
 			list_del_init(&dev->link);
+		} else if (dev->root_free_tries < NV_RS_KMS_ROOT_FREE_TRIES) {
+			dev->root_free_tries++;
+			if (dev->root_free_tries == NV_RS_KMS_ROOT_FREE_TRIES)
+				pr_err("nvidia_rs_modeset: RM root 0x%x still not freed after %u retries; holding display resources until module exit\n",
+				       dev->h_client, NV_RS_KMS_ROOT_FREE_TRIES);
 		}
 	}
-	pending = !list_empty(&nv_rs_kms_pending_roots);
+	/* Only sessions still within their retry budget need the worker re-armed. */
+	pending = false;
+	list_for_each_entry(dev, &nv_rs_kms_pending_roots, link)
+		pending |= dev->root_free_tries < NV_RS_KMS_ROOT_FREE_TRIES;
 	mutex_unlock(&nv_rs_kms_lock);
 
 	list_for_each_entry_safe(dev, tmp, &done, link) {

@@ -248,6 +248,17 @@ class KmsIdleQueryAndAbi(unittest.TestCase):
         self.assertIn("int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops, size_t ops_size);", self.hdr)
         self.assertRegex(self.src, r"ops_size != sizeof\(\*out_ops\)")
 
+    def test_root_free_retry_is_bounded(self):
+        retry = func(self.src, "kms_retry_pending_roots")
+        self.assertIn("NV_RS_KMS_ROOT_FREE_TRIES", self.src)
+        self.assertIn("dev->root_free_tries++", retry)
+        # the worker is re-armed only for sessions still within their budget
+        self.assertRegex(retry, r"pending \|= dev->root_free_tries < NV_RS_KMS_ROOT_FREE_TRIES;")
+        self.assertNotRegex(retry, r"pending = !list_empty")
+
+    def test_hdmi_packet_failure_is_logged_on_both_send_sites(self):
+        self.assertEqual(self.src.count("HDMI AVI/GCP"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

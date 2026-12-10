@@ -67,6 +67,7 @@ step test_first_open_verdict python3 tests/first-open-verdict/test_runner.py
 step test_parity_ledger python3 tests/parity-ledger/test_ledger_integrity.py
 step test_drm_exit_order python3 tests/modeset/test_drm_exit_order.py
 step test_modeset_c67d_bounds python3 tests/vm/test_modeset_c67d_bounds.py
+step test_drm_imported_framebuffer python3 tests/vm/test_drm_imported_framebuffer.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
 step modules make modules
 step audit make -C src/nvidia audit-codegen
