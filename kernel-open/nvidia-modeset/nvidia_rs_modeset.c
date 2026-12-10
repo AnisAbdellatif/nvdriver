@@ -666,7 +666,7 @@ struct nv_rs_kms_head_state {
 	u64  hw_cursor_handle_id;
 	u32  hw_cursor_w;
 	u32  hw_fb_format;
-	u32  hw_fb_width;
+	u32  hw_max_px;		/* C67D+ Window usage bound last programmed; 0 = none */
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head NVDisplay CRC32 DMA notifier (clc37dcrcnotif.h / nvkms-dma.c). */
 	struct nv_rs_modeset_dma_buf crc_notifier_buf;
@@ -2962,6 +2962,15 @@ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 	}
 }
 
+/* C67D+ unscaled Window usage bound: nvGetMaxPixelsFetchedPerLine = width + 14 + 8, clamped to the 15-bit field.
+ * Earlier classes program a fixed bound, so only C67D+ must re-modeset when this value changes. */
+static u32 kms_c67d_max_px(u32 fb_width, u32 hdisplay)
+{
+	u32 w = fb_width > hdisplay ? fb_width : hdisplay;
+
+	return w > 0x7fffU - 22U ? 0x7fffU : w + 22U;
+}
+
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      const struct nv_rs_kms_head_commit *commit)
 {
@@ -3051,7 +3060,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_cursor_handle_id = 0;
 		hs->hw_cursor_w = 0;
 		hs->hw_fb_format = 0;
-		hs->hw_fb_width = 0;
+		hs->hw_max_px = 0;
 		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
 		return 0;
 	}
@@ -3060,7 +3069,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	needs_modeset = !hs->hw_active ||
 			hs->hw_dpy_id != commit->dpy_id ||
 			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
-			hs->hw_fb_width != commit->fb_width ||
+			(dev->caps.core_channel_class >= 0xc67dU &&
+			 hs->hw_max_px != kms_c67d_max_px(commit->fb_width, commit->mode.hdisplay)) ||
 			(nvdisp_fourcc_is_10bpc(commit->fb_format) !=
 			 nvdisp_fourcc_is_10bpc(hs->hw_fb_format));
 	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
@@ -3168,7 +3178,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		/* C67D/C77D+ unscaled viewport: allow ILUT/TMO LUT and two input taps.
 		 * At unity scale nvGetMaxPixelsFetchedPerLine is width + 14 + 8. */
 		{
-			u32 max_px = ((commit->fb_width > m->hdisplay ? commit->fb_width : m->hdisplay) + 22U) > 0x7fffU ? 0x7fffU : ((commit->fb_width > m->hdisplay ? commit->fb_width : m->hdisplay) + 22U);
+			u32 max_px = kms_c67d_max_px(commit->fb_width, m->hdisplay);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF +
 					win * 0x80U, is_c67d_plus ? (0x10110000U | max_px) : 0x00120000U);
@@ -3301,7 +3311,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_sor_proto = sor_proto;
 		hs->hw_mode = commit->mode;
 		hs->hw_fb_format = commit->fb_format;
-		hs->hw_fb_width = commit->fb_width;
+		hs->hw_max_px = kms_c67d_max_px(commit->fb_width, commit->mode.hdisplay);
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
 	} else if (cursor_changed) {
@@ -3316,8 +3326,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * drain first. The cached cursor state is only advanced after that, so a
 		 * retry re-issues (and re-waits for) the same update. */
 		if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put) ||
-		    !kms_wait_core_idle_gsp(dev))
+		    !kms_wait_core_idle_gsp(dev)) {
+			/* The image was submitted but not confirmed: no cursor may match the cache, so the
+			 * next commit re-pushes and re-waits and cannot retire this cursor's pin unconfirmed. */
+			hs->hw_cursor_handle_id = ~0ULL;
+			hs->hw_cursor_w = ~0U;
 			return -EBUSY;
+		}
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
 	}

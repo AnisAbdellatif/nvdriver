@@ -259,6 +259,21 @@ class KmsIdleQueryAndAbi(unittest.TestCase):
     def test_hdmi_packet_failure_is_logged_on_both_send_sites(self):
         self.assertEqual(self.src.count("HDMI AVI/GCP"), 2)
 
+class KmsCommitCacheContract(unittest.TestCase):
+    def test_modeset_trigger_follows_the_programmed_bound_not_fb_width(self):
+        c = func(MODESET.read_text(), "kms_hw_commit_head")
+        self.assertNotIn("hw_fb_width", c)
+        self.assertIn("hs->hw_max_px != kms_c67d_max_px(commit->fb_width, commit->mode.hdisplay)", c)
+        self.assertIn("core_channel_class >= 0xc67dU &&", c[:c.index("cursor_changed =")])
+
+    def test_unconfirmed_cursor_core_update_invalidates_the_cache(self):
+        c = func(MODESET.read_text(), "kms_hw_commit_head")
+        fast = c[c.index("} else if (cursor_changed)"):]
+        fail = fast[fast.index("kms_wait_core_idle_gsp(dev)"):fast.index("hs->hw_cursor_handle_id = cur_handle_id")]
+        self.assertIn("hs->hw_cursor_handle_id = ~0ULL", fail)
+        self.assertIn("hs->hw_cursor_w = ~0U", fail)
+        self.assertIn("return -EBUSY", fail)
+
 
 if __name__ == "__main__":
     unittest.main()
