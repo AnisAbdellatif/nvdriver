@@ -224,8 +224,11 @@ class DrmOwnership(unittest.TestCase):
 
     def test_r5_f4_atomic_check_matches_commit_predicate(self):
         b = body(D, "nv_rs_fb_has_scanout_source")
-        self.assertIn("window_class >= 0xc97eU", b)
+        self.assertIn("0xc97eU", b)
         self.assertIn("rm_ctxdma_handle", b)
+        self.assertIn("is_vidmem", b)        # C97E+: DRM supplies an address for VRAM only
+        self.assertIn("reserved & 1U", b)    # virtual/headless: commit reads no surface
+        self.assertIn("caps->reserved", body(M, "kms_get_gpu_caps").replace("out_caps->reserved", "caps->reserved"))
 
     def test_r5_f2_quiesce_retries_core_timeout(self):
         self.assertIn("qrc != -EBUSY && qrc != -ETIMEDOUT", body(D, "nv_rs_drm_quiesce_crtcs"))

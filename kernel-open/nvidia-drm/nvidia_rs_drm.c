@@ -2506,17 +2506,27 @@ typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 #endif
 
 /* Same predicate as kms_hw_commit_head(): classes before C97E scan out through a ContextDMA
- * (no foreign DMA-BUF address), C97E+ take a surface address. */
-static bool nv_rs_fb_has_scanout_source(const struct nv_rs_drm_fb *nv_fb, u32 window_class)
+ * (no foreign DMA-BUF address), C97E+ take a surface address and DRM only supplies one for
+ * VRAM kms_mem (primary_dma_addr is set for DMA-BUF imports only). Without real display
+ * hardware (caps.reserved bit 0 clear: virtual/headless) the commit never reads a surface, so
+ * only the basic "has a backing" requirement applies. */
+static bool nv_rs_fb_has_scanout_source(const struct nv_rs_drm_fb *nv_fb,
+					const struct nv_rs_kms_gpu_caps *caps)
 {
 	const struct nv_rs_gem_object *g = nv_fb->nv_gem;
+	bool hw = caps->reserved & 1U;
+	bool addr_class = caps->window_channel_class >= 0xc97eU;
 
 	if (!g)
 		return false;
 	if (g->kind == NV_RS_GEM_DMABUF)
-		return window_class >= 0xc97eU && g->import_sgt &&
-		       g->import_sgt->nents == 1 && g->import_sgt->sgl;
-	return g->kms_mem && (window_class >= 0xc97eU || g->kms_mem->rm_ctxdma_handle != 0);
+		return g->import_sgt && g->import_sgt->nents == 1 && g->import_sgt->sgl &&
+		       (!hw || addr_class);
+	if (!g->kms_mem)
+		return false;
+	if (!hw)
+		return true;
+	return addr_class ? g->kms_mem->is_vidmem != 0 : g->kms_mem->rm_ctxdma_handle != 0;
 }
 
 static int nv_rs_plane_atomic_check(struct drm_plane *plane,
@@ -2534,7 +2544,7 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	 * and released the pins on the surface still being scanned. */
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY &&
 	    !nv_rs_fb_has_scanout_source(to_nv_fb(new_state->fb),
-					 to_nv_drm_dev(plane->dev)->caps.window_channel_class))
+					 &to_nv_drm_dev(plane->dev)->caps))
 		return -EINVAL;
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
@@ -3633,7 +3643,9 @@ static void nv_rs_drm_leak_device(struct nv_rs_drm_device *nv_dev)
 		(void)nv_kms.abandon_device(nv_dev->kms_dev);
 }
 
-/* Passes that left a device un-quiesced; protected by nv_rs_drm_teardown_lock. */
+/* The worker is a fallback: destroy_device() quiesces synchronously and gpu_remove/exit leak
+ * on failure, so it is only reached if a deferred device is queued while not exiting.
+ * Passes that left a device un-quiesced; protected by nv_rs_drm_teardown_lock. */
 static u32 nv_rs_drm_teardown_passes;
 
 static void nv_rs_drm_teardown_run(bool force)

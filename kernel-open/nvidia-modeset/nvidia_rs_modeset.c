@@ -1840,6 +1840,10 @@ static int kms_get_gpu_caps(struct nv_rs_kms_device *dev,
 		return -EINVAL;
 	*out_caps = dev->caps;
 	out_caps->max_heads = (u8)dev->num_heads;
+	/* `reserved` is unused by the Rust side. Bit 0: real display hardware is being programmed;
+	 * kms_hw_commit_head() returns 0 without touching a surface otherwise (virtual/headless). */
+	out_caps->reserved = (dev->hw_channels_ready && dev->disp_bar0 && dev->has_physical_connectors)
+				     ? 1U : 0U;
 	return 0;
 }
 
