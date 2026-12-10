@@ -1448,8 +1448,13 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			}
 			/* A closing, quiescing or abandoned session whose RM root is still alive owns the
 			 * Core/Window channels: a second root would collide with them. */
-			if (existing->gpu_id == gpu_id && existing->h_client != 0)
+			if (existing->gpu_id == gpu_id && existing->h_client != 0) {
 				blocked = true;
+				/* retired with owners left (refcount > 0) is ABANDONED or mid-quiesce:
+				 * it never resolves by waiting, so do not stall every opener for 2 s. */
+				if (existing->refcount > 0)
+					i = NV_RS_KMS_OPEN_BUSY_TRIES;
+			}
 		}
 		list_for_each_entry(existing, &nv_rs_kms_pending_roots, link)
 			if (existing->gpu_id == gpu_id)

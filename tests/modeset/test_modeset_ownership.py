@@ -42,6 +42,10 @@ class ModesetOwnership(unittest.TestCase):
         self.assertEqual(b.count("return -EBUSY"), 1)
         self.assertIn("flush_delayed_work(&nv_rs_kms_root_retry_work)", b)  # bounded wait first
 
+    def test_r4_abandoned_session_fails_fast(self):
+        b = body(M, "kms_open_device")
+        self.assertIn("i = NV_RS_KMS_OPEN_BUSY_TRIES", b)
+
     def test_r2_retry_rpc_outside_lock_with_cap(self):
         b = body(M, "kms_retry_pending_roots")
         self.assertLess(b.index("mutex_unlock(&nv_rs_kms_lock);"), b.index("kms_rm_free(h, 0, h)"))
