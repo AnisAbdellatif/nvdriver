@@ -658,6 +658,8 @@ struct nv_rs_kms_head_state {
 	bool hw_active;
 	bool hw_disable_pending;
 	bool hw_hdmi_packets_ok;
+	u8   hw_hdmi_pkt_tries;	/* bounded re-sends after a failed packet RM control */
+	bool hw_scanout_live;	/* Window surface programmed and possibly still scanned */
 	u32  hw_dpy_id;
 	u32  hw_sor;
 	u32  hw_sor_proto;
@@ -1457,9 +1459,44 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 	kfree(entry);
 }
 
-static void kms_close_device(struct nv_rs_kms_device *dev)
+/* Final teardown of a session whose RM root is gone (h_client == 0): only now are
+ * the display channels destroyed, so only now may their pushbuffers, scanout pages
+ * and the GPU open be released. */
+static void kms_finish_close(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry, *tmp;
+	int i;
+
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
+		list_del(&entry->link);
+		kms_free_memory_entry(dev, entry);
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+
+	if (dev->disp_bar0) {
+		iounmap(dev->disp_bar0);
+		dev->disp_bar0 = NULL;
+	}
+	if (dev->core_pb.os_handle)
+		nv_rs_modeset_dma_free(&dev->core_pb);
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+		dev->heads[i].crc_notifier_ready = false;
+		dev->heads[i].crc_notifier_ctxdma = 0;
+		if (dev->heads[i].crc_notifier_buf.os_handle)
+			nv_rs_modeset_dma_free(&dev->heads[i].crc_notifier_buf);
+		if (dev->win_pb[i].os_handle)
+			nv_rs_modeset_dma_free(&dev->win_pb[i]);
+	}
+	if (dev->rm_open) {
+		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
+		dev->rm_open = false;
+	}
+	kfree(dev);
+}
+
+static void kms_close_device(struct nv_rs_kms_device *dev)
+{
 	int i;
 
 	if (!dev)
@@ -1491,49 +1528,24 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
 	kms_cancel_vblank_waiters(dev, NULL, 0, true);
 
-	mutex_lock(&nv_rs_kms_lock);
-	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
-		list_del(&entry->link);
-		kms_free_memory_entry(dev, entry);
-	}
-	mutex_unlock(&nv_rs_kms_lock);
-
-	if (dev->disp_bar0) {
-		iounmap(dev->disp_bar0);
-		dev->disp_bar0 = NULL;
-	}
-
+	/* Destroy the display channels (RM root FREE) BEFORE releasing anything they can
+	 * fetch from. If the FREE fails the channels may still be live: keep the scanout
+	 * pages, pushbuffers and GPU open, and let the retry worker finish the teardown. */
 	if (dev->h_client != 0) {
-		if (kms_rm_free(dev->h_client, 0, dev->h_client) == 0U)
-			dev->h_client = 0;
-		else
-			pr_warn_ratelimited("nvidia_rs_modeset: failed to free RM root 0x%x on close\n",
+		if (kms_rm_free(dev->h_client, 0, dev->h_client) != 0U) {
+			pr_warn_ratelimited("nvidia_rs_modeset: failed to free RM root 0x%x on close; keeping display resources until it succeeds\n",
 					    dev->h_client);
+			mutex_lock(&nv_rs_kms_lock);
+			list_add_tail(&dev->link, &nv_rs_kms_pending_roots);
+			if (nv_rs_kms_wq)
+				queue_delayed_work(nv_rs_kms_wq, &nv_rs_kms_root_retry_work,
+						   msecs_to_jiffies(100));
+			mutex_unlock(&nv_rs_kms_lock);
+			return;
+		}
+		dev->h_client = 0;
 	}
-	if (dev->core_pb.os_handle)
-		nv_rs_modeset_dma_free(&dev->core_pb);
-	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-		dev->heads[i].crc_notifier_ready = false;
-		dev->heads[i].crc_notifier_ctxdma = 0;
-		if (dev->heads[i].crc_notifier_buf.os_handle)
-			nv_rs_modeset_dma_free(&dev->heads[i].crc_notifier_buf);
-		if (dev->win_pb[i].os_handle)
-			nv_rs_modeset_dma_free(&dev->win_pb[i]);
-	}
-	if (dev->rm_open) {
-		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
-		dev->rm_open = false;
-	}
-	if (dev->h_client == 0) {
-		kfree(dev);
-	} else {
-		mutex_lock(&nv_rs_kms_lock);
-		list_add_tail(&dev->link, &nv_rs_kms_pending_roots);
-		if (nv_rs_kms_wq)
-			queue_delayed_work(nv_rs_kms_wq, &nv_rs_kms_root_retry_work,
-					   msecs_to_jiffies(100));
-		mutex_unlock(&nv_rs_kms_lock);
-	}
+	kms_finish_close(dev);
 }
 
 static int kms_get_gpu_caps(struct nv_rs_kms_device *dev,
@@ -2402,8 +2414,14 @@ static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *dev)
 		p.channel_instance = 0;
 		st = kms_rm_control(dev->h_client, NV_KMS_H_NVDISPLAY,
 				    NVC370_CMD_GET_CHANNEL_INFO, &p, sizeof(p));
-		if (st != 0)
-			return false;
+		if (st != 0) {
+			/* NV_ERR_NOT_SUPPORTED (0x56) / NV_ERR_INVALID_CLASS (0x22): this
+			 * firmware or class has no channel-state query. The caller has already
+			 * seen GET == PUT, so that stands as the idle signal instead of
+			 * failing every commit into the retry loop. Any other status
+			 * (transport failure, 0xffff) is still not a confirmation. */
+			return st == 0x56U || st == 0x22U;
+		}
 		if (p.channel_state == NVC370_CHANNEL_STATE_IDLE)
 			return true;
 		usleep_range(1000, 2000);
@@ -3026,6 +3044,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_active = false;
 		hs->hw_disable_pending = false;
 		hs->hw_hdmi_packets_ok = false;
+		hs->hw_hdmi_pkt_tries = 0;
+		hs->hw_scanout_live = false;
 		hs->hw_dpy_id = 0;
 		hs->hw_cursor_handle_id = 0;
 		hs->hw_cursor_w = 0;
@@ -3047,6 +3067,18 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	will_flip = dev->win_ready[head] && dev->win_pb[head].cpu_va &&
 		    (commit->primary_mem || commit->primary_dma_addr != 0) &&
 		    commit->fb_width > 0 && commit->fb_height > 0;
+
+	/* A Blackwell Window surface descriptor with address 0 is invalid. Refuse it before
+	 * anything is submitted: returning 0 here would let DRM swap the active fb and drop the
+	 * pin on the surface the Window is still scanning. */
+	if (will_flip && dev->caps.window_channel_class >= 0xc97eU) {
+		bool pvid = commit->primary_mem ? (commit->primary_mem->is_vidmem != 0) : false;
+		u64 paddr = pvid ? (commit->primary_mem->vram_offset + commit->fb_offset)
+				 : (commit->primary_dma_addr + commit->fb_offset);
+
+		if (paddr == 0ULL)
+			return -EINVAL;
+	}
 
 	/* Reserve Window pushbuffer space up front so Core modeset/cursor submission is never
 	 * split from a Window flip that times out with -EBUSY. */
@@ -3257,6 +3289,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		hs->hw_hdmi_packets_ok = (commit->connector_type != NV_RS_KMS_CONN_HDMI) ||
 					 kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
+		hs->hw_hdmi_pkt_tries = 0;
 
 		hs->hw_active = true;
 		hs->hw_disable_pending = false;
@@ -3276,11 +3309,21 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_UPDATE, 1U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+		/* DRM drops the previous cursor fb on rc 0: wait for the Core channel to
+		 * drain first. The cached cursor state is only advanced after that, so a
+		 * retry re-issues (and re-waits for) the same update. */
+		if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put) ||
+		    !kms_wait_core_idle_gsp(dev))
+			return -EBUSY;
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
 	}
-	if (!needs_modeset && commit->connector_type == NV_RS_KMS_CONN_HDMI && !hs->hw_hdmi_packets_ok)
+	/* Bounded: a permanently failing packet control must not cost two RM calls on every flip. */
+	if (!needs_modeset && commit->connector_type == NV_RS_KMS_CONN_HDMI &&
+	    !hs->hw_hdmi_packets_ok && hs->hw_hdmi_pkt_tries < 3U) {
+		hs->hw_hdmi_pkt_tries++;
 		hs->hw_hdmi_packets_ok = kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
+	}
 
 	/* 2. Program Window[head] channel surface geometry, format, storage & address (fast flip path). */
 	if (will_flip) {
@@ -3296,10 +3339,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		u32 storage;
 		u64 addr = is_vid ? (commit->primary_mem->vram_offset + commit->fb_offset)
 				  : (commit->primary_dma_addr + commit->fb_offset);
-
-		/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0. */
-		if (dev->caps.window_channel_class >= 0xc97eU && addr == 0ULL)
-			goto out_cursor_imm;
 
 		if (is_bl) {
 			u32 log2_gobs = 4U;
@@ -3371,6 +3410,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+		hs->hw_scanout_live = true;
 		{
 			u32 win_try;
 
@@ -3382,10 +3422,36 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (win_try == 3U)
 				return -ETIMEDOUT;
 		}
+	} else if (hs->hw_scanout_live && dev->win_ready[head] && dev->win_pb[head].cpu_va) {
+		/* The CRTC stays active but the primary plane has no scanout any more. A bare
+		 * return 0 would let DRM drop the old fb while the Window still reads it:
+		 * detach the surface and wait for the Window to drain first. */
+		u32 win_try;
+
+		if (!nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 32U))
+			return -EBUSY;
+		if (dev->caps.window_channel_class >= 0xc97eU) {
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					NVDISP_WIN_SET_SURF_HI_ISO0, 0U);
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					NVDISP_WIN_SET_SURF_LO_ISO0, 0U);
+		} else {
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					NVDISP_WIN_SET_CTX_DMA_ISO0, 0U);
+		}
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_UPDATE, 0x1U);
+		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+		for (win_try = 0; win_try < 3U; win_try++) {
+			if (nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]))
+				break;
+			usleep_range(1000, 2000);
+		}
+		if (win_try == 3U)
+			return -ETIMEDOUT;
+		hs->hw_scanout_live = false;
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */
-out_cursor_imm:
 	if (commit->cursor_mem && dev->cursor_ready[head] &&
 	    dev->caps.cursor_channel_class != 0) {
 		void __iomem *cur_ctrl = dev->disp_bar0 + 0x58000U +
@@ -3425,34 +3491,44 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	return ret;
 }
 
-static void kms_retry_pending_roots_locked(bool force_free)
+/* Retry the root FREE of sessions closed with live channels. A session whose FREE
+ * now succeeds is torn down completely (outside nv_rs_kms_lock). With force_free
+ * (module exit) one that still cannot be freed is leaked whole: freeing its pages
+ * or pushbuffers under live channels is never safe. Returns true while any remain. */
+static bool kms_retry_pending_roots(bool force_free)
 {
 	struct nv_rs_kms_device *dev, *tmp;
+	LIST_HEAD(done);
+	bool pending;
 
+	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry_safe(dev, tmp, &nv_rs_kms_pending_roots, link) {
 		if (dev->h_client == 0 ||
 		    kms_rm_free(dev->h_client, 0, dev->h_client) == 0U) {
 			dev->h_client = 0;
-			list_del_init(&dev->link);
-			kfree(dev);
+			list_move_tail(&dev->link, &done);
 		} else if (force_free) {
-			pr_warn("nvidia_rs_modeset: dropping unfreed RM root 0x%x on exit\n",
-				dev->h_client);
+			pr_err("nvidia_rs_modeset: leaking display session for gpu_id=0x%x: RM root 0x%x was never freed\n",
+			       dev->gpu_id, dev->h_client);
 			list_del_init(&dev->link);
-			kfree(dev);
 		}
 	}
+	pending = !list_empty(&nv_rs_kms_pending_roots);
+	mutex_unlock(&nv_rs_kms_lock);
+
+	list_for_each_entry_safe(dev, tmp, &done, link) {
+		list_del_init(&dev->link);
+		kms_finish_close(dev);
+	}
+	return pending;
 }
 
 static void kms_root_retry_fn(struct work_struct *work)
 {
 	(void)work;
-	mutex_lock(&nv_rs_kms_lock);
-	kms_retry_pending_roots_locked(false);
-	if (!list_empty(&nv_rs_kms_pending_roots) && nv_rs_kms_wq)
+	if (kms_retry_pending_roots(false) && nv_rs_kms_wq)
 		queue_delayed_work(nv_rs_kms_wq, &nv_rs_kms_root_retry_work,
 				   msecs_to_jiffies(100));
-	mutex_unlock(&nv_rs_kms_lock);
 }
 
 static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
@@ -3817,9 +3893,12 @@ static void kms_release_issuer_permissions(u64 issuer_id)
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 }
 
-int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
+int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops, size_t ops_size)
 {
-	if (!out_ops)
+	/* The caller's struct must be the same size as ours: a differently built
+	 * nvidia_rs_drm.ko would otherwise be written past its end. The changed
+	 * prototype also changes the symbol CRC, so an old consumer fails to load. */
+	if (!out_ops || ops_size != sizeof(*out_ops))
 		return -EINVAL;
 	memset(out_ops, 0, sizeof(*out_ops));
 	out_ops->enumerate_gpus          = kms_enumerate_gpus;
@@ -8143,9 +8222,7 @@ static void __exit nv_rs_modeset_exit(void)
 	}
 	misc_deregister(&nv_rs_modeset_misc);
 	cancel_delayed_work_sync(&nv_rs_kms_root_retry_work);
-	mutex_lock(&nv_rs_kms_lock);
-	kms_retry_pending_roots_locked(true);
-	mutex_unlock(&nv_rs_kms_lock);
+	kms_retry_pending_roots(true);
 	if (nv_rs_kms_wq) {
 		destroy_workqueue(nv_rs_kms_wq);
 		nv_rs_kms_wq = NULL;

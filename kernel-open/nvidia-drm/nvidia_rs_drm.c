@@ -379,14 +379,6 @@ static struct nv_rs_kms_ops nv_kms;
 static DEFINE_MUTEX(nv_rs_drm_list_lock);
 static DEFINE_MUTEX(nv_rs_drm_reg_lock);
 static bool nv_rs_drm_exiting;
-/* Devices whose scanout could not be quiesced at teardown. Each entry owns one
- * drm_device reference (the framebuffer -> GEM -> drm_device cycle would
- * otherwise pin the device forever) and is retried until the hardware confirms
- * detach, then the reference is dropped. */
-static DEFINE_MUTEX(nv_rs_drm_teardown_lock);
-static LIST_HEAD(nv_rs_drm_teardown_devs);
-static void nv_rs_drm_teardown_fn(struct work_struct *work);
-static DECLARE_DELAYED_WORK(nv_rs_drm_teardown_work, nv_rs_drm_teardown_fn);
 static LIST_HEAD(nv_rs_drm_devices);
 static atomic64_t nv_rs_drm_file_id_gen = ATOMIC64_INIT(1);
 
@@ -435,7 +427,6 @@ struct nv_rs_drm_device {
 	u32 num_connectors;
 	bool mode_config_inited;
 	bool removing;
-	struct list_head teardown_link;
 	u64 modifiers[8];
 	struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
 	struct drm_plane primary_planes[NV_RS_KMS_MAX_HEADS];
@@ -3595,51 +3586,8 @@ static bool nv_rs_drm_quiesce_crtcs(struct nv_rs_drm_device *nv_dev)
 		}
 	}
 	if (need_force_quiesce)
-		pr_err_ratelimited("nvidia_rs_drm: scanout quiesce failed during teardown; retaining active FB references and retrying\n");
+		pr_err_ratelimited("nvidia_rs_drm: scanout quiesce failed during teardown; retaining active FB references\n");
 	return !need_force_quiesce;
-}
-
-/* Retry deferred teardowns. With force (module exit) a device that still
- * cannot be quiesced is leaked rather than freed under live scanout. */
-static void nv_rs_drm_teardown_run(bool force)
-{
-	struct nv_rs_drm_device *nv_dev, *tmp;
-
-	mutex_lock(&nv_rs_drm_teardown_lock);
-	list_for_each_entry_safe(nv_dev, tmp, &nv_rs_drm_teardown_devs, teardown_link) {
-		if (nv_rs_drm_quiesce_crtcs(nv_dev)) {
-			list_del_init(&nv_dev->teardown_link);
-			drm_dev_put(nv_dev->dev); /* may run nv_rs_drm_release() */
-		} else if (force) {
-			pr_err("nvidia_rs_drm: leaking drm device for gpu_id=0x%x: scanout never quiesced\n",
-			       nv_dev->gpu_id);
-			list_del_init(&nv_dev->teardown_link);
-		}
-	}
-	if (!list_empty(&nv_rs_drm_teardown_devs) && !nv_rs_drm_exiting)
-		schedule_delayed_work(&nv_rs_drm_teardown_work, msecs_to_jiffies(200));
-	mutex_unlock(&nv_rs_drm_teardown_lock);
-}
-
-static void nv_rs_drm_teardown_fn(struct work_struct *work)
-{
-	(void)work;
-	nv_rs_drm_teardown_run(false);
-}
-
-/* Quiesce now; on failure hand the caller's list-ownership drm_device
- * reference to the retry worker. Returns true if the caller still owns (and
- * must drop) that reference. */
-static bool nv_rs_drm_quiesce_or_defer(struct nv_rs_drm_device *nv_dev)
-{
-	if (nv_rs_drm_quiesce_crtcs(nv_dev))
-		return true;
-	mutex_lock(&nv_rs_drm_teardown_lock);
-	list_add_tail(&nv_dev->teardown_link, &nv_rs_drm_teardown_devs);
-	if (!nv_rs_drm_exiting)
-		schedule_delayed_work(&nv_rs_drm_teardown_work, msecs_to_jiffies(200));
-	mutex_unlock(&nv_rs_drm_teardown_lock);
-	return false;
 }
 
 static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
@@ -3654,8 +3602,13 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		 * CRTC-held FB refs so GEM -> drm_device refcount reaches zero safely. */
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
 		 * runs in nv_rs_drm_release() once the last DRM reference is dropped. */
-		if (nv_rs_drm_quiesce_or_defer(nv_dev))
+		if (nv_rs_drm_quiesce_crtcs(nv_dev))
 			drm_dev_put(nv_dev->dev);
+		else
+			/* Nothing can retry later (module exit, or PCI access already gone): keep
+			 * the device and its fb pins. A leak is safe, freeing under live scanout is not. */
+			pr_err("nvidia_rs_drm: leaking drm device for gpu_id=0x%x: scanout not quiesced\n",
+			       nv_dev->gpu_id);
 		return;
 	}
 	if (nv_dev->plat_dev)
@@ -3815,7 +3768,7 @@ static int __init nv_rs_drm_init(void)
 	int ret;
 
 	nv_rs_drm_exiting = false;
-	ret = nv_rs_kms_get_ops(&nv_kms);
+	ret = nv_rs_kms_get_ops(&nv_kms, sizeof(nv_kms));
 	if (ret)
 		return ret;
 
@@ -3912,10 +3865,6 @@ static void __exit nv_rs_drm_exit(void)
 		list_del(&nv_dev->link);
 		nv_rs_drm_destroy_device(nv_dev);
 	}
-	/* Stop the retry worker, take a last attempt, then leak what is still live. */
-	cancel_delayed_work_sync(&nv_rs_drm_teardown_work);
-	nv_rs_drm_teardown_run(true);
-
 	/* Cancel any armed semsurf timeout works and drain deferred fence releases. */
 	for (;;) {
 		struct nv_rs_semsurf_fence *nf = NULL;
