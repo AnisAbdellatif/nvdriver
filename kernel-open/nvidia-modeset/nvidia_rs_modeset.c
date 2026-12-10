@@ -5179,8 +5179,9 @@ static long nv_rs_modeset_check_lut_notifier(struct nv_rs_modeset_file *f,
 }
 
 /* [D] stock IdleBaseChannel (nvkms.c, 580.178.04) returns FALSE, which nvkms_ioctl_common maps to -EPERM, for
- * an unknown device handle or a caller below nvKmsOpenDevHasSubOwnerPermissionOrBetter. Only the modeset
- * owner is modeled here (privileged and sub-owner openers are not), as in the sibling owner-gated handlers. */
+ * an unknown device handle or a caller below nvKmsOpenDevHasSubOwnerPermissionOrBetter. Modeled here: the
+ * modeset owner or a committed SUB_OWNER grant (as the other SUB_OWNER-admitting gates); privileged openers
+ * are not. nv_rs_nvkms_perm_has is called under f->lock, as those gates do. */
 static bool nv_rs_modeset_file_is_owner(struct nv_rs_modeset_file *f, u32 device_handle)
 {
 	struct nv_rs_kms_device_slot *dev;
@@ -5189,7 +5190,8 @@ static bool nv_rs_modeset_file_is_owner(struct nv_rs_modeset_file *f, u32 device
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	mutex_lock(&f->lock);
 	dev = nv_rs_modeset_find_device_locked(f, device_handle);
-	owner = dev && nv_rs_modeset_is_owner_locked(f, dev);
+	owner = dev && (nv_rs_modeset_is_owner_locked(f, dev) ||
+			nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 3u /* SUB_OWNER */));
 	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	return owner;

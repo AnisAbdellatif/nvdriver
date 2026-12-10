@@ -35,7 +35,7 @@ int main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IOFBF, 1 << 16);
 	for (;;) {
 		clock_gettime(CLOCK_MONOTONIC, &t);
-		if (t.tv_sec - t0.tv_sec >= secs)
+		if ((t.tv_sec - t0.tv_sec) * 1000000000LL + (t.tv_nsec - t0.tv_nsec) >= secs * 1000000000LL)
 			break;
 		for (w = 0; w < WINS; w++) {
 			uint32_t put = bar[(WIN_BASE + w * 0x1000) / 4], get = bar[(WIN_BASE + w * 0x1000 + 4) / 4];
