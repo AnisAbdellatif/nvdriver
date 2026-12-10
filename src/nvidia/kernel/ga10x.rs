@@ -1456,7 +1456,8 @@ impl Ga10xGpu {
 
     /// `_nv042134rm` (580.178.04, once at state init of a GSP client) [A]: GSP-RM's own GET_CLASSLIST_V2 (0x800292,
     /// 804 B) on the internal client and device; whether it lists the PMU's class decides `_nv013518rm`'s re-add.
-    /// A failed or short answer re-adds nothing (stock logs and returns the status).
+    /// A failed or short answer re-adds nothing (stock logs and returns the status); a sent request that timed out
+    /// with the transport running fails bring-up (modelled, not stock).
     #[inline(never)]
     fn gsp_lists_pmu_class(&mut self) -> Result<Option<bool>, i32> {
         use nv_rs_core::gpu::class_list_gmc::{CLASSLIST_MAX, boot_class_list_probe};
@@ -1477,7 +1478,13 @@ impl Ga10xGpu {
             e as u64,
             u64::from(published),
         );
-        decision.map_err(|_| if e != 0 { e } else { ENODEV })
+        let decision = decision.map_err(|_| if e != 0 { e } else { ENODEV })?;
+        // sent but unanswered with the transport still running: the late reply is unskippable and would stop the
+        // transport after publication, so the probe is inconclusive and bring-up fails
+        if published && e != 0 {
+            return Err(e);
+        }
+        Ok(decision)
     }
 
     /// Decides once per bring-up whether NV0080 GET_CLASSLIST(_V2) uses the 580.178.04 CPU-RM list: only where its
