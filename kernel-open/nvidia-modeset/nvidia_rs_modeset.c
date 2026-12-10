@@ -374,6 +374,8 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NVDISP_HEAD_SET_MAX_OUT_SCALE  0x002cU
 #define NVDISP_HEAD_SET_USAGE_BOUNDS   0x0030U
 #define NVDISP_HEAD_SET_MIN_FRAME_IDLE 0x0218U
+#define NVDISP_HDMI_PKT_MAX_TRIES      3U
+#define NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET 0x00730288U /* ctrl0073specific.h, 580.178.04 */
 #define NVDISP_HEAD_SET_VP_POINT_IN    0x0048U
 #define NVDISP_HEAD_SET_VP_SIZE_IN     0x004cU
 #define NVDISP_HEAD_SET_VP_SIZE_OUT    0x0058U
@@ -671,6 +673,7 @@ struct nv_rs_kms_head_state {
 	bool hw_active;
 	bool hw_disable_pending;
 	bool hw_hdmi_packets_ok;
+	u8 hdmi_pkt_tries;	/* failed sends since the last modeset; capped so flips never loop on an RPC */
 	u32  hw_dpy_id;
 	u32  hw_sor;
 	u32  hw_sor_proto;
@@ -692,6 +695,7 @@ struct nv_rs_kms_device {
 	u32 h_client;
 	bool rm_open;
 	bool retired;	/* teardown started: never hand this session to a new opener */
+	u32 root_retries;	/* failed RM root frees while on the pending list */
 	bool rm_disp_ready;
 	bool hw_channels_ready;
 	bool has_physical_connectors;
@@ -1437,6 +1441,20 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			mutex_unlock(&nv_rs_kms_open_lock);
 			*out_dev = existing;
 			return 0;
+		}
+		/* An abandoned or closing session whose RM root is still alive owns the Core/Window
+		 * channels: a second root would collide with them and then run with no channels. */
+		if (existing->gpu_id == gpu_id && existing->h_client != 0) {
+			mutex_unlock(&nv_rs_kms_lock);
+			mutex_unlock(&nv_rs_kms_open_lock);
+			return -EBUSY;
+		}
+	}
+	list_for_each_entry(existing, &nv_rs_kms_pending_roots, link) {
+		if (existing->gpu_id == gpu_id) {
+			mutex_unlock(&nv_rs_kms_lock);
+			mutex_unlock(&nv_rs_kms_open_lock);
+			return -EBUSY;
 		}
 	}
 	mutex_unlock(&nv_rs_kms_lock);
@@ -2466,6 +2484,9 @@ static void kms_free_memory(struct nv_rs_kms_device *dev,
 		/* Retain until the root is gone; kms_release_dev_backing() frees it then. */
 		pr_warn_ratelimited("nvidia_rs_modeset: RM handle free failed; retaining surface until device teardown\n");
 		mutex_lock(&nv_rs_kms_lock);
+		/* The owner is gone: nobody may import or re-export this half-freed surface. */
+		entry->exported = false;
+		entry->export_token = 0;
 		list_add_tail(&entry->link, &dev->mem_list);
 		mutex_unlock(&nv_rs_kms_lock);
 	}
@@ -2620,11 +2641,6 @@ static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 fall
 	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			    NV0073_CMD_DFP_ASSIGN_SOR, params, sizeof(params));
-	{
-		u32 l0=0,l1=0,l2=0,l3=0;
-		memcpy(&l0, params + 0x18, 4); memcpy(&l1, params + 0x1c, 4);
-		memcpy(&l2, params + 0x20, 4); memcpy(&l3, params + 0x24, 4);
-	}
 	if (st != 0)
 		return fallback;
 	for (sor = 0; sor < 4U; sor++) {
@@ -2680,7 +2696,7 @@ static bool kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 	memcpy(params + 0x10, &head, 4);
 	memcpy(params + 0x15, avi_pkt, sizeof(avi_pkt));
 	st1 = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-			     0x00730288U, params, sizeof(params));
+			     NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET, params, sizeof(params));
 	if (st1 != 0U)
 		return false;
 
@@ -2692,7 +2708,7 @@ static bool kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 	memcpy(params + 0x10, &head, 4);
 	memcpy(params + 0x15, gcp_pkt, sizeof(gcp_pkt));
 	st2 = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-			     0x00730288U, params, sizeof(params));
+			     NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET, params, sizeof(params));
 	return st2 == 0U;
 }
 
@@ -2717,8 +2733,7 @@ static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	{
 		u32 or_st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 					   NV0073_CMD_SPECIFIC_OR_GET_INFO, params, sizeof(params));
-		u32 or_idx = 0, or_type = 0, or_proto = 0;
-		memcpy(&or_idx, params + 0x08, sizeof(or_idx));
+		u32 or_type = 0, or_proto = 0;
 		memcpy(&or_type, params + 0x0c, sizeof(or_type));
 		memcpy(&or_proto, params + 0x10, sizeof(or_proto));
 		if (or_st == 0) {
@@ -3127,6 +3142,12 @@ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 	}
 }
 
+/* A Core UPDATE is confirmed only when the channel drained AND RM reports it idle. */
+static bool kms_confirm_core_idle(struct nv_rs_kms_device *dev, void __iomem *core_ctrl)
+{
+	return nvdisp_pb_wait_idle(core_ctrl, dev->core_put) && kms_wait_core_idle_gsp(dev);
+}
+
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      const struct nv_rs_kms_head_commit *commit)
 {
@@ -3201,7 +3222,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 		/* Ensure the window detach + Core UPDATE completes before disable returns
 		 * so DRM does not signal completion while scanout is still active. */
-		idle_ok = nvdisp_pb_wait_idle(core_ctrl, dev->core_put) && kms_wait_core_idle_gsp(dev);
+		idle_ok = kms_confirm_core_idle(dev, core_ctrl);
 		idle_ok = idle_ok && win_idle;
 		if (!idle_ok) {
 			hs->hw_active = false;
@@ -3213,6 +3234,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_active = false;
 		hs->hw_disable_pending = false;
 		hs->hw_hdmi_packets_ok = false;
+		hs->hdmi_pkt_tries = 0;
 		hs->hw_dpy_id = 0;
 		hs->hw_cursor_handle_id = 0;
 		hs->hw_cursor_w = 0;
@@ -3237,13 +3259,19 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 	/* A Blackwell C9/CA VALID=1 surface descriptor must never point at DMA 0x0: refuse the
 	 * commit before any Core/Window state changes instead of silently skipping the flip. */
-	if (will_flip && dev->caps.window_channel_class >= 0xc97eU) {
-		bool v = commit->primary_mem && commit->primary_mem->is_vidmem != 0;
-		u64 a = v ? (commit->primary_mem->vram_offset + commit->fb_offset)
-			  : (commit->primary_dma_addr + commit->fb_offset);
+	if (will_flip) {
+		if (dev->caps.window_channel_class >= 0xc97eU) {
+			bool v = commit->primary_mem && commit->primary_mem->is_vidmem != 0;
+			u64 a = v ? (commit->primary_mem->vram_offset + commit->fb_offset)
+				  : (commit->primary_dma_addr + commit->fb_offset);
 
-		if (a == 0ULL)
+			if (a == 0ULL)
+				return -EINVAL;
+		} else if (!commit->primary_mem || commit->primary_mem->rm_ctxdma_handle == 0) {
+			/* Pre-Blackwell scans through a ContextDMA only: returning 0 here would let
+			 * the caller drop the pin on the surface still being scanned. */
 			return -EINVAL;
+		}
 	}
 
 	/* Reserve Window pushbuffer space up front so Core modeset/cursor submission is never
@@ -3458,8 +3486,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_UPDATE, 1U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
-		if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put) ||
-		    !kms_wait_core_idle_gsp(dev)) {
+		if (!kms_confirm_core_idle(dev, core_ctrl)) {
 			hs->hw_active = false;
 			hs->hw_disable_pending = true;
 			hs->hw_dpy_id = commit->dpy_id;
@@ -3469,6 +3496,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		hs->hw_hdmi_packets_ok = (commit->connector_type != NV_RS_KMS_CONN_HDMI) ||
 					 kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
+		hs->hdmi_pkt_tries = hs->hw_hdmi_packets_ok ? 0U : 1U;
 
 		hs->hw_active = true;
 		hs->hw_disable_pending = false;
@@ -3514,13 +3542,17 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 		/* The caller releases the previous cursor fb on success: confirm the Core
 		 * has consumed the UPDATE first. A retry resubmits the identical state. */
-		if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put))
+		if (!kms_confirm_core_idle(dev, core_ctrl))
 			return -ETIMEDOUT;
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
 	}
-	if (!needs_modeset && commit->connector_type == NV_RS_KMS_CONN_HDMI && !hs->hw_hdmi_packets_ok)
+	if (!needs_modeset && commit->connector_type == NV_RS_KMS_CONN_HDMI &&
+	    !hs->hw_hdmi_packets_ok && hs->hdmi_pkt_tries < NVDISP_HDMI_PKT_MAX_TRIES) {
 		hs->hw_hdmi_packets_ok = kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
+		if (!hs->hw_hdmi_packets_ok)
+			hs->hdmi_pkt_tries++;
+	}
 
 	/* 2. Program Window[head] channel surface geometry, format, storage & address (fast flip path). */
 	if (will_flip) {
@@ -3672,13 +3704,29 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	return ret;
 }
 
-static void kms_retry_pending_roots_locked(bool force_free, struct list_head *freed_list)
+/* Takes nv_rs_kms_lock itself: the RM free is an RPC and must not run under it. Only this
+ * function (worker or module exit, never concurrently) removes entries from the pending
+ * list; kms_close_device() only appends, so the cursor stays valid across the unlock. */
+static void kms_retry_pending_roots(bool force_free, struct list_head *freed_list)
 {
 	struct nv_rs_kms_device *dev, *tmp;
 
+	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry_safe(dev, tmp, &nv_rs_kms_pending_roots, link) {
-		if (dev->h_client == 0 ||
-		    kms_rm_free(dev->h_client, 0, dev->h_client) == 0U) {
+		bool freed = (dev->h_client == 0);
+
+		if (!freed) {
+			u32 h = dev->h_client;
+
+			mutex_unlock(&nv_rs_kms_lock);
+			freed = (kms_rm_free(h, 0, h) == 0U);
+			mutex_lock(&nv_rs_kms_lock);
+			if (!freed && (++dev->root_retries == 10U ||
+				       dev->root_retries % 100U == 0U))
+				pr_warn("nvidia_rs_modeset: RM root 0x%x free still failing after %u attempts\n",
+					h, dev->root_retries);
+		}
+		if (freed) {
 			dev->h_client = 0;
 			list_move_tail(&dev->link, freed_list);
 		} else if (force_free) {
@@ -3690,6 +3738,7 @@ static void kms_retry_pending_roots_locked(bool force_free, struct list_head *fr
 			list_del_init(&dev->link);
 		}
 	}
+	mutex_unlock(&nv_rs_kms_lock);
 }
 
 static void kms_drain_freed_roots(struct list_head *freed_list)
@@ -3707,19 +3756,41 @@ static void kms_root_retry_fn(struct work_struct *work)
 {
 	LIST_HEAD(freed_list);
 
+	struct nv_rs_kms_device *dev;
+	unsigned int delay_ms = 100;
+
 	(void)work;
+	kms_retry_pending_roots(false, &freed_list);
 	mutex_lock(&nv_rs_kms_lock);
-	kms_retry_pending_roots_locked(false, &freed_list);
+	list_for_each_entry(dev, &nv_rs_kms_pending_roots, link)
+		if (dev->root_retries >= 10U)
+			delay_ms = 1000;	/* back off: a wedged GSP is not helped by 10 Hz RPCs */
 	if (!list_empty(&nv_rs_kms_pending_roots) && nv_rs_kms_wq)
 		queue_delayed_work(nv_rs_kms_wq, &nv_rs_kms_root_retry_work,
-				   msecs_to_jiffies(100));
+				   msecs_to_jiffies(delay_ms));
 	mutex_unlock(&nv_rs_kms_lock);
 	kms_drain_freed_roots(&freed_list);
 }
 
+static int kms_abandon_device(struct nv_rs_kms_device *dev)
+{
+	if (!dev)
+		return -EINVAL;
+	mutex_lock(&nv_rs_kms_lock);
+	if (dev->refcount > 1U) {
+		/* A surviving client keeps its vblank/hotplug callbacks. */
+		mutex_unlock(&nv_rs_kms_lock);
+		return -EBUSY;
+	}
+	dev->retired = true;
+	mutex_unlock(&nv_rs_kms_lock);
+	kms_detach_callbacks(dev);
+	return 0;
+}
+
 static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 {
-	u32 i;
+	u32 i, h;
 	int ret = 0;
 
 	if (!dev)
@@ -3731,21 +3802,29 @@ static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 		mutex_unlock(&nv_rs_kms_lock);
 		return -EBUSY;
 	}
-	if (dev->h_client != 0) {
-		if (kms_rm_free(dev->h_client, 0, dev->h_client) == 0U)
+	h = dev->h_client;
+	if (h != 0) {
+		/* retired hides the session from joiners (kms_open_device returns -EBUSY for a
+		 * retired session with a live root) while the free RPC runs unlocked. */
+		dev->retired = true;
+		mutex_unlock(&nv_rs_kms_lock);
+		if (kms_rm_free(h, 0, h) == 0U) {
+			mutex_lock(&nv_rs_kms_lock);
 			dev->h_client = 0;
-		else
+		} else {
+			mutex_lock(&nv_rs_kms_lock);
 			ret = -EBUSY;
+		}
 	}
 	if (ret == 0) {
-		/* Hide the session from new openers only once its root is gone; a failed
-		 * free leaves live channels that a second root must not collide with. */
 		dev->retired = true;
 		dev->hw_channels_ready = false;
 		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 			dev->heads[i].hw_active = false;
 			dev->heads[i].hw_disable_pending = false;
 		}
+	} else {
+		dev->retired = false;	/* root still alive and usable: rejoin allowed */
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 	return ret;
@@ -4108,7 +4187,6 @@ int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
 	out_ops->free_memory             = kms_free_memory;
 	out_ops->commit_head             = kms_commit_head;
 	out_ops->quiesce_scanout         = kms_quiesce_scanout;
-	out_ops->detach_callbacks        = kms_detach_callbacks;
 	out_ops->enable_vblank           = kms_enable_vblank;
 	out_ops->disable_vblank          = kms_disable_vblank;
 	out_ops->get_crc32               = kms_get_crc32;
@@ -4121,6 +4199,7 @@ int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
 	out_ops->semsurf_cancel_waiter   = kms_semsurf_cancel_waiter;
 	out_ops->grant_permissions       = kms_grant_permissions;
 	out_ops->revoke_permissions      = kms_revoke_permissions;
+	out_ops->abandon_device          = kms_abandon_device;
 	out_ops->release_issuer_permissions = kms_release_issuer_permissions;
 	return 0;
 }
@@ -8416,9 +8495,15 @@ static void __exit nv_rs_modeset_exit(void)
 	}
 	misc_deregister(&nv_rs_modeset_misc);
 	cancel_delayed_work_sync(&nv_rs_kms_root_retry_work);
-	mutex_lock(&nv_rs_kms_lock);
-	kms_retry_pending_roots_locked(true, &freed_list);
-	mutex_unlock(&nv_rs_kms_lock);
+	/* Devices still listed were abandoned by DRM (leaked on purpose); nothing may call back
+	 * into this module text after unload. No concurrent users remain: nvidia-drm depends on us. */
+	{
+		struct nv_rs_kms_device *left;
+
+		list_for_each_entry(left, &nv_rs_kms_devices, link)
+			kms_detach_callbacks(left);
+	}
+	kms_retry_pending_roots(true, &freed_list);
 	kms_drain_freed_roots(&freed_list);
 	if (nv_rs_kms_wq) {
 		destroy_workqueue(nv_rs_kms_wq);

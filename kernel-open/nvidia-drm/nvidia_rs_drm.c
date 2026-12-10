@@ -3625,8 +3625,8 @@ static bool nv_rs_drm_quiesce_crtcs(struct nv_rs_drm_device *nv_dev)
 /* Leaking a device must also stop nvidia-modeset from calling back into it. */
 static void nv_rs_drm_leak_device(struct nv_rs_drm_device *nv_dev)
 {
-	if (nv_dev->kms_dev && nv_kms.detach_callbacks)
-		nv_kms.detach_callbacks(nv_dev->kms_dev);
+	if (nv_dev->kms_dev && nv_kms.abandon_device)
+		(void)nv_kms.abandon_device(nv_dev->kms_dev);
 }
 
 static void nv_rs_drm_teardown_run(bool force)

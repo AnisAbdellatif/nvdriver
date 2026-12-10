@@ -21,9 +21,51 @@ def body(src, name):
 
 
 class ModesetOwnership(unittest.TestCase):
-    def test_f5_retired_only_after_root_free(self):
+    def test_f5_failed_root_free_rejoins(self):
         b = body(M, "kms_quiesce_scanout")
-        self.assertLess(b.index("kms_rm_free(dev->h_client"), b.index("dev->retired = true"))
+        self.assertIn("dev->retired = false", b)
+        # The RM free RPC must not run under the global lock.
+        self.assertLess(b.index("mutex_unlock(&nv_rs_kms_lock);\n\t\tif (kms_rm_free(h"), b.index("kms_rm_free(h"))
+
+    def test_r2_abandon_refuses_shared_and_hides_session(self):
+        b = body(M, "kms_abandon_device")
+        self.assertIn("dev->refcount > 1U", b)
+        self.assertIn("-EBUSY", b)
+        self.assertIn("dev->retired = true", b)
+        self.assertIn("kms_detach_callbacks(dev)", b)
+        self.assertIn("kms_detach_callbacks(left)", M)  # module exit sweeps leaked devices
+
+    def test_r2_open_refuses_live_root_and_pending_root(self):
+        b = body(M, "kms_open_device")
+        self.assertIn("existing->h_client != 0", b)
+        self.assertIn("&nv_rs_kms_pending_roots", b)
+        self.assertEqual(b.count("return -EBUSY"), 2)
+
+    def test_r2_retry_rpc_outside_lock_with_cap(self):
+        b = body(M, "kms_retry_pending_roots")
+        self.assertLess(b.index("mutex_unlock(&nv_rs_kms_lock);"), b.index("kms_rm_free(h, 0, h)"))
+        self.assertIn("root_retries", b)
+
+    def test_r2_every_flip_has_an_iso_source(self):
+        b = body(M, "kms_hw_commit_head")
+        self.assertIn("rm_ctxdma_handle == 0", b[:b.index("Reserve Window pushbuffer")])
+
+    def test_r2_retained_entry_not_importable(self):
+        b = body(M, "kms_free_memory")
+        self.assertIn("entry->exported = false", b)
+
+    def test_r2_abi_op_appended_last(self):
+        tail = ABI[ABI.index("release_issuer_permissions"):]
+        self.assertIn("abandon_device", tail)
+        self.assertNotIn("detach_callbacks", ABI)
+
+    def test_r2_core_confirm_shared(self):
+        b = body(M, "kms_hw_commit_head")
+        self.assertEqual(b.count("kms_confirm_core_idle(dev, core_ctrl)"), 3)
+        self.assertNotIn("l0=0", M)
+
+    def test_r2_hdmi_packet_retry_capped(self):
+        self.assertIn("hdmi_pkt_tries < NVDISP_HDMI_PKT_MAX_TRIES", body(M, "kms_hw_commit_head"))
 
     def test_f4_surfaces_freed_after_root(self):
         close = body(M, "kms_close_device")
@@ -37,9 +79,9 @@ class ModesetOwnership(unittest.TestCase):
         self.assertIn("if (!kms_free_memory_entry(dev, entry))", b)
         self.assertIn("list_add_tail(&entry->link, &dev->mem_list)", b)
 
-    def test_f2_detach_callbacks_exported_and_shared(self):
-        self.assertIn("detach_callbacks", ABI)
-        self.assertIn("out_ops->detach_callbacks", M)
+    def test_f2_abandon_device_exported_and_shared(self):
+        self.assertIn("abandon_device", ABI)
+        self.assertIn("out_ops->abandon_device", M)
         self.assertIn("kms_detach_callbacks(dev);", body(M, "kms_close_device"))
 
     def test_f3_primary_addr_zero_rejected_before_hw(self):
@@ -50,7 +92,7 @@ class ModesetOwnership(unittest.TestCase):
     def test_f3_cursor_fast_path_waits_idle(self):
         b = body(M, "kms_hw_commit_head")
         i = b.index("Fast Core update for cursor")
-        self.assertIn("nvdisp_pb_wait_idle(core_ctrl, dev->core_put)", b[i:i + 3500])
+        self.assertIn("kms_confirm_core_idle(dev, core_ctrl)", b[i:i + 3500])
 
     def test_f6_min_frame_idle_programmed_once(self):
         # Stock (nvkms-evo3.c:1492) writes it once per raster programming.
@@ -70,7 +112,7 @@ class DrmOwnership(unittest.TestCase):
         self.assertIn("force || nv_dev->scanout_abandoned", body(D, "nv_rs_drm_teardown_run"))
 
     def test_f2_every_leak_arm_detaches_callbacks(self):
-        self.assertIn("nv_kms.detach_callbacks", body(D, "nv_rs_drm_leak_device"))
+        self.assertIn("nv_kms.abandon_device", body(D, "nv_rs_drm_leak_device"))
         self.assertIn("nv_rs_drm_leak_device(nv_dev)", body(D, "nv_rs_drm_teardown_run"))
         self.assertIn("nv_rs_drm_leak_device(found)", body(D, "nv_rs_drm_cb_gpu_remove"))
 
