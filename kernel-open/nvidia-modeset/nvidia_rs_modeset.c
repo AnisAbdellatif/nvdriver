@@ -375,6 +375,7 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NVDISP_HEAD_SET_USAGE_BOUNDS   0x0030U
 #define NVDISP_HEAD_SET_MIN_FRAME_IDLE 0x0218U
 #define NVDISP_HDMI_PKT_MAX_TRIES      3U
+#define NV_RS_KMS_OPEN_BUSY_TRIES      20U	/* x100 ms: bounded wait for a closing or pending session */
 #define NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET 0x00730288U /* ctrl0073specific.h, 580.178.04 */
 #define NVDISP_HEAD_SET_VP_POINT_IN    0x0048U
 #define NVDISP_HEAD_SET_VP_SIZE_IN     0x004cU
@@ -1433,29 +1434,39 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	 * one hardware display session instead of initializing duplicates. */
 	mutex_lock(&nv_rs_kms_open_lock);
 	mutex_lock(&nv_rs_kms_lock);
-	list_for_each_entry(existing, &nv_rs_kms_devices, link) {
-		if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
-		    !existing->retired) {
-			existing->refcount++;
-			mutex_unlock(&nv_rs_kms_lock);
-			mutex_unlock(&nv_rs_kms_open_lock);
-			*out_dev = existing;
-			return 0;
+	for (i = 0; ; i++) {
+		bool blocked = false;
+
+		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
+			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
+			    !existing->retired) {
+				existing->refcount++;
+				mutex_unlock(&nv_rs_kms_lock);
+				mutex_unlock(&nv_rs_kms_open_lock);
+				*out_dev = existing;
+				return 0;
+			}
+			/* A closing, quiescing or abandoned session whose RM root is still alive owns the
+			 * Core/Window channels: a second root would collide with them. */
+			if (existing->gpu_id == gpu_id && existing->h_client != 0)
+				blocked = true;
 		}
-		/* An abandoned or closing session whose RM root is still alive owns the Core/Window
-		 * channels: a second root would collide with them and then run with no channels. */
-		if (existing->gpu_id == gpu_id && existing->h_client != 0) {
+		list_for_each_entry(existing, &nv_rs_kms_pending_roots, link)
+			if (existing->gpu_id == gpu_id)
+				blocked = true;
+		if (!blocked)
+			break;
+		/* Closing and pending sessions resolve within a few RM RPCs: wait a bounded time
+		 * (kicking the root retry) before reporting busy. An abandoned one never resolves. */
+		if (i >= NV_RS_KMS_OPEN_BUSY_TRIES) {
 			mutex_unlock(&nv_rs_kms_lock);
 			mutex_unlock(&nv_rs_kms_open_lock);
 			return -EBUSY;
 		}
-	}
-	list_for_each_entry(existing, &nv_rs_kms_pending_roots, link) {
-		if (existing->gpu_id == gpu_id) {
-			mutex_unlock(&nv_rs_kms_lock);
-			mutex_unlock(&nv_rs_kms_open_lock);
-			return -EBUSY;
-		}
+		mutex_unlock(&nv_rs_kms_lock);
+		flush_delayed_work(&nv_rs_kms_root_retry_work);
+		msleep(100);
+		mutex_lock(&nv_rs_kms_lock);
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 
@@ -1683,8 +1694,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		mutex_unlock(&nv_rs_kms_lock);
 		return;
 	}
+	/* CLOSING: stay listed and retired until the root free outcome is known, so a concurrent
+	 * kms_open_device() sees the live root (wait, then -EBUSY) instead of building a second one. */
 	dev->refcount = 0;
-	list_del_init(&dev->link);
+	dev->retired = true;
 	mutex_unlock(&nv_rs_kms_lock);
 
 	kms_detach_callbacks(dev);
@@ -1702,11 +1715,14 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					    dev->h_client);
 	}
 	if (dev->h_client == 0) {
+		mutex_lock(&nv_rs_kms_lock);
+		list_del_init(&dev->link);
+		mutex_unlock(&nv_rs_kms_lock);
 		kms_release_dev_backing(dev);
 		kfree(dev);
 	} else {
 		mutex_lock(&nv_rs_kms_lock);
-		list_add_tail(&dev->link, &nv_rs_kms_pending_roots);
+		list_move_tail(&dev->link, &nv_rs_kms_pending_roots);
 		if (nv_rs_kms_wq)
 			queue_delayed_work(nv_rs_kms_wq, &nv_rs_kms_root_retry_work,
 					   msecs_to_jiffies(100));
@@ -3823,9 +3839,9 @@ static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 			dev->heads[i].hw_active = false;
 			dev->heads[i].hw_disable_pending = false;
 		}
-	} else {
-		dev->retired = false;	/* root still alive and usable: rejoin allowed */
 	}
+	/* On a failed free the root may be partly torn down: stay retired (no rejoin) and let
+	 * DRM retry the free or abandon the session. */
 	mutex_unlock(&nv_rs_kms_lock);
 	return ret;
 }

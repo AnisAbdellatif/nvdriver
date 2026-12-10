@@ -23,7 +23,7 @@ def body(src, name):
 class ModesetOwnership(unittest.TestCase):
     def test_f5_failed_root_free_rejoins(self):
         b = body(M, "kms_quiesce_scanout")
-        self.assertIn("dev->retired = false", b)
+        self.assertNotIn("dev->retired = false", b)  # failed free: no rejoin of a partly freed root
         # The RM free RPC must not run under the global lock.
         self.assertLess(b.index("mutex_unlock(&nv_rs_kms_lock);\n\t\tif (kms_rm_free(h"), b.index("kms_rm_free(h"))
 
@@ -39,7 +39,8 @@ class ModesetOwnership(unittest.TestCase):
         b = body(M, "kms_open_device")
         self.assertIn("existing->h_client != 0", b)
         self.assertIn("&nv_rs_kms_pending_roots", b)
-        self.assertEqual(b.count("return -EBUSY"), 2)
+        self.assertEqual(b.count("return -EBUSY"), 1)
+        self.assertIn("flush_delayed_work(&nv_rs_kms_root_retry_work)", b)  # bounded wait first
 
     def test_r2_retry_rpc_outside_lock_with_cap(self):
         b = body(M, "kms_retry_pending_roots")
@@ -57,6 +58,7 @@ class ModesetOwnership(unittest.TestCase):
     def test_r2_abi_op_appended_last(self):
         tail = ABI[ABI.index("release_issuer_permissions"):]
         self.assertIn("abandon_device", tail)
+        self.assertIn("quiesce_scanout", tail)
         self.assertNotIn("detach_callbacks", ABI)
 
     def test_r2_core_confirm_shared(self):
@@ -73,6 +75,13 @@ class ModesetOwnership(unittest.TestCase):
         rel = body(M, "kms_release_dev_backing")
         self.assertIn("kms_free_memory_entry(dev, entry)", rel)
         self.assertIn("if (kms_rm_free(", body(M, "kms_free_memory_entry"))
+
+    def test_r3_closing_session_stays_listed_until_root_outcome(self):
+        b = body(M, "kms_close_device")
+        pre = b[:b.index("kms_detach_callbacks(dev)")]
+        self.assertNotIn("list_del_init(&dev->link)", pre)
+        self.assertIn("dev->retired = true", pre)
+        self.assertIn("list_move_tail(&dev->link, &nv_rs_kms_pending_roots)", b)
 
     def test_f4_failed_handle_free_retains_entry(self):
         b = body(M, "kms_free_memory")
