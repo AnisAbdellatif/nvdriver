@@ -231,6 +231,8 @@ struct nv_rs_kms_ops {
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
 	int (*quiesce_scanout)(struct nv_rs_kms_device *dev);
+	/* Unregister IRQ callbacks and stop vblank works; keeps the RM root and backing. */
+	void (*detach_callbacks)(struct nv_rs_kms_device *dev);
 	int (*enable_vblank)(struct nv_rs_kms_device *dev, u32 head);
 	void (*disable_vblank)(struct nv_rs_kms_device *dev, u32 head);
 	int (*get_crc32)(struct nv_rs_kms_device *dev, u32 head,

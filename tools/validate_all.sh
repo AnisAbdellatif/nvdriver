@@ -61,6 +61,9 @@ for t in device_software software_manager timeout_runtime pf_software dma_bridge
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py
+step test_modeset_drm_exit_order python3 tests/modeset/test_drm_exit_order.py
+step test_modeset_ownership python3 tests/modeset/test_modeset_ownership.py
+step test_modeset_c67d_bounds python3 tests/vm/test_modeset_c67d_bounds.py
 step test_replay_uvm_status python3 tests/offline/test_replay_uvm_status.py
 step test_kernel_archive python3 tests/kernel-module-gate/test_kernel_archive.py
 step test_first_open_verdict python3 tests/first-open-verdict/test_runner.py

@@ -1530,26 +1530,30 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	return 0;
 }
 
-static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
+/* Returns false (entry retained, backing untouched) when an RM handle free fails: the
+ * ContextDMA may still be bound, so the surface must not be released. */
+static bool kms_free_memory_entry(struct nv_rs_kms_device *dev,
 				  struct nv_rs_kms_mem_entry *entry)
 {
 	u32 i;
 
 	if (!entry)
-		return;
+		return true;
 	if (entry->mem.is_vidmem) {
 		if (entry->mem.kmap_addr) {
 			iounmap((void __iomem __force *)entry->mem.kmap_addr);
 			entry->mem.kmap_addr = NULL;
 		}
 		if (dev && entry->mem.rm_ctxdma_handle && dev->h_client) {
-			kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
-				    entry->mem.rm_ctxdma_handle);
+			if (kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
+					entry->mem.rm_ctxdma_handle) != 0U)
+				return false;
 			entry->mem.rm_ctxdma_handle = 0;
 		}
 		if (dev && entry->mem.rm_mem_handle && dev->h_client) {
-			kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
-				    entry->mem.rm_mem_handle);
+			if (kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
+					entry->mem.rm_mem_handle) != 0U)
+				return false;
 			entry->mem.rm_mem_handle = 0;
 		}
 		if (dev && entry->mem.vram_token) {
@@ -1557,20 +1561,22 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 			entry->mem.vram_token = 0;
 		}
 		kfree(entry);
-		return;
+		return true;
 	}
 	if (entry->mem.kmap_addr) {
 		vunmap(entry->mem.kmap_addr);
 		entry->mem.kmap_addr = NULL;
 	}
 	if (dev && entry->mem.rm_ctxdma_handle && dev->h_client) {
-		kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
-			    entry->mem.rm_ctxdma_handle);
+		if (kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
+				entry->mem.rm_ctxdma_handle) != 0U)
+			return false;
 		entry->mem.rm_ctxdma_handle = 0;
 	}
 	if (dev && entry->mem.rm_mem_handle && dev->h_client) {
-		kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
-			    entry->mem.rm_mem_handle);
+		if (kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
+				entry->mem.rm_mem_handle) != 0U)
+			return false;
 		entry->mem.rm_mem_handle = 0;
 	}
 	if (entry->mem.pages) {
@@ -1582,11 +1588,22 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		entry->mem.pages = NULL;
 	}
 	kfree(entry);
+	return true;
 }
 
 static void kms_release_dev_backing(struct nv_rs_kms_device *dev)
 {
+	struct nv_rs_kms_mem_entry *entry, *tmp;
 	int i;
+
+	/* Scanout surfaces outlive the RM root: their ContextDMAs may be bound to live
+	 * channels until the root is freed, so they are released only here. */
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
+		list_del(&entry->link);
+		kms_free_memory_entry(dev, entry);
+	}
+	mutex_unlock(&nv_rs_kms_lock);
 
 	dev->identity_lut_ready = false;
 	dev->identity_lut_ctxdma = 0;
@@ -1610,24 +1627,15 @@ static void kms_release_dev_backing(struct nv_rs_kms_device *dev)
 	}
 }
 
-static void kms_close_device(struct nv_rs_kms_device *dev)
+/* Unregister the IRQ trampolines and stop the vblank works so nothing can call back into
+ * this module once the device is leaked or closed. Keeps the RM root and all backing.
+ * Idempotent. */
+static void kms_detach_callbacks(struct nv_rs_kms_device *dev)
 {
-	struct nv_rs_kms_mem_entry *entry, *tmp;
-	int i;
+	u32 i;
 
 	if (!dev)
 		return;
-
-	mutex_lock(&nv_rs_kms_lock);
-	if (dev->refcount > 1) {
-		dev->refcount--;
-		mutex_unlock(&nv_rs_kms_lock);
-		return;
-	}
-	dev->refcount = 0;
-	list_del_init(&dev->link);
-	mutex_unlock(&nv_rs_kms_lock);
-
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		atomic_set(&dev->heads[i].vblank_enabled, 0);
 		if (dev->heads[i].vblank_irq_slot >= 0) {
@@ -1644,12 +1652,25 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
 	kms_cancel_vblank_waiters(dev, NULL, 0, true);
 
+}
+
+static void kms_close_device(struct nv_rs_kms_device *dev)
+{
+
+	if (!dev)
+		return;
+
 	mutex_lock(&nv_rs_kms_lock);
-	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
-		list_del(&entry->link);
-		kms_free_memory_entry(dev, entry);
+	if (dev->refcount > 1) {
+		dev->refcount--;
+		mutex_unlock(&nv_rs_kms_lock);
+		return;
 	}
+	dev->refcount = 0;
+	list_del_init(&dev->link);
 	mutex_unlock(&nv_rs_kms_lock);
+
+	kms_detach_callbacks(dev);
 
 	if (dev->disp_bar0) {
 		iounmap(dev->disp_bar0);
@@ -2442,7 +2463,13 @@ static void kms_free_memory(struct nv_rs_kms_device *dev,
 	}
 	list_del(&entry->link);
 	mutex_unlock(&nv_rs_kms_lock);
-	kms_free_memory_entry(dev, entry);
+	if (!kms_free_memory_entry(dev, entry)) {
+		/* Retain until the root is gone; kms_release_dev_backing() frees it then. */
+		pr_warn_ratelimited("nvidia_rs_modeset: RM handle free failed; retaining surface until device teardown\n");
+		mutex_lock(&nv_rs_kms_lock);
+		list_add_tail(&entry->link, &dev->mem_list);
+		mutex_unlock(&nv_rs_kms_lock);
+	}
 }
 
 /* ---- NvDisplay Core / Window / CursorImm hardware pushbuffer commit (REA 580.178.04) ---- */
@@ -3209,6 +3236,17 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		    (commit->primary_mem || commit->primary_dma_addr != 0) &&
 		    commit->fb_width > 0 && commit->fb_height > 0;
 
+	/* A Blackwell C9/CA VALID=1 surface descriptor must never point at DMA 0x0: refuse the
+	 * commit before any Core/Window state changes instead of silently skipping the flip. */
+	if (will_flip && dev->caps.window_channel_class >= 0xc97eU) {
+		bool v = commit->primary_mem && commit->primary_mem->is_vidmem != 0;
+		u64 a = v ? (commit->primary_mem->vram_offset + commit->fb_offset)
+			  : (commit->primary_dma_addr + commit->fb_offset);
+
+		if (a == 0ULL)
+			return -EINVAL;
+	}
+
 	/* Reserve Window pushbuffer space up front so Core modeset/cursor submission is never
 	 * split from a Window flip that times out with -EBUSY. */
 	if (will_flip &&
@@ -3483,6 +3521,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_UPDATE, 1U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+		/* The caller releases the previous cursor fb on success: confirm the Core
+		 * has consumed the UPDATE first. A retry resubmits the identical state. */
+		if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put))
+			return -ETIMEDOUT;
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
 	}
@@ -3504,9 +3546,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		u64 addr = is_vid ? (commit->primary_mem->vram_offset + commit->fb_offset)
 				  : (commit->primary_dma_addr + commit->fb_offset);
 
-		/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0. */
-		if (dev->caps.window_channel_class >= 0xc97eU && addr == 0ULL)
-			goto out_cursor_imm;
+		/* Rejected up front (addr == 0 on C9/CA). */
 
 		if (is_bl) {
 			u32 log2_gobs = 4U;
@@ -3602,7 +3642,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */
-out_cursor_imm:
 	if (commit->cursor_mem && dev->cursor_ready[head] &&
 	    dev->caps.cursor_channel_class != 0) {
 		void __iomem *cur_ctrl = dev->disp_bar0 + 0x58000U +
@@ -3701,7 +3740,6 @@ static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 		mutex_unlock(&nv_rs_kms_lock);
 		return -EBUSY;
 	}
-	dev->retired = true;
 	if (dev->h_client != 0) {
 		if (kms_rm_free(dev->h_client, 0, dev->h_client) == 0U)
 			dev->h_client = 0;
@@ -3709,6 +3747,9 @@ static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 			ret = -EBUSY;
 	}
 	if (ret == 0) {
+		/* Hide the session from new openers only once its root is gone; a failed
+		 * free leaves live channels that a second root must not collide with. */
+		dev->retired = true;
 		dev->hw_channels_ready = false;
 		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 			dev->heads[i].hw_active = false;
@@ -4076,6 +4117,7 @@ int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
 	out_ops->free_memory             = kms_free_memory;
 	out_ops->commit_head             = kms_commit_head;
 	out_ops->quiesce_scanout         = kms_quiesce_scanout;
+	out_ops->detach_callbacks        = kms_detach_callbacks;
 	out_ops->enable_vblank           = kms_enable_vblank;
 	out_ops->disable_vblank          = kms_disable_vblank;
 	out_ops->get_crc32               = kms_get_crc32;

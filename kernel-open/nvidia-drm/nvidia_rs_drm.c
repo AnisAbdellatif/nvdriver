@@ -436,6 +436,8 @@ struct nv_rs_drm_device {
 	u32 num_connectors;
 	bool mode_config_inited;
 	bool removing;
+	/* RM root freed without confirmed head idle: every fb pin is kept for good. */
+	bool scanout_abandoned;
 	struct list_head teardown_link;
 	u64 modifiers[8];
 	struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
@@ -2619,6 +2621,11 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 	     crtc_state->adjusted_mode.vdisplay == 0 ||
 	     crtc_state->adjusted_mode.clock == 0))
 		return -EINVAL;
+	/* An active head without a primary plane would drop the previous scanout fb without
+	 * any Window detach: the old surface could be freed while still being fetched. */
+	if (crtc_state->active && crtc->primary &&
+	    !(crtc_state->plane_mask & drm_plane_mask(crtc->primary)))
+		return -EINVAL;
 	return 0;
 }
 
@@ -3546,6 +3553,10 @@ static bool nv_rs_drm_quiesce_crtcs(struct nv_rs_drm_device *nv_dev)
 	bool need_force_quiesce = false;
 	u32 i;
 
+	/* With the root gone commit_head() reports success without touching hardware, which
+	 * must never be read as confirmation that the heads stopped scanning. */
+	if (nv_dev->scanout_abandoned)
+		return false;
 	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
 		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
 		bool need_quiesce;
@@ -3597,14 +3608,11 @@ static bool nv_rs_drm_quiesce_crtcs(struct nv_rs_drm_device *nv_dev)
 			usleep_range(5000, 10000);
 		}
 		if (!need_force_quiesce) {
-			for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
-				struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
-
-				mutex_lock(&nv_crtc->pending_lock);
-				nv_rs_crtc_clear_inflight_locked(nv_crtc);
-				nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);
-				mutex_unlock(&nv_crtc->pending_lock);
-			}
+			/* Freeing the RM root releases the channels but does not prove the heads
+			 * stopped fetching (they keep their last armed surface). Keep every pin
+			 * and give up on this device instead of freeing scanout memory. */
+			nv_dev->scanout_abandoned = true;
+			need_force_quiesce = true;
 		}
 	}
 	if (need_force_quiesce)
@@ -3614,6 +3622,13 @@ static bool nv_rs_drm_quiesce_crtcs(struct nv_rs_drm_device *nv_dev)
 
 /* Retry deferred teardowns. With force (module exit) a device that still
  * cannot be quiesced is leaked rather than freed under live scanout. */
+/* Leaking a device must also stop nvidia-modeset from calling back into it. */
+static void nv_rs_drm_leak_device(struct nv_rs_drm_device *nv_dev)
+{
+	if (nv_dev->kms_dev && nv_kms.detach_callbacks)
+		nv_kms.detach_callbacks(nv_dev->kms_dev);
+}
+
 static void nv_rs_drm_teardown_run(bool force)
 {
 	struct nv_rs_drm_device *nv_dev, *tmp;
@@ -3623,9 +3638,10 @@ static void nv_rs_drm_teardown_run(bool force)
 		if (nv_rs_drm_quiesce_crtcs(nv_dev)) {
 			list_del_init(&nv_dev->teardown_link);
 			drm_dev_put(nv_dev->dev); /* may run nv_rs_drm_release() */
-		} else if (force) {
+		} else if (force || nv_dev->scanout_abandoned) {
 			pr_err("nvidia_rs_drm: leaking drm device for gpu_id=0x%x: scanout never quiesced\n",
 			       nv_dev->gpu_id);
+			nv_rs_drm_leak_device(nv_dev);
 			list_del_init(&nv_dev->teardown_link);
 		}
 	}
@@ -3744,6 +3760,7 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 			 * free under possibly-live scanout is not. */
 			pr_err("nvidia_rs_drm: leaking drm device for gpu_id=0x%x: scanout not quiesced before GPU removal\n",
 			       found->gpu_id);
+			nv_rs_drm_leak_device(found);
 		}
 		return;
 	}
