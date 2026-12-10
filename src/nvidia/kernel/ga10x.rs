@@ -1470,21 +1470,25 @@ impl Ga10xGpu {
                 Err((e, published)) => (None, 0, e, published),
             };
         let decision = boot_class_list_probe(0, None, self.transport_running()).map(|_| found);
+        // sent but unanswered with the transport still running: the late reply is unskippable and would stop the
+        // transport after publication, so the probe is inconclusive and bring-up fails
+        let abort_unanswered = decision.is_ok() && published && e != 0;
         ga10x_gsp::note(
             self.pci,
-            b"class list: GSP-RM lists the PMU class (0 no, 1 yes, 2 unknown: GSP-RM's list is used, 3 transport stopped: bring-up fails), status, errno, published\0",
-            decision.map_or(3, |f| f.map_or(2, u64::from)),
+            b"class list: GSP-RM lists the PMU class (0 no, 1 yes, 2 unknown: GSP-RM's list is used, 3 transport stopped: bring-up fails, 4 request sent but unanswered: bring-up fails), status, errno, published\0",
+            if abort_unanswered {
+                4
+            } else {
+                decision.map_or(3, |f| f.map_or(2, u64::from))
+            },
             u64::from(st),
             e as u64,
             u64::from(published),
         );
-        let decision = decision.map_err(|_| if e != 0 { e } else { ENODEV })?;
-        // sent but unanswered with the transport still running: the late reply is unskippable and would stop the
-        // transport after publication, so the probe is inconclusive and bring-up fails
-        if published && e != 0 {
+        if abort_unanswered {
             return Err(e);
         }
-        Ok(decision)
+        decision.map_err(|_| if e != 0 { e } else { ENODEV })
     }
 
     /// Decides once per bring-up whether NV0080 GET_CLASSLIST(_V2) uses the 580.178.04 CPU-RM list: only where its
