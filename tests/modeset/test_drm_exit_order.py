@@ -68,12 +68,15 @@ class DrmTeardownRetention(unittest.TestCase):
         self.assertEqual(src.count("nv_rs_crtc_hold_inflight_locked(nv_crtc,"), 3)
         self.assertNotIn("inflight_primary_fb", src)
 
-    def test_gpu_remove_defers_instead_of_dropping_active_fbs(self):
+    def test_gpu_remove_leaks_instead_of_dropping_or_deferring_active_fbs(self):
         m = re.search(r"\nstatic void nv_rs_drm_cb_gpu_remove\(.*?\n\}", self.src, re.S)
         self.assertIsNotNone(m)
         body = m.group(0)
-        self.assertIn("nv_rs_drm_quiesce_or_defer(found)", body)
-        self.assertRegex(body, r"if \(done\)\s*drm_dev_put\(dev\)")
+        # PCI access is retired after this callback: no deferred HW retry, leak on failure.
+        self.assertIn("bool done = nv_rs_drm_quiesce_crtcs(found)", body)
+        self.assertNotIn("quiesce_or_defer", body)
+        self.assertRegex(body, r"if \(done\) \{\s*drm_dev_put\(dev\);")
+        self.assertIn("leaking drm device", body)
 
     def test_exit_drains_deferred_teardowns(self):
         body = function_body(self.src, "nv_rs_drm_exit") or ""

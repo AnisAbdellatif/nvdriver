@@ -1094,7 +1094,7 @@ static u32 kms_get_boot_displays(u32 h_client)
 }
 
 /* Populate 1029-entry NV_LUT_V2 identity ramps:
- *  - +0x0000 (16 KiB): FP16 (matches _nv000378kms) for Window ILUT (SEGMENTED)
+ *  - +0x0000 (16 KiB): FP16 (matches _nv000378kms) for Window ILUT (DIRECT10, no interpolation)
  *  - +0x4000 (16 KiB): 16-bit UNORM for Core OLUT (DIRECT10)
  */
 static void nvdisp_fill_identity_lut_v2(void *cpu_va)
@@ -3695,12 +3695,13 @@ static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 	if (!dev)
 		return 0;
 	mutex_lock(&nv_rs_kms_lock);
-	dev->retired = true;
 	if (dev->refcount > 1U) {
-		/* Preserve shared KMS session while surviving modeset clients hold refs. */
+		/* Preserve shared KMS session while surviving modeset clients hold refs;
+		 * stay open to new openers so they join it instead of building a second one. */
 		mutex_unlock(&nv_rs_kms_lock);
 		return -EBUSY;
 	}
+	dev->retired = true;
 	if (dev->h_client != 0) {
 		if (kms_rm_free(dev->h_client, 0, dev->h_client) == 0U)
 			dev->h_client = 0;
