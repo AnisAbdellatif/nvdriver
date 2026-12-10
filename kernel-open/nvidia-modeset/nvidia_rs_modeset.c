@@ -697,7 +697,8 @@ struct nv_rs_kms_device {
 	u32 h_client;
 	bool rm_open;
 	bool retired;	/* teardown started: never hand this session to a new opener */
-	u32 root_retries;	/* failed RM root frees while on the pending list */
+	u32 root_retries;	/* failed RM root frees / head shutdowns while on the pending list */
+	bool heads_pending;	/* closed, but a head is not yet confirmed off: retry before freeing */
 	bool rm_disp_ready;
 	bool hw_channels_ready;
 	bool has_physical_connectors;
@@ -1361,10 +1362,19 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 						dev->identity_lut_ready = true;
 					}
 				} else {
+					bool lut_freed = true;
+
 					if (lut_ctx_ok)
-						kms_rm_free(h_client, NV_KMS_H_DEVICE, NV_KMS_H_LUT_CTX);
+						lut_freed &= kms_rm_free(h_client, NV_KMS_H_DEVICE,
+									 NV_KMS_H_LUT_CTX) == 0U;
 					if (lut_mem_ok)
-						kms_rm_free(h_client, NV_KMS_H_DEVICE, NV_KMS_H_LUT_MEM);
+						lut_freed &= kms_rm_free(h_client, NV_KMS_H_DEVICE,
+									 NV_KMS_H_LUT_MEM) == 0U;
+					if (!lut_freed) {
+						/* Handle may still map this VRAM: keep it until the root dies. */
+						dev->identity_lut_vram_token = lut_va.token;
+						lut_core_bound = true;	/* suppress the VRAM free below */
+					}
 				}
 			}
 			if (!lut_core_bound && lut_va.token)
@@ -1771,10 +1781,17 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	kms_detach_callbacks(dev);
 
 	/* Heads must be confirmed off before the root, channels or backing go away. If one is
-	 * not, keep everything (retired, listed, like an abandoned session): freeing now could
-	 * leave scanout reading freed memory. */
+	 * not, keep everything and let the pending-root worker retry the shutdown: freeing now
+	 * could leave scanout reading freed memory. */
 	if (!kms_shutdown_heads(dev)) {
-		pr_warn_ratelimited("nvidia_rs_modeset: head still active on last close, keeping session\n");
+		pr_warn_ratelimited("nvidia_rs_modeset: head still active on last close, retrying\n");
+		mutex_lock(&nv_rs_kms_lock);
+		dev->heads_pending = true;
+		list_move_tail(&dev->link, &nv_rs_kms_pending_roots);
+		if (nv_rs_kms_wq)
+			queue_delayed_work(nv_rs_kms_wq, &nv_rs_kms_root_retry_work,
+					   msecs_to_jiffies(100));
+		mutex_unlock(&nv_rs_kms_lock);
 		return;
 	}
 
@@ -3820,19 +3837,35 @@ static void kms_retry_pending_roots(bool force_free, struct list_head *freed_lis
 
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry_safe(dev, tmp, &nv_rs_kms_pending_roots, link) {
-		bool freed = (dev->h_client == 0);
+		bool freed = (dev->h_client == 0 && !dev->heads_pending);
+		bool heads_ok = !dev->heads_pending;
 
-		if (!freed) {
+		if (!heads_ok) {
+			/* Both steps are RPCs: not under the lock. Heads first, then the root. */
+			mutex_unlock(&nv_rs_kms_lock);
+			heads_ok = kms_shutdown_heads(dev);
+			if (heads_ok && dev->disp_bar0) {
+				iounmap(dev->disp_bar0);
+				dev->disp_bar0 = NULL;
+			}
+			mutex_lock(&nv_rs_kms_lock);
+			if (heads_ok)
+				dev->heads_pending = false;
+		}
+		if (heads_ok && !freed) {
 			u32 h = dev->h_client;
 
-			mutex_unlock(&nv_rs_kms_lock);
-			freed = kms_free_root(h);
-			mutex_lock(&nv_rs_kms_lock);
-			if (!freed && (++dev->root_retries == 10U ||
-				       dev->root_retries % 100U == 0U))
-				pr_warn("nvidia_rs_modeset: RM root 0x%x free still failing after %u attempts\n",
-					h, dev->root_retries);
+			if (h != 0) {
+				mutex_unlock(&nv_rs_kms_lock);
+				freed = kms_free_root(h);
+				mutex_lock(&nv_rs_kms_lock);
+			} else {
+				freed = true;
+			}
 		}
+		if (!freed && (++dev->root_retries == 10U || dev->root_retries % 100U == 0U))
+			pr_warn("nvidia_rs_modeset: RM root 0x%x free/head shutdown still failing after %u attempts\n",
+				dev->h_client, dev->root_retries);
 		if (freed) {
 			dev->h_client = 0;
 			list_move_tail(&dev->link, freed_list);
@@ -5731,6 +5764,12 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 			nvdisp_pb_push1(&kms_dev->core_pb, &kms_dev->core_put,
 					NVDISP_CORE_UPDATE, 1U);
 			nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
+			if (!kms_confirm_core_idle(kms_dev, core_ctrl)) {
+				/* The Core may still fetch the cursor surface: keep the handle. */
+				mutex_unlock(&nv_rs_kms_lock);
+				kms_close_device(kms_dev);
+				return -ETIMEDOUT;
+			}
 			kms_dev->heads[req[2]].cursor_surface_handle = 0;
 			mutex_unlock(&nv_rs_kms_lock);
 			kms_close_device(kms_dev);

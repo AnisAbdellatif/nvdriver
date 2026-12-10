@@ -2505,15 +2505,18 @@ typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 #endif
 #endif
 
-static bool nv_rs_fb_has_scanout_source(const struct nv_rs_drm_fb *nv_fb)
+/* Same predicate as kms_hw_commit_head(): classes before C97E scan out through a ContextDMA
+ * (no foreign DMA-BUF address), C97E+ take a surface address. */
+static bool nv_rs_fb_has_scanout_source(const struct nv_rs_drm_fb *nv_fb, u32 window_class)
 {
 	const struct nv_rs_gem_object *g = nv_fb->nv_gem;
 
 	if (!g)
 		return false;
 	if (g->kind == NV_RS_GEM_DMABUF)
-		return g->import_sgt && g->import_sgt->nents == 1 && g->import_sgt->sgl;
-	return g->kms_mem != NULL;
+		return window_class >= 0xc97eU && g->import_sgt &&
+		       g->import_sgt->nents == 1 && g->import_sgt->sgl;
+	return g->kms_mem && (window_class >= 0xc97eU || g->kms_mem->rm_ctxdma_handle != 0);
 }
 
 static int nv_rs_plane_atomic_check(struct drm_plane *plane,
@@ -2530,7 +2533,8 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	 * skip Window programming and return 0 while DRM swapped the active fb
 	 * and released the pins on the surface still being scanned. */
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY &&
-	    !nv_rs_fb_has_scanout_source(to_nv_fb(new_state->fb)))
+	    !nv_rs_fb_has_scanout_source(to_nv_fb(new_state->fb),
+					 to_nv_drm_dev(plane->dev)->caps.window_channel_class))
 		return -EINVAL;
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
@@ -3581,7 +3585,7 @@ static bool nv_rs_drm_quiesce_crtcs(struct nv_rs_drm_device *nv_dev)
 			commit.enable = 0;
 			for (tries = 0; tries < 20; tries++) {
 				qrc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
-				if (qrc != -EBUSY)
+				if (qrc != -EBUSY && qrc != -ETIMEDOUT)
 					break;
 				usleep_range(5000, 10000);
 			}
@@ -3706,6 +3710,17 @@ static void nv_rs_drm_busy_retry_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_drm_busy_retry_work, nv_rs_drm_busy_retry_fn);
 static u32 nv_rs_drm_busy_tries;
 
+/* Queue under nv_rs_drm_reg_lock: exit sets nv_rs_drm_exiting under it and then cancels, so a
+ * probe racing the unload cannot queue work that would run in freed module text. */
+static void nv_rs_drm_queue_busy_retry(void)
+{
+	mutex_lock(&nv_rs_drm_reg_lock);
+	if (!nv_rs_drm_exiting)
+		mod_delayed_work(system_wq, &nv_rs_drm_busy_retry_work,
+				 msecs_to_jiffies(NV_RS_DRM_BUSY_RETRY_MS));
+	mutex_unlock(&nv_rs_drm_reg_lock);
+}
+
 static void nv_rs_drm_busy_retry_fn(struct work_struct *work)
 {
 	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
@@ -3729,15 +3744,13 @@ static void nv_rs_drm_busy_retry_fn(struct work_struct *work)
 			nv_rs_drm_busy_tries);
 		return;
 	}
-	schedule_delayed_work(&nv_rs_drm_busy_retry_work,
-			      msecs_to_jiffies(NV_RS_DRM_BUSY_RETRY_MS));
+	nv_rs_drm_queue_busy_retry();
 }
 
 static void nv_rs_drm_schedule_busy_retry(void)
 {
 	nv_rs_drm_busy_tries = 0;
-	mod_delayed_work(system_wq, &nv_rs_drm_busy_retry_work,
-			 msecs_to_jiffies(NV_RS_DRM_BUSY_RETRY_MS));
+	nv_rs_drm_queue_busy_retry();
 }
 
 static void nv_rs_drm_cb_gpu_probe(u32 gpu_id)

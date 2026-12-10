@@ -155,6 +155,29 @@ class ModesetOwnership(unittest.TestCase):
         self.assertIn("!kms_gpu_present(dev->gpu_id)", b)
         self.assertIn("list_del_init(&dev->link)", b[b.index("kms_gpu_present"):])
 
+    def test_r5_f1_failed_head_shutdown_is_retried(self):
+        c = body(M, "kms_close_device")
+        blk = c[c.index("!kms_shutdown_heads(dev)"):c.index("iounmap")]
+        self.assertIn("heads_pending = true", blk)
+        self.assertIn("&nv_rs_kms_pending_roots", blk)
+        self.assertIn("queue_delayed_work", blk)
+        r = body(M, "kms_retry_pending_roots")
+        self.assertIn("kms_shutdown_heads(dev)", r)
+        self.assertLess(r.index("kms_shutdown_heads(dev)"), r.index("kms_free_root(h)"))
+        self.assertLess(r.index("mutex_unlock(&nv_rs_kms_lock);\n\t\t\theads_ok"),
+                        r.index("kms_shutdown_heads(dev)"))  # RPC outside the lock
+
+    def test_r5_f8_cursor_disable_confirms_idle(self):
+        i = M.index("kms_hw_push_cursor_core(kms_dev, 0x2000U + req[2]")
+        blk = M[i:i + 900]
+        self.assertIn("kms_confirm_core_idle(kms_dev, core_ctrl)", blk)
+        self.assertLess(blk.index("kms_confirm_core_idle"), blk.index("cursor_surface_handle = 0"))
+
+    def test_r5_f9_lut_unwind_keeps_vram_on_failed_free(self):
+        i = M.index("bool lut_freed = true;")
+        blk = M[i:i + 900]
+        self.assertIn("identity_lut_vram_token = lut_va.token", blk)
+
 
 class DrmOwnership(unittest.TestCase):
     def test_f1_abandoned_root_free_keeps_pins(self):
@@ -180,6 +203,20 @@ class DrmOwnership(unittest.TestCase):
         e = body(D, "nv_rs_drm_exit")
         self.assertLess(e.index("nv_rs_drm_exiting = true"),
                         e.index("cancel_delayed_work_sync(&nv_rs_drm_busy_retry_work)"))
+
+    def test_r5_f3_busy_retry_queued_only_before_exit(self):
+        q = body(D, "nv_rs_drm_queue_busy_retry")
+        self.assertIn("mutex_lock(&nv_rs_drm_reg_lock)", q)
+        self.assertLess(q.index("nv_rs_drm_exiting"), q.index("mod_delayed_work"))
+        self.assertNotIn("schedule_delayed_work(&nv_rs_drm_busy_retry_work", D)
+
+    def test_r5_f4_atomic_check_matches_commit_predicate(self):
+        b = body(D, "nv_rs_fb_has_scanout_source")
+        self.assertIn("window_class >= 0xc97eU", b)
+        self.assertIn("rm_ctxdma_handle", b)
+
+    def test_r5_f2_quiesce_retries_core_timeout(self):
+        self.assertIn("qrc != -EBUSY && qrc != -ETIMEDOUT", body(D, "nv_rs_drm_quiesce_crtcs"))
 
     def test_f3_active_crtc_requires_primary(self):
         self.assertIn("drm_plane_mask(crtc->primary)", body(D, "nv_rs_crtc_atomic_check"))
