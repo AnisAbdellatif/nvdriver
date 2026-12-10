@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
+MODESET = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 
 def function_body(src, name):
@@ -68,17 +69,76 @@ class DrmTeardownRetention(unittest.TestCase):
         self.assertEqual(src.count("nv_rs_crtc_hold_inflight_locked(nv_crtc,"), 3)
         self.assertNotIn("inflight_primary_fb", src)
 
-    def test_gpu_remove_defers_instead_of_dropping_active_fbs(self):
+    def test_gpu_remove_never_defers_hw_retry_after_pci_removal(self):
+        # PCI access is retired as soon as the remove callback returns, so a failed
+        # quiesce must keep the device and its fb pins (leak) rather than queue a
+        # retry worker that would touch display MMIO on a dead BAR.
         m = re.search(r"\nstatic void nv_rs_drm_cb_gpu_remove\(.*?\n\}", self.src, re.S)
         self.assertIsNotNone(m)
         body = m.group(0)
-        self.assertIn("nv_rs_drm_quiesce_or_defer(found)", body)
-        self.assertRegex(body, r"if \(done\)\s*drm_dev_put\(dev\)")
+        self.assertNotIn("nv_rs_drm_quiesce_or_defer", body)
+        self.assertIn("nv_rs_drm_quiesce_crtcs(found)", body)
+        # the list-ownership reference is dropped only when quiesce succeeded
+        self.assertRegex(body, r"if \(done\) \{\s*drm_dev_put\(dev\);[^}]*\} else \{[^}]*pr_err")
+
+    def test_inflight_nodes_reserved_before_kickoff(self):
+        src = self.src
+        # hold_inflight no longer allocates (no leak-on-ENOMEM path) and takes a spare.
+        hold = re.search(r"\nstatic void nv_rs_crtc_hold_inflight_locked\(.*?\n\}", src, re.S)
+        self.assertIsNotNone(hold)
+        self.assertNotIn("kzalloc", hold.group(0))
+        self.assertNotIn("pinning fb permanently", src)
+        # every commit_head caller that can pin reserves first and only submits when it did.
+        for fn in ("nv_rs_crtc_flip_retry_fn", "nv_rs_crtc_atomic_flush"):
+            body = re.search(rf"\nstatic void {fn}\(.*?\n\}}", src, re.S).group(0)
+            reserve = body.find("nv_rs_inflight_reserve(")
+            commit = body.find("nv_kms.commit_head(")
+            self.assertNotEqual(reserve, -1, fn)
+            self.assertLess(reserve, commit, f"{fn}: reserve must precede kickoff")
+            self.assertIn("nv_rs_inflight_unreserve(", body, fn)
+
+    def test_every_post_reservation_failure_pins_not_only_etimedout(self):
+        # A Core completion wait fails with -EBUSY AFTER the cursor was submitted.
+        for fn in ("nv_rs_crtc_flip_retry_fn", "nv_rs_crtc_atomic_flush"):
+            body = re.search(rf"\nstatic void {fn}\(.*?\n\}}", self.src, re.S).group(0)
+            self.assertNotRegex(
+                body, r"if \(rc == -ETIMEDOUT\) \{\s*nv_rs_crtc_hold_inflight_locked", fn)
+            self.assertRegex(body, r"if \(reserved\) \{\s*nv_rs_crtc_hold_inflight_locked", fn)
+
+    def test_primary_without_scanout_source_rejected_in_atomic_check(self):
+        src = self.src
+        self.assertIn("static bool nv_rs_fb_has_scanout_source(", src)
+        chk = re.search(r"\nstatic int nv_rs_plane_atomic_check\(.*?\n\}", src, re.S).group(0)
+        self.assertRegex(chk, r"DRM_PLANE_TYPE_PRIMARY &&\s*!nv_rs_fb_has_scanout_source\(")
+        tail = chk[chk.index("nv_rs_fb_has_scanout_source("):]
+        self.assertIn("return -EINVAL", tail)
+
 
     def test_exit_drains_deferred_teardowns(self):
         body = function_body(self.src, "nv_rs_drm_exit") or ""
         self.assertIn("cancel_delayed_work_sync(&nv_rs_drm_teardown_work)", body)
         self.assertIn("nv_rs_drm_teardown_run(true)", body)
+
+
+class KmsSessionRetirement(unittest.TestCase):
+    """A session retained after a failed quiesce must not be handed to a new opener."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.src = MODESET.read_text()
+
+    def test_open_skips_retired_sessions(self):
+        m = re.search(r"\nstatic int kms_open_device\(.*?\n\}", self.src, re.S)
+        self.assertIsNotNone(m)
+        self.assertRegex(m.group(0), r"existing->refcount > 0 &&\s*!existing->retired")
+
+    def test_quiesce_marks_session_retired_under_lock(self):
+        m = re.search(r"\nstatic int kms_quiesce_scanout\(.*?\n\}", self.src, re.S)
+        self.assertIsNotNone(m)
+        self.assertRegex(m.group(0), r"mutex_lock\(&nv_rs_kms_lock\);\s*dev->retired = true;")
+
+    def test_retired_is_a_device_field(self):
+        self.assertRegex(self.src, r"bool retired;")
 
 
 if __name__ == "__main__":
