@@ -19,12 +19,17 @@ int main(int argc, char **argv)
 	uint32_t last[WINS][2];
 	volatile uint32_t *bar;
 	long secs, w;
+	char *end;
 	int fd;
 
 	if (argc < 3)
 		return 2;
 	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource0", argv[1]);
-	secs = atol(argv[2]);
+	secs = strtol(argv[2], &end, 10);
+	if (*argv[2] == '\0' || *end || secs <= 0 || secs > 86400) {
+		fprintf(stderr, "bad duration: %s\n", argv[2]);
+		return 2;
+	}
 	fd = open(path, O_RDONLY | O_SYNC);
 	if (fd < 0) { perror(path); return 1; }
 	bar = mmap(NULL, 0x700000, PROT_READ, MAP_SHARED, fd, 0);
@@ -41,13 +46,15 @@ int main(int argc, char **argv)
 			uint32_t put = bar[(WIN_BASE + w * 0x1000) / 4], get = bar[(WIN_BASE + w * 0x1000 + 4) / 4];
 
 			if (put != last[w][0] || get != last[w][1]) {
+				/* stamp right after the read, not with the loop's earlier time, which a flush stall makes stale */
+				clock_gettime(CLOCK_MONOTONIC, &t);
 				last[w][0] = put; last[w][1] = get;
 				printf("%lld %ld %08x %08x\n",
 				       (long long)t.tv_sec * 1000000000LL + t.tv_nsec, w, put, get);
-				fflush(stdout);
+				if (fflush(stdout))
+					return 1;
 			}
 		}
 	}
-	fflush(stdout);
-	return 0;
+	return fflush(stdout) ? 1 : 0;
 }
