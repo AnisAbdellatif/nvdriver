@@ -820,6 +820,15 @@ static u32 kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 	return cmd.status;
 }
 
+/* NV_ERR_INVALID_CLIENT: the root no longer exists (already freed), so retrying cannot succeed. */
+#define NV_RS_KMS_ERR_INVALID_CLIENT 0x23U
+static bool kms_free_root(u32 h)
+{
+	u32 st = kms_rm_free(h, 0, h);
+
+	return st == 0U || st == NV_RS_KMS_ERR_INVALID_CLIENT;
+}
+
 static u32 kms_rm_dup(u32 h_client, u32 h_parent, u32 h_object,
 		      u32 h_client_src, u32 h_object_src, u32 flags)
 {
@@ -1687,6 +1696,44 @@ static void kms_detach_callbacks(struct nv_rs_kms_device *dev)
 
 }
 
+/* Stock nvFreeDevEvo() disables every active head and waits for idle before it frees the
+ * channels, surfaces and root (nvFreeCoreChannelEvo asserts no active dpys). Same order here:
+ * true only when no head can still scan out of memory that the caller is about to free. */
+static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
+			      const struct nv_rs_kms_head_commit *commit);
+
+static bool kms_shutdown_heads(struct nv_rs_kms_device *dev)
+{
+	struct nv_rs_kms_head_commit off;
+	u32 i, tries;
+	bool all_idle = true;
+
+	if (!dev->disp_bar0)
+		return true;
+	for (i = 0; i < dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+		struct nv_rs_kms_head_state *hs = &dev->heads[i];
+		int ret = 0;
+
+		if (!hs->hw_active && !hs->hw_disable_pending)
+			continue;
+		memset(&off, 0, sizeof(off));
+		off.head = i;
+		for (tries = 0; tries < 20U; tries++) {
+			mutex_lock(&nv_rs_kms_lock);
+			ret = kms_hw_commit_head(dev, &off);
+			if (ret == 0)
+				hs->active = 0;
+			mutex_unlock(&nv_rs_kms_lock);
+			if (ret != -EBUSY)
+				break;
+			msleep(10);
+		}
+		if (ret != 0)
+			all_idle = false;
+	}
+	return all_idle;
+}
+
 static void kms_close_device(struct nv_rs_kms_device *dev)
 {
 
@@ -1707,13 +1754,21 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 
 	kms_detach_callbacks(dev);
 
+	/* Heads must be confirmed off before the root, channels or backing go away. If one is
+	 * not, keep everything (retired, listed, like an abandoned session): freeing now could
+	 * leave scanout reading freed memory. */
+	if (!kms_shutdown_heads(dev)) {
+		pr_warn_ratelimited("nvidia_rs_modeset: head still active on last close, keeping session\n");
+		return;
+	}
+
 	if (dev->disp_bar0) {
 		iounmap(dev->disp_bar0);
 		dev->disp_bar0 = NULL;
 	}
 
 	if (dev->h_client != 0) {
-		if (kms_rm_free(dev->h_client, 0, dev->h_client) == 0U)
+		if (kms_free_root(dev->h_client))
 			dev->h_client = 0;
 		else
 			pr_warn_ratelimited("nvidia_rs_modeset: failed to free RM root 0x%x on close\n",
@@ -3740,7 +3795,7 @@ static void kms_retry_pending_roots(bool force_free, struct list_head *freed_lis
 			u32 h = dev->h_client;
 
 			mutex_unlock(&nv_rs_kms_lock);
-			freed = (kms_rm_free(h, 0, h) == 0U);
+			freed = kms_free_root(h);
 			mutex_lock(&nv_rs_kms_lock);
 			if (!freed && (++dev->root_retries == 10U ||
 				       dev->root_retries % 100U == 0U))
@@ -3829,7 +3884,7 @@ static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 		 * retired session with a live root) while the free RPC runs unlocked. */
 		dev->retired = true;
 		mutex_unlock(&nv_rs_kms_lock);
-		if (kms_rm_free(h, 0, h) == 0U) {
+		if (kms_free_root(h)) {
 			mutex_lock(&nv_rs_kms_lock);
 			dev->h_client = 0;
 		} else {
@@ -4119,11 +4174,12 @@ static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 	return false;
 }
 
-static struct nv_rs_kms_device *kms_open_for_rm_device(u32 rm_device_id)
+static struct nv_rs_kms_device *kms_open_for_rm_device(u32 rm_device_id, int *err)
 {
 	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
 	u32 count;
 	u32 gpu_id = 0;
+	int rc;
 	struct nv_rs_kms_device *dev = NULL;
 
 	count = kms_enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
@@ -4132,8 +4188,11 @@ static struct nv_rs_kms_device *kms_open_for_rm_device(u32 rm_device_id)
 	else if (!virtual_display)
 		return NULL;
 
-	if (kms_open_device(gpu_id, &dev) != 0)
+	rc = kms_open_device(gpu_id, &dev);
+	if (rc != 0) {
+		*err = rc;
 		return NULL;
+	}
 	return dev;
 }
 
@@ -4615,6 +4674,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	struct nv_rs_kms_device_slot *slot = NULL;
 	struct nv_rs_kms_device *kms_dev = NULL;
 	struct nv_rs_kms_connector_info *conns = NULL;
+	int open_err = 0;
 	u32 num_conns = 0;
 	bool conns_valid = false;
 	u32 num_heads = 0;
@@ -4641,7 +4701,13 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	if (!conns)
 		return -ENOMEM;
 
-	kms_dev = kms_open_for_rm_device(req.rm_device_id);
+	kms_dev = kms_open_for_rm_device(req.rm_device_id, &open_err);
+	/* Headless GPUs legitimately yield no device; -EBUSY means a previous session still owns the
+	 * display root, which must not be reported as a display-less GPU. */
+	if (!kms_dev && open_err == -EBUSY) {
+		kfree(conns);
+		return -EBUSY;
+	}
 	if (kms_dev) {
 		if (kms_query_connectors(kms_dev, conns, NV_RS_KMS_MAX_CONNECTORS,
 					 &num_conns) == 0)

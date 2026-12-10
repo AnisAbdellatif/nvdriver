@@ -29,7 +29,7 @@ static void nvdisp_pb_push1(u32 *pb, u32 *put, u32 method, u32 word) {
 
 
 def function(source, prefix):
-    start = source.index(prefix)
+    start = source.rindex(prefix)  # last: skip forward declarations
     return source[start:source.index("\n}", start) + 2]
 
 

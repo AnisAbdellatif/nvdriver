@@ -25,7 +25,7 @@ class ModesetOwnership(unittest.TestCase):
         b = body(M, "kms_quiesce_scanout")
         self.assertNotIn("dev->retired = false", b)  # failed free: no rejoin of a partly freed root
         # The RM free RPC must not run under the global lock.
-        self.assertLess(b.index("mutex_unlock(&nv_rs_kms_lock);\n\t\tif (kms_rm_free(h"), b.index("kms_rm_free(h"))
+        self.assertLess(b.index("mutex_unlock(&nv_rs_kms_lock);\n\t\tif (kms_free_root(h"), b.index("kms_free_root(h"))
 
     def test_r2_abandon_refuses_shared_and_hides_session(self):
         b = body(M, "kms_abandon_device")
@@ -48,7 +48,7 @@ class ModesetOwnership(unittest.TestCase):
 
     def test_r2_retry_rpc_outside_lock_with_cap(self):
         b = body(M, "kms_retry_pending_roots")
-        self.assertLess(b.index("mutex_unlock(&nv_rs_kms_lock);"), b.index("kms_rm_free(h, 0, h)"))
+        self.assertLess(b.index("mutex_unlock(&nv_rs_kms_lock);"), b.index("kms_free_root(h)"))
         self.assertIn("root_retries", b)
 
     def test_r2_every_flip_has_an_iso_source(self):
@@ -111,6 +111,31 @@ class ModesetOwnership(unittest.TestCase):
         # Stock (nvkms-evo3.c:1492) writes it once per raster programming.
         self.assertEqual(body(M, "kms_hw_commit_head").count("NVDISP_HEAD_SET_MIN_FRAME_IDLE"), 1)
         self.assertEqual(M.count("#define NVDISP_HEAD_SET_MIN_FRAME_IDLE"), 1)
+
+    def test_f3_close_shuts_heads_before_freeing(self):
+        b = body(M, "kms_close_device")
+        self.assertLess(b.index("kms_shutdown_heads(dev)"), b.index("iounmap"))
+        self.assertLess(b.index("kms_shutdown_heads(dev)"), b.index("kms_free_root"))
+        # Not confirmed idle: return with root and backing retained.
+        self.assertIn("return;", b[b.index("!kms_shutdown_heads(dev)"):b.index("iounmap")])
+        h = body(M, "kms_shutdown_heads")
+        self.assertIn("hw_active", h)
+        self.assertIn("hw_disable_pending", h)
+
+    def test_f5_invalid_client_counts_as_freed(self):
+        self.assertIn("NV_RS_KMS_ERR_INVALID_CLIENT 0x23U", M)
+        self.assertIn("st == NV_RS_KMS_ERR_INVALID_CLIENT", body(M, "kms_free_root"))
+        for fn in ("kms_close_device", "kms_retry_pending_roots", "kms_quiesce_scanout"):
+            b = body(M, fn)
+            self.assertIn("kms_free_root(", b)
+            self.assertNotIn("kms_rm_free(h, 0, h)", b)
+            self.assertNotIn("kms_rm_free(dev->h_client, 0, dev->h_client)", b)
+
+    def test_f2_alloc_device_reports_busy_open(self):
+        self.assertIn("int *err", M[M.index("kms_open_for_rm_device("):][:120])
+        b = body(M, "nv_rs_modeset_alloc_device")
+        self.assertIn("open_err == -EBUSY", b)
+        self.assertIn("return -EBUSY", b)
 
 
 class DrmOwnership(unittest.TestCase):
