@@ -1456,8 +1456,8 @@ impl Ga10xGpu {
 
     /// `_nv042134rm` (580.178.04, once at state init of a GSP client) [A]: GSP-RM's own GET_CLASSLIST_V2 (0x800292,
     /// 804 B) on the internal client and device; whether it lists the PMU's class decides `_nv013518rm`'s re-add.
-    /// A failed or short answer re-adds nothing (stock logs and returns the status); a sent request that timed out
-    /// with the transport running fails bring-up (modelled, not stock).
+    /// A failed or short answer re-adds nothing (stock logs and returns the status); a timeout with the transport still
+    /// running keeps GSP-RM's list (the late reply is dropped as stale).
     #[inline(never)]
     fn gsp_lists_pmu_class(&mut self) -> Result<Option<bool>, i32> {
         use nv_rs_core::gpu::class_list_gmc::{CLASSLIST_MAX, boot_class_list_probe};
@@ -1470,24 +1470,16 @@ impl Ga10xGpu {
                 Err((e, published)) => (None, 0, e, published),
             };
         let decision = boot_class_list_probe(0, None, self.transport_running()).map(|_| found);
-        // sent but unanswered with the transport still running: the late reply is unskippable and would stop the
-        // transport after publication, so the probe is inconclusive and bring-up fails
-        let abort_unanswered = decision.is_ok() && published && e != 0;
+        // a timeout with the transport still running keeps GSP-RM's list: the request is recorded as stale
+        // (`Ga10xGsp::wait`), so its late reply is dropped by sequence; only a stopped transport fails bring-up
         ga10x_gsp::note(
             self.pci,
-            b"class list: GSP-RM lists the PMU class (0 no, 1 yes, 2 unknown: GSP-RM's list is used, 3 transport stopped: bring-up fails, 4 request sent but unanswered: bring-up fails), status, errno, published\0",
-            if abort_unanswered {
-                4
-            } else {
-                decision.map_or(3, |f| f.map_or(2, u64::from))
-            },
+            b"class list: GSP-RM lists the PMU class (0 no, 1 yes, 2 unknown: GSP-RM's list is used, 3 transport stopped: bring-up fails), status, errno, published\0",
+            decision.map_or(3, |f| f.map_or(2, u64::from)),
             u64::from(st),
             e as u64,
             u64::from(published),
         );
-        if abort_unanswered {
-            return Err(e);
-        }
         decision.map_err(|_| if e != 0 { e } else { ENODEV })
     }
 
