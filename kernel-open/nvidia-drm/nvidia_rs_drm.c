@@ -3696,10 +3696,56 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 	kfree(nv_dev);
 }
 
+/* -EBUSY from open_device means a previous KMS session still owns the display root (closing or
+ * pending free). That resolves within seconds, so retry the registration a bounded number of
+ * times instead of leaving the GPU without a DRM device until the next probe. */
+#define NV_RS_DRM_BUSY_RETRIES 30U
+#define NV_RS_DRM_BUSY_RETRY_MS 1000U
+
+static void nv_rs_drm_busy_retry_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_drm_busy_retry_work, nv_rs_drm_busy_retry_fn);
+static u32 nv_rs_drm_busy_tries;
+
+static void nv_rs_drm_busy_retry_fn(struct work_struct *work)
+{
+	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
+	u32 count, i;
+	bool busy = false;
+
+	count = nv_kms.enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
+	for (i = 0; i < count; i++) {
+		int ret = nv_rs_drm_register_gpu(gpu_ids[i], NULL);
+
+		if (ret == -EBUSY)
+			busy = true;
+		else if (ret && ret != -ENODEV)
+			pr_warn("nvidia_rs_drm: retry failed for gpu_id=0x%x: %d\n",
+				gpu_ids[i], ret);
+	}
+	if (!busy)
+		return;
+	if (++nv_rs_drm_busy_tries >= NV_RS_DRM_BUSY_RETRIES) {
+		pr_warn("nvidia_rs_drm: display root still busy after %u retries, giving up\n",
+			nv_rs_drm_busy_tries);
+		return;
+	}
+	schedule_delayed_work(&nv_rs_drm_busy_retry_work,
+			      msecs_to_jiffies(NV_RS_DRM_BUSY_RETRY_MS));
+}
+
+static void nv_rs_drm_schedule_busy_retry(void)
+{
+	nv_rs_drm_busy_tries = 0;
+	mod_delayed_work(system_wq, &nv_rs_drm_busy_retry_work,
+			 msecs_to_jiffies(NV_RS_DRM_BUSY_RETRY_MS));
+}
+
 static void nv_rs_drm_cb_gpu_probe(u32 gpu_id)
 {
 	int ret = nv_rs_drm_register_gpu(gpu_id, NULL);
 
+	if (ret == -EBUSY)
+		nv_rs_drm_schedule_busy_retry();
 	if (ret && ret != -ENODEV)
 		pr_warn("nvidia_rs_drm: failed to register probed gpu_id=0x%x: %d\n",
 			gpu_id, ret);
@@ -3880,6 +3926,8 @@ static int __init nv_rs_drm_init(void)
 	count = nv_kms.enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
 	for (i = 0; i < count; i++) {
 		ret = nv_rs_drm_register_gpu(gpu_ids[i], NULL);
+		if (ret == -EBUSY)
+			nv_rs_drm_schedule_busy_retry();
 		if (ret)
 			pr_warn("nvidia_rs_drm: failed to register gpu_id=0x%x: %d\n",
 				gpu_ids[i], ret);
@@ -3900,6 +3948,7 @@ static int __init nv_rs_drm_init(void)
 			pci_dev_put(pdev);
 		if (ret) {
 			nv_kms.set_drm_callbacks(NULL);
+			cancel_delayed_work_sync(&nv_rs_drm_busy_retry_work);
 			destroy_workqueue(nv_rs_fence_wq);
 			nv_rs_fence_wq = NULL;
 			return ret;
@@ -3917,6 +3966,8 @@ static void __exit nv_rs_drm_exit(void)
 	mutex_lock(&nv_rs_drm_reg_lock);
 	nv_rs_drm_exiting = true;
 	mutex_unlock(&nv_rs_drm_reg_lock);
+	/* The retry registers under nv_rs_drm_reg_lock and now sees nv_rs_drm_exiting. */
+	cancel_delayed_work_sync(&nv_rs_drm_busy_retry_work);
 
 	/*
 	 * Turn every head off while the KMS vblank callback is still connected.

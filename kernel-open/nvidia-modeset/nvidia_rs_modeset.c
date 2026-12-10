@@ -48,6 +48,7 @@ extern void nv_rs_modeset_free_stack(void *sp);
 extern u32 nv_rs_modeset_enumerate_gpus(void *gpu_info);
 extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
+extern void nv_rs_modeset_leak_gpu(u32 gpu_id);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
@@ -1510,9 +1511,16 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	if (gpu_id != 0) {
 		rc = nv_rs_modeset_query_gpu_caps(gpu_id, &dev->caps);
 		if (rc == 0) {
-			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
+			rc = nv_rs_modeset_open_gpu(gpu_id, NULL);
+			if (rc == 0) {
 				dev->rm_open = true;
 				kms_init_rm_display_session(dev);
+			} else if (rc == -EBUSY) {
+				/* An earlier module instance leaked a live display root on this GPU:
+				 * report busy rather than a display-less GPU. */
+				kfree(dev);
+				mutex_unlock(&nv_rs_kms_open_lock);
+				return -EBUSY;
 			}
 		} else {
 			/* Fallback defaults for non-registered / synthetic PCI device. */
@@ -1732,6 +1740,14 @@ static bool kms_shutdown_heads(struct nv_rs_kms_device *dev)
 			all_idle = false;
 	}
 	return all_idle;
+}
+
+/* A leaked root keeps its nvidia_rs GPU reference; tell nvidia_rs so a reloaded modeset cannot
+ * open a second display root on the same GPU. */
+static void kms_mark_gpu_leaked(const struct nv_rs_kms_device *dev)
+{
+	if (dev->rm_open && dev->h_client != 0)
+		nv_rs_modeset_leak_gpu(dev->gpu_id);
 }
 
 static void kms_close_device(struct nv_rs_kms_device *dev)
@@ -3780,6 +3796,21 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	return ret;
 }
 
+/* gpu_id 0 is the headless/virtual device and is always present. */
+static bool kms_gpu_present(u32 gpu_id)
+{
+	u32 ids[NV_RS_KMS_MAX_GPUS];
+	u32 n, i;
+
+	if (gpu_id == 0)
+		return true;
+	n = kms_enumerate_gpus(ids, NV_RS_KMS_MAX_GPUS);
+	for (i = 0; i < n; i++)
+		if (ids[i] == gpu_id)
+			return true;
+	return false;
+}
+
 /* Takes nv_rs_kms_lock itself: the RM free is an RPC and must not run under it. Only this
  * function (worker or module exit, never concurrently) removes entries from the pending
  * list; kms_close_device() only appends, so the cursor stays valid across the unlock. */
@@ -3805,12 +3836,14 @@ static void kms_retry_pending_roots(bool force_free, struct list_head *freed_lis
 		if (freed) {
 			dev->h_client = 0;
 			list_move_tail(&dev->link, freed_list);
-		} else if (force_free) {
-			/* The RM root may still hold the pushbuffer/LUT ContextDMAs bound to
-			 * live channels: leak the device and its backing rather than free
+		} else if (force_free || !kms_gpu_present(dev->gpu_id)) {
+			/* Module exit, or the GPU is gone and can never answer the free: stop
+			 * retrying. The RM root may still hold the pushbuffer/LUT ContextDMAs bound
+			 * to live channels, so leak the device and its backing rather than free
 			 * memory the display engine can still fetch. */
-			pr_warn("nvidia_rs_modeset: leaking device with unfreed RM root 0x%x on exit\n",
-				dev->h_client);
+			pr_warn("nvidia_rs_modeset: leaking device with unfreed RM root 0x%x (%s)\n",
+				dev->h_client, force_free ? "exit" : "gpu removed");
+			kms_mark_gpu_leaked(dev);
 			list_del_init(&dev->link);
 		}
 	}
@@ -8587,8 +8620,10 @@ static void __exit nv_rs_modeset_exit(void)
 	{
 		struct nv_rs_kms_device *left;
 
-		list_for_each_entry(left, &nv_rs_kms_devices, link)
+		list_for_each_entry(left, &nv_rs_kms_devices, link) {
 			kms_detach_callbacks(left);
+			kms_mark_gpu_leaked(left);
+		}
 	}
 	kms_retry_pending_roots(true, &freed_list);
 	kms_drain_freed_roots(&freed_list);

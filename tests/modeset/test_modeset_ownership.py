@@ -39,7 +39,7 @@ class ModesetOwnership(unittest.TestCase):
         b = body(M, "kms_open_device")
         self.assertIn("existing->h_client != 0", b)
         self.assertIn("&nv_rs_kms_pending_roots", b)
-        self.assertEqual(b.count("return -EBUSY"), 1)
+        self.assertEqual(b.count("return -EBUSY"), 2)  # bounded-wait timeout + leaked root (F4)
         self.assertIn("flush_delayed_work(&nv_rs_kms_root_retry_work)", b)  # bounded wait first
 
     def test_r4_abandoned_session_fails_fast(self):
@@ -137,6 +137,24 @@ class ModesetOwnership(unittest.TestCase):
         self.assertIn("open_err == -EBUSY", b)
         self.assertIn("return -EBUSY", b)
 
+    def test_f4_leaked_root_blocks_reload_open(self):
+        N = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
+        E = (ROOT / "kernel-open/nvidia/modeset_iface_exports.c").read_text()
+        self.assertIn("EXPORT_SYMBOL(nv_rs_modeset_leak_gpu)", E)
+        self.assertIn("display_leaked = true", body(N, "nv_rs_modeset_leak_gpu"))
+        o = body(N, "nv_rs_rmapi_kernel_open_gpu")
+        self.assertLess(o.index("display_leaked"), o.index("runtime_start_users"))
+        self.assertIn("return -EBUSY", o)
+        self.assertIn("display_leaked = false", N)  # re-registered node starts clean
+        self.assertIn("kms_mark_gpu_leaked(left)", M)  # exit sweep
+        self.assertIn("kms_mark_gpu_leaked(dev)", body(M, "kms_retry_pending_roots"))
+        self.assertIn("rc == -EBUSY", body(M, "kms_open_device"))
+
+    def test_f5_removed_gpu_stops_pending_retries(self):
+        b = body(M, "kms_retry_pending_roots")
+        self.assertIn("!kms_gpu_present(dev->gpu_id)", b)
+        self.assertIn("list_del_init(&dev->link)", b[b.index("kms_gpu_present"):])
+
 
 class DrmOwnership(unittest.TestCase):
     def test_f1_abandoned_root_free_keeps_pins(self):
@@ -153,6 +171,15 @@ class DrmOwnership(unittest.TestCase):
         self.assertIn("nv_kms.abandon_device", body(D, "nv_rs_drm_leak_device"))
         self.assertIn("nv_rs_drm_leak_device(nv_dev)", body(D, "nv_rs_drm_teardown_run"))
         self.assertIn("nv_rs_drm_leak_device(found)", body(D, "nv_rs_drm_cb_gpu_remove"))
+
+    def test_f2_busy_register_is_retried_bounded(self):
+        self.assertIn("nv_rs_drm_schedule_busy_retry()", body(D, "nv_rs_drm_cb_gpu_probe"))
+        self.assertIn("nv_rs_drm_schedule_busy_retry()", body(D, "nv_rs_drm_init"))
+        r = body(D, "nv_rs_drm_busy_retry_fn")
+        self.assertIn("NV_RS_DRM_BUSY_RETRIES", r)
+        e = body(D, "nv_rs_drm_exit")
+        self.assertLess(e.index("nv_rs_drm_exiting = true"),
+                        e.index("cancel_delayed_work_sync(&nv_rs_drm_busy_retry_work)"))
 
     def test_f3_active_crtc_requires_primary(self):
         self.assertIn("drm_plane_mask(crtc->primary)", body(D, "nv_rs_crtc_atomic_check"))
