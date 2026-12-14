@@ -56,7 +56,7 @@ def expect(fn, g, text):
 
 def pm_cycle_cases():
     """pm_cycle('devices'): a failed suspend write FAILs (not SKIP); a failed pm_test restore always raises."""
-    import builtins, io
+    import io
     from unittest import mock
 
     def run(fail_paths):
