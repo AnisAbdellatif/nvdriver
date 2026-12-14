@@ -236,7 +236,8 @@ u32 dither(u32 t, u32 a, u32 dp, u32 bpc) { return nvdisp_dither_control(t, a, d
         # INTERPOLATE 0:0 = 0, MIRROR 1:1 = 0, MODE 3:2 = DIRECT10 (2), SIZE 18:8 = 4 + 1025.
         self.assertEqual(ctrl, (2 << 2) | (1029 << 8))
         self.assertEqual(self.define("NVDISP_LUT_OUTPUT_OFFSET"), 0x2100)  # align(1029 * 8, 0x100)
-        self.assertEqual(self.define("NVDISP_LUT_BYTES"), (0x2100 + 1029 * 8 + 63) & ~63)
+        # sizeof(NVEvoLutDataRec) is padded to its 0x100 alignment, then rounded up to 64.
+        self.assertEqual(self.define("NVDISP_LUT_BYTES"), (((0x2100 + 1029 * 8 + 0xff) & ~0xff) + 63) & ~63)
 
     def test_identity_lut_contents_match_stock(self):
         import struct
@@ -296,6 +297,17 @@ u32 dither(u32 t, u32 a, u32 dp, u32 bpc) { return nvdisp_dither_control(t, a, d
         self.assertLess(lut.index("NVDISP_WIN_SET_OFFSET_ILUT"), lut.index("NVDISP_WIN_SET_COMP_CTRL"))
         for off, name in ((0x440, "ILUT_CONTROL"), (0x444, "CTX_DMA_ILUT"), (0x448, "OFFSET_ILUT")):
             self.assertEqual(self.define(f"NVDISP_WIN_SET_{name}"), off)
+
+    def test_head_method_bases_follow_the_class_stride(self):
+        # C97D+ heads are 0x800 apart: no head base may be built with a fixed 0x400 stride.
+        self.assertIsNone(re.search(r"0x2000U \+ [^;]*\* 0x400U", self.src))
+        self.assertIn("(nvdisp_core_is_c9_plus(kms_dev) ? 0x800U : 0x400U), &c);", self.src)
+
+    def test_unload_never_frees_retained_lut_vram(self):
+        start = self.src.index("parking the buffers of retained client")
+        park = self.src[start:self.src.index("kfree(s);", start)]
+        self.assertIn("s->lut_vram_token", park)
+        self.assertNotIn("nv_rs_modeset_vram_free", park)
 
     def test_head_modeset_uses_output_lut_only_with_a_lut_surface(self):
         c = function(self.src, "static int kms_hw_commit_head(")

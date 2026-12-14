@@ -571,10 +571,11 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_WIN_SET_CTX_DMA_ILUT    0x0444U
 #define NVDISP_WIN_SET_OFFSET_ILUT     0x0448U
 /* Stock 580 default LUT surface (NVEvoLutDataRec, nvkms-types.h): base[1029] then output[1029]
- * aligned to 0x100, 8-byte entries; AllocLutSurfaceEvoInVidmem rounds the size up to 64. */
+ * aligned to 0x100, 8-byte entries, so sizeof() carries tail padding to 0x4200;
+ * AllocLutSurfaceEvoInVidmem allocates (sizeof + 63) & ~63. */
 #define NVDISP_LUT_ENTRIES             1029U
 #define NVDISP_LUT_OUTPUT_OFFSET       0x2100U
-#define NVDISP_LUT_BYTES               16704U
+#define NVDISP_LUT_BYTES               0x4200U
 /* ILUT/OLUT_CONTROL: INTERPOLATE DISABLE | MIRROR DISABLE | MODE DIRECT10 | SIZE 1029. */
 #define NVDISP_LUT_CONTROL_DIRECT10    0x00040508U
 #define NVDISP_WIN_SET_SURF_HI_ISO0    0x0658U
@@ -2753,7 +2754,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			pr_info("nvidia_rs_modeset: teardown SOR[%u] ctrl=0x%08x\n", s,
 				readl(dev->disp_bar0 + 0x0300U + s * 0x20U));
 		for (hh = 0; hh < NV_RS_KMS_MAX_HEADS; hh++) {
-			void __iomem *hb = dev->disp_bar0 + 0x2000U + hh * 0x400U;
+			void __iomem *hb = dev->disp_bar0 + NVDISP_CORE_HEAD_BASE +
+					   hh * (nvdisp_core_is_c9_plus(dev) ? 0x800U : 0x400U);
 
 			pr_info("nvidia_rs_modeset: teardown head %u r00=0x%08x r04=0x%08x r08=0x%08x r20=0x%08x r74=0x%08x\n",
 				hh, readl(hb + 0x0000U), readl(hb + 0x0004U),
@@ -8634,14 +8636,15 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 
 			if (!kms_dev->core_pb.cpu_va ||
 			    !nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,
-						 &kms_dev->core_put, 64U)) {
+						 &kms_dev->core_put, 80U)) {
 				mutex_unlock(&nv_rs_kms_lock);
 				kms_close_device(kms_dev);
 				return -EBUSY;
 			}
 			memset(&c, 0, sizeof(c));
 			c.head = req[2];
-			kms_hw_push_cursor_core(kms_dev, 0x2000U + req[2] * 0x400U, &c);
+			kms_hw_push_cursor_core(kms_dev, NVDISP_CORE_HEAD_BASE + req[2] *
+						(nvdisp_core_is_c9_plus(kms_dev) ? 0x800U : 0x400U), &c);
 			nvdisp_pb_push1(&kms_dev->core_pb, &kms_dev->core_put,
 					NVDISP_CORE_UPDATE, 0x1U);
 			nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
@@ -11605,6 +11608,12 @@ static void __exit nv_rs_modeset_exit(void)
 				nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id,
 						       s->h_client);
 		}
+		/* The core module has no parking slot for VRAM.  The LUT is still described by the
+		 * unfreed RM memory object and bound to its channels, so it is left allocated (a
+		 * deliberate leak) rather than freed into a block a later allocation could reuse. */
+		if (s->lut_vram_token)
+			pr_warn("nvidia_rs_modeset: leaving the LUT VRAM of retained client 0x%x allocated\n",
+				s->h_client);
 		kfree(s);
 	}
 	if (nv_rs_modeset_compat_registered) {

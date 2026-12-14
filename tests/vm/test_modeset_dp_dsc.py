@@ -2552,6 +2552,10 @@ static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{
     memset(b, 0, sizeof(*b));
 }}
 static void nv_rs_modeset_vram_free(u32 g, u64 t) {{ (void)g; (void)t; }}
+#ifndef NVDISP_CORE_HEAD_BASE
+#define NVDISP_CORE_HEAD_BASE 0x2000U
+#endif
+static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *d) {{ (void)d; return false; }}
 static void nv_rs_modeset_close_gpu(u32 g, void *p) {{ (void)g; (void)p; }}
 static void kfree(void *p) {{ free(p); }}
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{
@@ -3358,6 +3362,10 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d;(void)e; }}
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{ b->os_handle = NULL; }}
 static void nv_rs_modeset_vram_free(u32 g, u64 t) {{ (void)g; (void)t; }}
+#ifndef NVDISP_CORE_HEAD_BASE
+#define NVDISP_CORE_HEAD_BASE 0x2000U
+#endif
+static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *d) {{ (void)d; return false; }}
 static int mock_pwr_set_rc = 0;
 static u32 pwr_set_calls = 0U;
 static u32 pwr_set_last_dpy = 0U;
