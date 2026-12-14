@@ -771,7 +771,7 @@ def companion_bdfs_for(bdf: str, sys_root: Path = Path("/sys")) -> List[str]:
     iommu_dir = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
     if not iommu_dir.is_dir():
         return []
-    members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()])
+    members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()], sys_root=sys_root)
     return [m for m in bindable_members(bdf, members) if m != bdf]
 
 
@@ -883,13 +883,19 @@ def build_initramfs(
         if staged_stock:
             stock_dir_init = 'STOCK_DIR="/kmods/stock"'
         else:
-            stock_dir_init = f"""STOCK_DIR="/repo/target/stock-580-kmods"
-[ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms" """.rstrip()
+            stock_dir_init = f"""STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
+[ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/repo/target/stock-580-kmods" """.rstrip()
+        # nvidia-uvm.ko is optional only for an explicitly staged directory.
+        uvm_load = (
+            '( [ ! -f "$STOCK_DIR/nvidia-uvm.ko" ] || insmod "$STOCK_DIR/nvidia-uvm.ko" )'
+            if staged_stock
+            else 'insmod "$STOCK_DIR/nvidia-uvm.ko"'
+        )
         load_block = f"""
 {stock_dir_init}
 {stock_drm_preload_line(kver)}
 insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && \\
-( [ ! -f "$STOCK_DIR/nvidia-uvm.ko" ] || insmod "$STOCK_DIR/nvidia-uvm.ko" ) && \\
+{uvm_load} && \\
 echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS stock" || {{ echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS stock"; dmesg | tail -n 40; poweroff -f; }}
 mknod -m 666 /dev/nvidiactl c 195 255 2>/dev/null || true
 i=0
@@ -1630,7 +1636,7 @@ def main() -> int:
     ap.add_argument("--force-unbind", action="store_true", help="Allow unbinding stock nvidia even if /dev/nvidia* holders exist")
     ap.add_argument(
         "--stock-kmods-dir",
-        default=os.environ.get("NV_RS_STOCK_KMODS_DIR"),
+        default=None,
         help="Directory holding stock nvidia.ko / nvidia-uvm.ko (or .ko.zst/.xz/.gz) for --driver stock",
     )
     ap.add_argument(
@@ -1659,6 +1665,8 @@ def main() -> int:
         help="Command to execute inside the guest VM ($GPU_BDF is the first GPU BDF, $GPU_BDFS is comma-separated)",
     )
     args = ap.parse_args()
+    if args.stock_kmods_dir and args.driver != "stock":
+        ap.error("--stock-kmods-dir requires --driver stock")
     if args.self_check:
         return run_self_check()
     bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
