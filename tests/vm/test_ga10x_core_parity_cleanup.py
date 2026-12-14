@@ -54,22 +54,27 @@ def expect(fn, g, text):
     raise AssertionError(f"expected failure containing {text!r}")
 
 
-# graph: launch fails after BeginCapture -> capture ended, stream/buffers released, original error kept
-cu = FakeCU(); g = FakeG(cu, launch_fails=True)
-expect(m.check_graph, g, "launch boom")
-assert cu.calls.count("cuStreamEndCapture") == 1 and "cuStreamDestroy_v2" in cu.calls and len(g.freed) == 2, cu.calls
+def main():
+    # graph: launch fails after BeginCapture -> capture ended, stream/buffers released, original error kept
+    cu = FakeCU(); g = FakeG(cu, launch_fails=True)
+    expect(m.check_graph, g, "launch boom")
+    assert cu.calls.count("cuStreamEndCapture") == 1 and "cuStreamDestroy_v2" in cu.calls and len(g.freed) == 2, cu.calls
 
-# vmm: reserve fails -> handle released, nothing unmapped
-cu = FakeCU({"cuMemAddressReserve": 2}); g = FakeG(cu)
-expect(m.check_vmm, g, "cuMemAddressReserve")
-assert "cuMemRelease" in cu.calls and "cuMemUnmap" not in cu.calls, cu.calls
+    # vmm: reserve fails -> handle released, nothing unmapped
+    cu = FakeCU({"cuMemAddressReserve": 2}); g = FakeG(cu)
+    expect(m.check_vmm, g, "cuMemAddressReserve")
+    assert "cuMemRelease" in cu.calls and "cuMemUnmap" not in cu.calls, cu.calls
 
-# cleanup failure must not pass silently
-cu = FakeCU({"cuMemRelease": 1}); g = FakeG(cu)
-try:
-    m.check_vmm(g)
-except Exception as e:
-    assert "cuMemRelease" in str(e), e
-else:
-    raise AssertionError("expected failure")
-print("ga10x_core_parity cleanup: ok")
+    # cleanup failure must not pass silently
+    cu = FakeCU({"cuMemRelease": 1}); g = FakeG(cu)
+    try:
+        m.check_vmm(g)
+    except Exception as e:
+        assert "cuMemRelease" in str(e), e
+    else:
+        raise AssertionError("expected failure")
+    print("ga10x_core_parity cleanup: ok")
+
+
+if __name__ == "__main__":
+    main()
