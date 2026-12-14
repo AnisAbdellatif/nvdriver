@@ -846,7 +846,6 @@ struct nv_rs_kms_device {
 	u32 gpu_id;
 	u32 h_client;
 	bool rm_open;
-	bool retired;	/* teardown started: never hand this session to a new opener */
 	bool rm_disp_ready;
 	bool hw_channels_ready;
 	/* The core channel object exists, whether or not its initialization
@@ -2067,8 +2066,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	for (;;) {
 		mutex_lock(&nv_rs_kms_lock);
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
-			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
-			    !existing->retired) {
+			if (existing->gpu_id == gpu_id && existing->refcount > 0) {
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
 				existing->refcount++;
@@ -2091,8 +2089,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		settled = kms_release_stopped_retained_sessions(gpu_id);
 		mutex_lock(&nv_rs_kms_lock);
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
-			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
-			    !existing->retired) {
+			if (existing->gpu_id == gpu_id && existing->refcount > 0) {
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
 				existing->refcount++;
@@ -6061,6 +6058,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_dpy_id = commit->dpy_id;
 			hs->hw_sor = sor;
 			hs->hw_sor_proto = sor_proto;
+			/* Core may have latched the DSC methods: record them as live so the
+			 * next disable keeps link controls armed until detach is confirmed and
+			 * tears the sink/FEC down afterwards (same as a confirmed modeset). */
+			hs->hw_dsc_enabled = (hs->pending_dsc_plan.dsc_enabled != 0U);
+			hs->hw_dsc_plan = hs->pending_dsc_plan;
 			return -EBUSY;
 		}
 		hs->hw_hdmi_packets_ok = (commit->connector_type != NV_RS_KMS_CONN_HDMI) ||
@@ -6299,7 +6301,10 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	return ret;
 }
 
-
+/* Last-resort scanout stop for DRM teardown after commit_head(enable=0) failed:
+ * retry the Core-only head detach kms_close_device uses (window detached from the
+ * head, cursor/CRC off, CORE_UPDATE, Core idle confirmed). The RM root, channels and
+ * DSC state stay for kms_close_device's ordered teardown; nothing is freed here. */
 static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 {
 	u32 i;
@@ -6308,30 +6313,19 @@ static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 	if (!dev)
 		return 0;
 	mutex_lock(&nv_rs_kms_lock);
-	/* Another client (an NVKMS ioctl opener) shares this root: freeing it would
-	 * pull it out from under them, as kms_close_device only frees at refcount 1. */
-	if (dev->refcount > 1) {
-		mutex_unlock(&nv_rs_kms_lock);
-		return -EBUSY;
-	}
-	dev->retired = true;
-	if (dev->h_client != 0) {
-		u32 st = kms_rm_free_status(dev->h_client, 0, dev->h_client);
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+		struct nv_rs_kms_head_state *hs = &dev->heads[i];
 
-		/* As kms_close_device: NV_ERR_OBJECT_NOT_FOUND means the root is already gone. */
-		if (st == 0U || st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */)
-			dev->h_client = 0;
-		else
+		if (!hs->hw_active && !hs->hw_detach_pending && !hs->hw_scanout_live)
+			continue;
+		if (!kms_hw_detach_head_core(dev, i)) {
 			ret = -EBUSY;
-	}
-	if (ret == 0) {
-		dev->hw_channels_ready = false;
-		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-			dev->heads[i].hw_active = false;
-			dev->heads[i].hw_detach_pending = false;
-			dev->heads[i].hw_scanout_live = false;
-			dev->heads[i].hw_max_px = 0U;
+			continue;
 		}
+		hs->hw_active = false;
+		hs->hw_detach_pending = false;
+		hs->hw_scanout_live = false;
+		hs->hw_max_px = 0U;
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 	return ret;

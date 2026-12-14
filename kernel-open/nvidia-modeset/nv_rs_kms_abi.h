@@ -296,7 +296,8 @@ struct nv_rs_kms_ops {
 				  u32 dpy_id, u32 type);
 	void (*release_issuer_permissions)(u64 issuer_id);
 
-	/* Appended last so every older slot keeps its offset. */
+	/* Appended last so every older slot keeps its offset. Retries the Core head
+	 * detach of every head still scanning; 0 only when all are confirmed. Frees nothing. */
 	int (*quiesce_scanout)(struct nv_rs_kms_device *dev);
 };
 

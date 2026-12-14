@@ -127,36 +127,82 @@ class DrmTeardownRetention(unittest.TestCase):
         self.assertIn("nv_rs_kms_get_ops(&nv_kms, sizeof(nv_kms))", self.src)
 
 
-class KmsSessionRetirement(unittest.TestCase):
-    """A session retained after a failed quiesce must not be handed to a new opener."""
+QUIESCE_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint32_t u32;
+#define NV_RS_KMS_MAX_HEADS 4U
+static int locked;
+static void *nv_rs_kms_lock;
+#define mutex_lock(l) ((void)(l), locked++)
+#define mutex_unlock(l) ((void)(l), locked--)
+struct nv_rs_kms_head_state { bool hw_active, hw_detach_pending, hw_scanout_live, hw_dsc_enabled; u32 hw_max_px; };
+struct nv_rs_kms_device { u32 h_client; struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS]; };
+static u32 detach_ok_mask, detach_calls;
+static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {
+    (void)d; assert(locked == 1); detach_calls |= 1U << h; return (detach_ok_mask >> h) & 1U;
+}
+%s
+int main(void) {
+    struct nv_rs_kms_device d = { .h_client = 0x55 };
+    d.heads[0].hw_active = true; d.heads[0].hw_dsc_enabled = true; d.heads[0].hw_max_px = 9;
+    d.heads[1].hw_detach_pending = true;
+    d.heads[2].hw_scanout_live = true;
+    /* Head 1 detach unconfirmed: -EBUSY, its state kept, others cleared, root untouched. */
+    detach_ok_mask = 0x5U;
+    assert(kms_quiesce_scanout(&d) == -16);
+    assert(detach_calls == 0x7U && locked == 0);
+    assert(!d.heads[0].hw_active && d.heads[0].hw_max_px == 0 && d.heads[0].hw_dsc_enabled);
+    assert(d.heads[1].hw_detach_pending);
+    assert(!d.heads[2].hw_scanout_live);
+    assert(d.h_client == 0x55);
+    /* Retry confirms head 1 and does not touch heads already quiesced. */
+    detach_calls = 0; detach_ok_mask = 0x2U;
+    assert(kms_quiesce_scanout(&d) == 0 && detach_calls == 0x2U && !d.heads[1].hw_detach_pending);
+    assert(d.h_client == 0x55);
+    return 0;
+}
+"""
+
+
+class KmsQuiesceScanout(unittest.TestCase):
+    """DRM's last-resort quiesce only retries the Core head detach; close keeps the ordered teardown."""
 
     @classmethod
     def setUpClass(cls):
         cls.src = MODESET.read_text()
 
-    def test_open_skips_retired_sessions(self):
+    def test_modeset_core_timeout_records_latched_dsc(self):
+        m = re.search(r"\nstatic int kms_hw_commit_head\(.*?\n\}", self.src, re.S)
+        self.assertIsNotNone(m)
+        arm = re.search(r"NVDISP_CORE_UPDATE, 0x1U\);\s*nvdisp_pb_kickoff\(core_ctrl, dev->core_put\);\s*"
+                        r"if \(!nvdisp_pb_wait_idle\(core_ctrl, dev->core_put\) \|\|\s*"
+                        r"!kms_wait_core_idle_gsp\(dev\)\) \{(.*?)return -EBUSY;", m.group(0), re.S)
+        self.assertIsNotNone(arm)
+        # Core may scan compressed pixels: the next disable must see prev_dsc.
+        self.assertIn("hs->hw_dsc_enabled = (hs->pending_dsc_plan.dsc_enabled != 0U);", arm.group(1))
+        self.assertIn("hs->hw_dsc_plan = hs->pending_dsc_plan;", arm.group(1))
+
+    def test_open_has_no_retired_filter(self):
         m = re.search(r"\nstatic int kms_open_device\(.*?\n\}", self.src, re.S)
         self.assertIsNotNone(m)
-        self.assertRegex(m.group(0), r"existing->refcount > 0 &&\s*!existing->retired")
+        self.assertNotIn("->retired", m.group(0))
 
-    def test_quiesce_marks_session_retired_under_lock(self):
+    def test_quiesce_detaches_heads_and_frees_nothing(self):
+        import subprocess
+        import tempfile
+
         m = re.search(r"\nstatic int kms_quiesce_scanout\(.*?\n\}", self.src, re.S)
         self.assertIsNotNone(m)
         body = m.group(0)
-        lock = body.index("mutex_lock(&nv_rs_kms_lock);")
-        shared = body.index("if (dev->refcount > 1) {")
-        retire = body.index("dev->retired = true;")
-        free = body.index("kms_rm_free_status(")
-        # A root shared with another opener is neither retired nor freed.
-        self.assertLess(lock, shared)
-        self.assertLess(shared, retire)
-        self.assertLess(retire, free)
-        self.assertRegex(body[shared:retire], r"mutex_unlock\(&nv_rs_kms_lock\);\s*return -EBUSY;")
-        self.assertIn("hw_scanout_live = false;", body)
-
-    def test_retired_is_a_device_field(self):
-        self.assertRegex(self.src, r"bool retired;")
-
+        self.assertNotIn("kms_rm_free_status", body)
+        harness = QUIESCE_HARNESS.replace("%s", "#define EBUSY 16\n" + body)
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "quiesce_probe"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                           input=harness, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
 
 def func(src, name):
     m = re.search(rf"\nstatic (?:int|void|bool) {name}\(.*?\n\}}", src, re.S)

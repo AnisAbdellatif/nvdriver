@@ -4080,7 +4080,7 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 
 	if (dev) {
 		/* Release active-FB refs only after the hardware confirms detach;
-		 * otherwise the retry worker keeps the list-ownership ref. */
+		 * otherwise the list-ownership ref and the pins are leaked below. */
 		bool done = nv_rs_drm_quiesce_crtcs(found);
 
 		drm_dev_put(dev); /* temporary ref */

@@ -81,6 +81,7 @@ step test_first_open_verdict python3 tests/first-open-verdict/test_runner.py
 step test_parity_ledger python3 tests/parity-ledger/test_ledger_integrity.py
 step test_drm_exit_order python3 tests/modeset/test_drm_exit_order.py
 step test_modeset_c67d_bounds python3 tests/vm/test_modeset_c67d_bounds.py
+step test_modeset_dp_dsc python3 tests/vm/test_modeset_dp_dsc.py
 step test_drm_imported_framebuffer python3 tests/vm/test_drm_imported_framebuffer.py
 step composable_qualification python3 tests/offline/test_qualify_composable_hardware.py
 step qualification_assembly python3 tests/offline/test_assemble_qualification_evidence.py
