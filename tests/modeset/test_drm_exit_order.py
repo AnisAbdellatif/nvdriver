@@ -142,7 +142,17 @@ class KmsSessionRetirement(unittest.TestCase):
     def test_quiesce_marks_session_retired_under_lock(self):
         m = re.search(r"\nstatic int kms_quiesce_scanout\(.*?\n\}", self.src, re.S)
         self.assertIsNotNone(m)
-        self.assertRegex(m.group(0), r"mutex_lock\(&nv_rs_kms_lock\);\s*dev->retired = true;")
+        body = m.group(0)
+        lock = body.index("mutex_lock(&nv_rs_kms_lock);")
+        shared = body.index("if (dev->refcount > 1) {")
+        retire = body.index("dev->retired = true;")
+        free = body.index("kms_rm_free_status(")
+        # A root shared with another opener is neither retired nor freed.
+        self.assertLess(lock, shared)
+        self.assertLess(shared, retire)
+        self.assertLess(retire, free)
+        self.assertRegex(body[shared:retire], r"mutex_unlock\(&nv_rs_kms_lock\);\s*return -EBUSY;")
+        self.assertIn("hw_scanout_live = false;", body)
 
     def test_retired_is_a_device_field(self):
         self.assertRegex(self.src, r"bool retired;")

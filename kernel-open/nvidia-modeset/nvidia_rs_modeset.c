@@ -522,7 +522,6 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_HEAD_SET_PCLK_MAX_HI    0x00c4U
 #define NVDISP_HEAD_SET_CUR_ADDR_HI    0x0170U
 #define NVDISP_HEAD_SET_CUR_ADDR_LO    0x0178U
-#define NVDISP_HEAD_SET_MIN_FRAME_IDLE 0x0218U
 #define NVDISP_HEAD_SET_DSC_CONTROL    0x02d4U
 #define NVDISP_HEAD_SET_DSC_PPS_CTRL   0x02d8U
 #define NVDISP_HEAD_SET_DSC_PPS_HEAD   0x02dcU
@@ -3880,11 +3879,6 @@ static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 fall
 	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			    NV0073_CMD_DFP_ASSIGN_SOR, params, sizeof(params));
-	{
-		u32 l0=0,l1=0,l2=0,l3=0;
-		memcpy(&l0, params + 0x18, 4); memcpy(&l1, params + 0x1c, 4);
-		memcpy(&l2, params + 0x20, 4); memcpy(&l3, params + 0x24, 4);
-	}
 	if (st != 0)
 		return fallback;
 	for (sor = 0; sor < 4U; sor++) {
@@ -3974,14 +3968,12 @@ static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 	memset(params, 0, sizeof(params));
 	memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
-	{
-		u32 or_st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-					   NV0073_CMD_SPECIFIC_OR_GET_INFO, params, sizeof(params));
-		u32 or_idx = 0, or_type = 0, or_proto = 0;
-		memcpy(&or_idx, params + 0x08, sizeof(or_idx));
+	if (kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			   NV0073_CMD_SPECIFIC_OR_GET_INFO, params, sizeof(params)) == 0) {
+		u32 or_type = 0, or_proto = 0;
+
 		memcpy(&or_type, params + 0x0c, sizeof(or_type));
 		memcpy(&or_proto, params + 0x10, sizeof(or_proto));
-		if (or_st == 0) {
 		if (or_type == 2U) { /* SOR */
 			switch (or_proto) {
 			case NVDISP_SOR_PROTO_SINGLE_TMDS_A:
@@ -3994,7 +3986,6 @@ static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 			default:
 				break;
 			}
-		}
 		}
 	}
 	return proto;
@@ -6317,6 +6308,12 @@ static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 	if (!dev)
 		return 0;
 	mutex_lock(&nv_rs_kms_lock);
+	/* Another client (an NVKMS ioctl opener) shares this root: freeing it would
+	 * pull it out from under them, as kms_close_device only frees at refcount 1. */
+	if (dev->refcount > 1) {
+		mutex_unlock(&nv_rs_kms_lock);
+		return -EBUSY;
+	}
 	dev->retired = true;
 	if (dev->h_client != 0) {
 		u32 st = kms_rm_free_status(dev->h_client, 0, dev->h_client);
@@ -6332,6 +6329,8 @@ static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 			dev->heads[i].hw_active = false;
 			dev->heads[i].hw_detach_pending = false;
+			dev->heads[i].hw_scanout_live = false;
+			dev->heads[i].hw_max_px = 0U;
 		}
 	}
 	mutex_unlock(&nv_rs_kms_lock);

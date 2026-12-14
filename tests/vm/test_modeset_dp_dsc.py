@@ -1773,10 +1773,14 @@ typedef uint64_t u64;
 #define __iomem
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NVDISP_CORE_HEAD_BASE 0x2000U
-struct nv_rs_kms_mode_timings { u32 dummy; };
+struct nv_rs_kms_mode_timings { u32 dummy; u32 hdisplay; };
 struct nv_rs_dp_dsc_plan { u32 dsc_enabled; };
 struct nv_rs_modeset_dma_buf { void *cpu_va; };
 struct nv_rs_kms_head_state {
+    bool hw_hdmi_packets_ok;
+    u32  hw_hdmi_pkt_tries;
+    bool hw_scanout_live;
+    u32  hw_max_px;
     bool hw_active;
     bool hw_detach_pending;
     bool hw_disable_cleanup_pending;
@@ -1792,7 +1796,10 @@ struct nv_rs_kms_head_state {
 };
 struct nv_rs_kms_device {
     bool hw_channels_ready;
-    struct { u32 core_channel_class; } caps;
+    struct { u32 core_channel_class, window_channel_class; } caps;
+    bool win_ready[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
+    u32 win_put[NV_RS_KMS_MAX_HEADS];
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb;
     u32 core_put;
@@ -1809,10 +1816,15 @@ struct nv_rs_kms_head_commit {
     u32 enable;
     u32 dpy_id;
     u32 fb_format;
+    u32 fb_width;
     struct nv_rs_kms_mode_timings mode;
 };
 
 #define NVDISP_CORE_WIN_SET_CTRL_BASE 0x1000U
+#define NVDISP_WIN_UPDATE             0x0200U
+#define NVDISP_WIN_SET_CTX_DMA_ISO0   0x0240U
+#define NVDISP_WIN_SET_SURF_HI_ISO0   0x0658U
+#define NVDISP_WIN_SET_SURF_LO_ISO0   0x0670U
 #define NVDISP_HEAD_SET_CTRL_CURSOR   0x009cU
 #define NVDISP_HEAD_SET_CRC_CONTROL   0x0184U
 #define NVDISP_HEAD_SET_CONTEXT_DMA_CRC 0x0180U
@@ -1848,6 +1860,8 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {
     kickoff_calls++;
 }
 static bool nvdisp_pb_wait_idle(void *c, u32 put) { (void)c; (void)put; return mock_idle_ok; }
+/* RM GET_CHANNEL_INFO idle query: the PUT/GET mock above already decides idleness. */
+static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *dev) { (void)dev; return true; }
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {
     teardown_calls++;
     if (!mock_teardown_ok && (dev->dsc_teardown_sink_mask & dpy_id) != 0U) {
@@ -2078,6 +2092,7 @@ fn main() {{
             source, "static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t    u32 head, u32 new_dpy_id)\n{"
         )
         commit_fn = extract_function(source, "static int kms_hw_commit_head(")
+        max_px_fn = extract_function(source, "static u32 kms_c67d_max_px(")
         disable_block = extract_block(commit_fn, "\tif (!commit->enable) {", "\t\t\treturn 0;\n\t\t}\n\t}")
         needs_modeset_stmt = extract_block(
             commit_fn,
@@ -2095,10 +2110,13 @@ fn main() {{
 static int run_disable(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs,
                        const struct nv_rs_kms_head_commit *commit) {{
     u32 head = commit->head;
+    void __iomem *win_ctrl = NULL;
 {disable_block}
     return 0;
 }}
-static bool eval_needs_modeset(const struct nv_rs_kms_head_state *hs,
+{max_px_fn}
+static bool eval_needs_modeset(const struct nv_rs_kms_device *dev,
+                               const struct nv_rs_kms_head_state *hs,
                                const struct nv_rs_kms_head_commit *commit) {{
     bool needs_modeset;
 {needs_modeset_stmt}
@@ -2120,12 +2138,13 @@ int main(void) {{
     dev.heads[0].hw_dpy_id = 0x2000U;
     dev.heads[0].hw_fb_format = 10U;
     dev.heads[0].hw_mode.dummy = 42U;
+    dev.heads[0].hw_max_px = kms_c67d_max_px(re_commit.fb_width, re_commit.mode.hdisplay);
     dev.heads[0].hw_dsc_enabled = true;
     dev.heads[0].hw_dsc_plan.dsc_enabled = 1U;
     kms_dp_mark_dsc_cleanup(&dev, 0x2000U, 0x2000U, 0x2000U);
 
     /* Before disable timeout, identical enable skips full modeset. */
-    assert(!eval_needs_modeset(&dev.heads[0], &re_commit));
+    assert(!eval_needs_modeset(&dev, &dev.heads[0], &re_commit));
 
     /* 1. Core idle wait times out on DSC head: return -EBUSY without tearing down DSC/FEC
      * or powering off monitor, preserve link identity for disable retry, and set hw_detach_pending. */
@@ -2136,7 +2155,7 @@ int main(void) {{
     assert(teardown_calls == 0U && pwr_off_calls == 0U);
     assert(dev.heads[0].hw_detach_pending && !dev.heads[0].hw_disable_cleanup_pending);
     assert(dev.heads[0].hw_dsc_enabled && dev.heads[0].hw_dpy_id == 0x2000U);
-    assert(eval_needs_modeset(&dev.heads[0], &re_commit));
+    assert(eval_needs_modeset(&dev, &dev.heads[0], &re_commit));
 
     /* 2. Core detach succeeds, but DSC teardown fails: return -EBUSY, mark confirmed-detach
      * cleanup pending, keep hw_dpy_id & pending sink mask intact, skip monitor power-off. */
@@ -2148,7 +2167,7 @@ int main(void) {{
     assert(!dev.heads[0].hw_dsc_enabled && dev.heads[0].hw_dpy_id == 0x2000U);
     assert(dev.dsc_teardown_sink_mask == 0x2000U);
     assert(dev.dsc_teardown_fec_mask == 0U && dev.dsc_teardown_fec_ready_mask == 0U);
-    assert(eval_needs_modeset(&dev.heads[0], &re_commit));
+    assert(eval_needs_modeset(&dev, &dev.heads[0], &re_commit));
 
     /* 3. Cleanup-only retry resumes sink teardown & monitor power-off WITHOUT reserving Core
      * ring space or submitting another Core detach (even when Core ring is full!). */
@@ -2349,6 +2368,7 @@ typedef int64_t s64;
 #define __user
 #define U64_MAX (~0ULL)
 #define pr_warn(...) ((void)0)
+#define pr_err(...) ((void)0)
 #define NV_RS_KMS_MAX_HEADS   4U
 #define NV_KMS_H_DEVICE       0x00080001U
 #define NV_KMS_H_NVDISPLAY    0x00080004U
@@ -2521,6 +2541,7 @@ static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
     log_ev_push(EV_CORE_DETACH, mock_idle_ok ? 1U : 0U);
     return mock_idle_ok;
 }}
+static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *d) {{ (void)d; return true; }}
 static u32 kms_rm_free_status(u32 root, u32 parent, u32 old) {{
     (void)root; (void)parent;
     if (old == NV_KMS_H_NVDISPLAY) {{
@@ -3032,6 +3053,7 @@ typedef int64_t s64;
 #define __user
 #define U64_MAX (~0ULL)
 #define pr_warn(...) ((void)0)
+#define pr_err(...) ((void)0)
 #define GFP_KERNEL 0
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_KMS_H_DEVICE 0x00080001U
@@ -3041,6 +3063,7 @@ typedef int64_t s64;
 struct list_head {{ struct list_head *next, *prev; }};
 #define LIST_HEAD(name) struct list_head name = {{ &(name), &(name) }}
 static inline void INIT_LIST_HEAD(struct list_head *l) {{ l->next = l; l->prev = l; }}
+static inline bool list_empty(const struct list_head *l) {{ return l->next == l; }}
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {{
     struct list_head *p = h->prev;
     n->next = h; n->prev = p; p->next = n; h->prev = n;
@@ -3127,7 +3150,7 @@ struct nv_rs_kms_device {{
     struct list_head link;
     struct list_head closing_link;
     u32 refcount, gpu_id, h_client, num_heads;
-    bool rm_open, hw_channels_ready;
+    bool rm_open, hw_channels_ready, retired;
     struct nv_rs_kms_gpu_caps caps;
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
@@ -3584,8 +3607,13 @@ typedef int32_t s32;
 #define NVDISP_WIN_SET_SIZE_OUT 0x0124U
 #define NVDISP_WIN_SET_CONTROL 0x0128U
 #define NVDISP_WIN_UPDATE 0x0200U
+#define NVDISP_WIN_SET_INPUT_SCALER 0x02a8U
+#define NVDISP_WIN_SET_COMP_CTRL 0x02ecU
+#define NVDISP_WIN_SET_COMP_ALPHA 0x02f0U
+#define NVDISP_WIN_SET_COMP_FACTOR 0x02f4U
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited pr_warn
+static inline void usleep_range(unsigned long lo, unsigned long hi) {{ (void)lo; (void)hi; }}
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
 static inline void writel(u32 v, void *p) {{ (void)v; (void)p; }}
@@ -3599,7 +3627,9 @@ struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
+    bool hw_hdmi_packets_ok, hw_scanout_live;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
+    u32 hw_hdmi_pkt_tries, hw_max_px;
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings hw_mode;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
@@ -3663,6 +3693,8 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
 }}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{ (void)c; (void)put; detach_kickoff_calls++; }}
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; return mock_idle_ok; }}
+static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *d) {{ (void)d; return true; }}
+static bool kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 head) {{ (void)d; (void)dpy; (void)head; return true; }}
 static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb) {{ (void)d; (void)dpy; return fb; }}
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{
     (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A;
@@ -3719,6 +3751,7 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 
 {drain_fn}
 {rollback_fn}
 {quiesce_enable_fn}
+{extract_function(source, "static u32 kms_c67d_max_px(")}
 {extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
 {commit_fn}
 
