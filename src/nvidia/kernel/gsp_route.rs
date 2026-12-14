@@ -1108,23 +1108,55 @@ fn class_list_gmc(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
     }
     let db = local_class_db(nv_rs_core::profile::current(), id.architecture, id.implementation)?;
     let seen = g.engine_topology();
-    let (count, st) = match class_list_into(db, &seen, CLASSLIST_MAX, |i, class| {
+    let r = class_list_into(db, &seen, CLASSLIST_MAX, |i, class| {
         wr(params, 4 + 4 * i, class)
-    }) {
+    });
+    Some(class_list_status(params, r))
+}
+
+/// `deviceCtrlCmdGpuGetClasslistV2_IMPL` of the 580.178.04 CPU-RM on an AD10x, from its class database
+/// ([`nv_rs_core::gpu::class_list_gmc::class_list_580_into`]); the PMU re-add uses the GSP-RM answer asked once at
+/// boot (`Ga10xGpu::gsp_lists_pmu_class`, as stock's `_nv042134rm` at state init). Writes only `numClasses` and the
+/// listed entries. `None`: not a board the 580 list is enabled for (`Ga10xGpu::class_list_580`).
+#[inline(never)]
+fn class_list_580(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
+    use nv_rs_core::gpu::class_list_gmc::{ad10x_db_580, class_list_580_into, CLASSLIST_MAX};
+    if !g.class_list_580 || params.len() < 4 + 4 * CLASSLIST_MAX {
+        return None;
+    }
+    let db = ad10x_db_580(g.boot_id().implementation)?;
+    let seen = g.engine_topology();
+    let r = class_list_580_into(db, &seen, g.gsp_lists_pmu_class, CLASSLIST_MAX, |i, class| {
+        wr(params, 4 + 4 * i, class)
+    });
+    Some(class_list_status(params, r))
+}
+
+/// `numClasses` and the status of a class list built into `params` (INVALID_PARAM_STRUCT when it did not fit).
+fn class_list_status(params: &mut [u8], r: Result<usize, usize>) -> u32 {
+    let (count, st) = match r {
         Ok(n) => (n, 0),
         Err(n) => (n, ST_INVALID_PARAM_STRUCT),
     };
     wr(params, 0, count as u32);
-    Some(st)
+    st
+}
+
+/// The CPU-RM's own `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` answer on an AD10x: 615's ([`class_list_gmc`]) or
+/// 580.178.04's ([`class_list_580`]); `None` elsewhere.
+fn class_list_cpu_rm(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
+    if g.gmc() {
+        class_list_gmc(g, params)
+    } else {
+        class_list_580(g, params)
+    }
 }
 
 /// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (804 B) for every path that builds it (the control itself and its v1 form):
-/// under 615 the CPU-RM's own answer ([`class_list_gmc`]), otherwise GSP-RM's.
+/// on an AD10x the CPU-RM's own answer ([`class_list_cpu_rm`]), otherwise GSP-RM's.
 fn class_list_v2(g: &mut Ga10xGpu, client: u32, object: u32, v2: &mut [u8]) -> Result<u32, i32> {
-    if g.gmc() {
-        if let Some(st) = class_list_gmc(g, v2) {
-            return Ok(st);
-        }
+    if let Some(st) = class_list_cpu_rm(g, v2) {
+        return Ok(st);
     }
     g.rm_control(client, object, 0x0080_0292, v2)
 }
@@ -1683,12 +1715,13 @@ pub(crate) fn pre(
             return Some(0);
         }
         // NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 under 615: CPU-RM's own answer from its class database (stock does not
-        // ask GSP-RM, whose list differs: `nv_rs_core::gpu::class_list_gmc`)
-        0x0080_0292 if g.gmc() && m.is_device() => {
-            if let Some(st) = class_list_gmc(g, params) {
+        // NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 on an AD10x (580 and 615): CPU-RM's own answer from its class database
+        // (stock does not forward it to GSP-RM, whose list differs: `nv_rs_core::gpu::class_list_gmc`)
+        0x0080_0292 if m.is_device() => {
+            if let Some(st) = class_list_cpu_rm(g, params) {
                 wr(top, 28, st);
                 trace(
-                    b"kernel-side: class list of the profile (count, status)\0",
+                    b"kernel-side: CPU-RM class list (count, status)\0",
                     rd(params, 0),
                     st,
                     0,
