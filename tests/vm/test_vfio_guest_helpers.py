@@ -697,6 +697,14 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             self.assertEqual((dst_dir / "nvidia.ko").read_bytes(), b"NVKO")
             self.assertEqual((dst_dir / "nvidia-uvm.ko").read_bytes(), b"UVMKO")
 
+    def test_stage_stock_kmods_requires_nvidia_ko(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src"
+            src_dir.mkdir()
+            (src_dir / "nvidia-uvm.ko").write_bytes(b"UVMKO")
+            self.assertFalse(vfio.stage_stock_kmods(src_dir, Path(td) / "dst"))
+            self.assertFalse(vfio.stage_stock_kmods(Path(td) / "missing", Path(td) / "dst"))
+
 
 class StockLoadBlockTests(unittest.TestCase):
     def test_drm_insmod_is_best_effort(self) -> None:
