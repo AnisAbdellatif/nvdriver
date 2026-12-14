@@ -206,27 +206,19 @@ class KmsCloseOrdering(unittest.TestCase):
 
     def test_root_free_precedes_resource_release(self):
         close = func(self.src, "kms_close_device")
-        self.assertNotIn("nv_rs_modeset_dma_free", close)
-        self.assertNotIn("kms_free_memory_entry", close)
-        self.assertNotIn("nv_rs_modeset_close_gpu", close)
-        free = close.index("kms_rm_free(dev->h_client, 0, dev->h_client) != 0U")
-        self.assertIn("nv_rs_kms_pending_roots", close[free:close.index("kms_finish_close(dev);")])
-        self.assertLess(free, close.index("kms_finish_close(dev);"))
+        free = close.index("root_st = kms_rm_free_status(h_client, 0, h_client);")
+        for later in ("kms_free_memory_entry(dev, entry)", "nv_rs_modeset_dma_free(&dev->core_pb)",
+                      "nv_rs_modeset_close_gpu", "kfree(dev);"):
+            self.assertLess(free, close.index(later), later)
 
-    def test_finish_close_releases_pages_pushbuffers_and_gpu(self):
-        fin = func(self.src, "kms_finish_close")
-        for need in ("kms_free_memory_entry", "nv_rs_modeset_dma_free(&dev->core_pb)",
-                     "nv_rs_modeset_close_gpu", "kfree(dev)"):
-            self.assertIn(need, fin)
-
-    def test_retry_finishes_only_after_free_and_leaks_on_forced_exit(self):
-        retry = func(self.src, "kms_retry_pending_roots")
-        self.assertIn("kms_finish_close(dev)", retry)
-        self.assertNotIn("kfree(dev)", retry)  # forced exit leaks the whole session
-        self.assertIn("leaking display session", retry)
-        # finish runs outside nv_rs_kms_lock (it may sleep in close_gpu)
-        self.assertLess(retry.index("mutex_unlock(&nv_rs_kms_lock)"), retry.index("kms_finish_close(dev)"))
-        self.assertNotIn("kms_retry_pending_roots_locked", self.src)
+    def test_failed_root_free_retains_what_channels_can_fetch(self):
+        close = func(self.src, "kms_close_device")
+        self.assertRegex(close, r"if \(root_freed\) \{\s*if \(dev->core_pb\.os_handle\)\s*nv_rs_modeset_dma_free")
+        self.assertIn("list_add_tail(&ret->link, &nv_rs_retained_session_list);", close)
+        mem = close[close.index("mutex_lock(&nv_rs_kms_lock);\n\tif (client_freed) {"):]
+        self.assertLess(mem.index("kms_free_memory_entry(dev, entry)"), mem.index("} else if (!list_empty(&dev->mem_list)) {"))
+        self.assertIn("leaking display memory", mem)
+        self.assertNotIn("nv_rs_kms_pending_roots", self.src)
 
 
 class KmsIdleQueryAndAbi(unittest.TestCase):
@@ -248,14 +240,6 @@ class KmsIdleQueryAndAbi(unittest.TestCase):
         self.assertIn("int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops, size_t ops_size);", self.hdr)
         self.assertRegex(self.src, r"ops_size != sizeof\(\*out_ops\)")
 
-    def test_root_free_retry_is_bounded(self):
-        retry = func(self.src, "kms_retry_pending_roots")
-        self.assertIn("NV_RS_KMS_ROOT_FREE_TRIES", self.src)
-        self.assertIn("dev->root_free_tries++", retry)
-        # the worker is re-armed only for sessions still within their budget
-        self.assertRegex(retry, r"pending \|= dev->root_free_tries < NV_RS_KMS_ROOT_FREE_TRIES;")
-        self.assertNotRegex(retry, r"pending = !list_empty")
-
     def test_hdmi_packet_failure_is_logged_on_both_send_sites(self):
         self.assertEqual(self.src.count("HDMI AVI/GCP"), 2)
 
@@ -264,7 +248,7 @@ class KmsCommitCacheContract(unittest.TestCase):
         c = func(MODESET.read_text(), "kms_hw_commit_head")
         self.assertNotIn("hw_fb_width", c)
         self.assertIn("hs->hw_max_px != kms_c67d_max_px(commit->fb_width, commit->mode.hdisplay)", c)
-        self.assertIn("core_channel_class >= 0xc67dU &&", c[:c.index("cursor_changed =")])
+        self.assertIn("core_channel_class >= 0xc57dU &&", c[:c.index("cursor_changed =")])
 
     def test_unconfirmed_cursor_core_update_invalidates_the_cache(self):
         c = func(MODESET.read_text(), "kms_hw_commit_head")

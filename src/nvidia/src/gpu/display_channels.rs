@@ -121,9 +121,9 @@ impl DispChannelClass {
                 Ok(Self::CursorImm)
             }
             0x917b => Ok(Self::OverlayImm),
-            0x927c => Ok(Self::Base),
-            0x947d | 0x957d | 0x977d | 0x987d | 0xc37d | 0xc57d | 0xc67d | 0xc77d | 0xc97d
-            | 0xca7d | 0xcb7d | 0xcc7d => Ok(Self::Core),
+            0x917c | 0x927c => Ok(Self::Base),
+            0x917d | 0x927d | 0x947d | 0x957d | 0x977d | 0x987d | 0xc37d | 0xc57d | 0xc67d
+            | 0xc77d | 0xc97d | 0xca7d | 0xcb7d | 0xcc7d => Ok(Self::Core),
             0x917e => Ok(Self::Overlay),
             0xc37b | 0xc57b | 0xc67b | 0xc97b | 0xca7b | 0xcb7b | 0xcc7b => Ok(Self::WindowImm),
             0xc37e | 0xc57e | 0xc67e | 0xc97e | 0xca7e | 0xcb7e | 0xcc7e => Ok(Self::Window),
@@ -254,7 +254,7 @@ pub const fn nvdisp_user_area(class: DispChannelClass, channel_num: u32) -> Disp
 /// at `0x6f0000`.
 pub const fn disp_sf_user_area(family: ArchFamily) -> DispUserArea {
     let offset = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
             regs::NV_UDISP_EVO_SFUSER_BASE
         }
         ArchFamily::Volta
@@ -2324,7 +2324,10 @@ impl DisplayEngineState {
             // allocates 0x927c base channels per head even on NvDisplay
             // (`_nv003145kms+0x6e` loops `dev+0x25c` heads), while the NvDisplay
             // numbering rule (`_nv025217rm`) rejects that class.
-            let is_evo_class = matches!(rm_class, 0x917a | 0x917b | 0x917e | 0x927c);
+            let is_evo_class = matches!(
+                rm_class,
+                0x917a | 0x917b | 0x917c | 0x917d | 0x917e | 0x927c | 0x927d
+            );
             if is_nvdisp && !is_evo_class {
                 let hmask = if self.active_head_mask != 0 {
                     self.active_head_mask
@@ -3132,7 +3135,10 @@ impl DisplayEngineState {
                 Some(NV_OK)
             }
             ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE => {
-                if params.len() < 16 {
+                let min_len =
+                    crate::rmapi::abi::system_get_active_param_size(crate::rmapi::abi::current())
+                        as usize;
+                if params.len() < min_len {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
                 // No production caller applies modesets to this model in the
@@ -3146,6 +3152,10 @@ impl DisplayEngineState {
                     return None;
                 }
                 wr_u32(params, 0x0c, self.active_display_mask);
+                if params.len() >= 20 {
+                    // R620 appended `staleSorIndex` (+0x10, ctrl0073system.h:669).
+                    wr_u32(params, 0x10, 0);
+                }
                 Some(NV_OK)
             }
             ctrl::NV0073_CTRL_CMD_SYSTEM_GET_HEAD_ROUTING_MAP => {
@@ -3738,17 +3748,20 @@ mod tests {
             DispChannelClass::from_rm_class(0x917b),
             Ok(DispChannelClass::OverlayImm)
         );
-        assert_eq!(
-            DispChannelClass::from_rm_class(0x927c),
-            Ok(DispChannelClass::Base)
-        );
+        for c in [0x917c, 0x927c] {
+            assert_eq!(
+                DispChannelClass::from_rm_class(c),
+                Ok(DispChannelClass::Base)
+            );
+            assert!(DispChannelClass::from_rm_class(c).unwrap().is_dma());
+        }
         assert_eq!(
             DispChannelClass::from_rm_class(0x917e),
             Ok(DispChannelClass::Overlay)
         );
         for c in [
-            0x947d, 0x957d, 0x977d, 0x987d, 0xc37d, 0xc57d, 0xc67d, 0xc77d, 0xc97d, 0xca7d, 0xcb7d,
-            0xcc7d,
+            0x917d, 0x927d, 0x947d, 0x957d, 0x977d, 0x987d, 0xc37d, 0xc57d, 0xc67d, 0xc77d, 0xc97d,
+            0xca7d, 0xcb7d, 0xcc7d,
         ] {
             assert_eq!(
                 DispChannelClass::from_rm_class(c),
@@ -5377,6 +5390,38 @@ mod tests {
             Some(NV_OK)
         );
         assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 0x04);
+
+        // R620 20-byte struct: under R580 clears trailing `staleSorIndex`; under GMC rejects 16 B
+        // and serves 20 B cleanly.
+        let mut p20 = [0xffu8; 20];
+        assert_eq!(
+            routed.handle_nv0073_ctrl(ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE, &mut p20, &mut irqs),
+            Some(NV_OK)
+        );
+        assert_eq!(u32::from_le_bytes(p20[12..16].try_into().unwrap()), 0x04);
+        assert_eq!(u32::from_le_bytes(p20[16..20].try_into().unwrap()), 0);
+
+        crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+        let mut p16_gmc = [0u8; 16];
+        let mut p20_gmc = [0xffu8; 20];
+        let r16 = routed.handle_nv0073_ctrl(
+            ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE,
+            &mut p16_gmc,
+            &mut irqs,
+        );
+        let r20 = routed.handle_nv0073_ctrl(
+            ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE,
+            &mut p20_gmc,
+            &mut irqs,
+        );
+        crate::rmapi::abi::set_thread_override(None);
+        assert_eq!(r16, Some(NV_ERR_INVALID_ARGUMENT));
+        assert_eq!(r20, Some(NV_OK));
+        assert_eq!(
+            u32::from_le_bytes(p20_gmc[12..16].try_into().unwrap()),
+            0x04
+        );
+        assert_eq!(u32::from_le_bytes(p20_gmc[16..20].try_into().unwrap()), 0);
     }
 
     #[test]

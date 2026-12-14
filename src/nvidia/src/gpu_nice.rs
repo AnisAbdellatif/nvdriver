@@ -19,8 +19,8 @@ pub const MAX_TRACKED_PIDS: usize = 64;
 pub const MAX_OVERRIDE_ONLY_PIDS: usize = 16;
 /// Maximum simultaneously tracked active TSGs (`0xa06c`).
 pub const MAX_TRACKED_TSGS: usize = 256;
-/// Maximum simultaneously tracked channel handles across active TSGs.
-pub const MAX_TRACKED_CHANNELS: usize = 512;
+/// Maximum simultaneously tracked channel handles across active TSGs: one per channel ID of a GPU.
+pub const MAX_TRACKED_CHANNELS: usize = 2048;
 /// Maximum runtime-configurable extra desktop/compositor comm names.
 pub const MAX_CUSTOM_DESKTOP_COMMS: usize = 16;
 /// Number of periodic poller ticks (~250ms each) to back off after an ambiguous/timed-out
@@ -126,6 +126,81 @@ impl InterleaveLevel {
             Self::Medium => "MED",
             Self::High => "HIGH",
         }
+    }
+}
+
+/// Returns `true` when the active RM control table still gates `cmd` behind `RS_ACCESS_NICE`
+/// or `RMCTRL_FLAGS_PRIVILEGED_IF_RS_ACCESS_DISABLED` (`0x20`).
+///
+/// In 580.178.04 and 615.71.09, `0xa06c_0107` and `0xa06f_0109` carry `(flags=0x10028, acc=2)`;
+/// in 620.85.02+, both flags were dropped (`flags=0x10008, acc=0`) and access control moved into
+/// kfifoValidateInterleaveLevelAccess_IMPL (kernel_fifo.c:4408-4449).
+pub fn interleave_table_requires_nice(cmd: u32) -> bool {
+    crate::rmapi::server::control_info(cmd)
+        .is_none_or(|m| m.access_right != 0 || (m.flags & 0x20) != 0)
+}
+
+/// Returns `true` when a `SET_INTERLEAVE_LEVEL` (`0xa06c_0107` / `0xa06f_0109`) request is
+/// permitted for the calling task.
+///
+/// - When `table_requires_nice` is `true` (580.178.04, 615.71.09), unprivileged callers are
+///   denied unless `gpu_desktop_boost` permits `HIGH` (`eff_level == 2 && can_unpriv_high`).
+/// - When `table_requires_nice` is `false` (620.85.02+), matching stock
+///   kfifoValidateInterleaveLevelAccess_IMPL, unprivileged callers may set `LOW` (`0`) or
+///   `MEDIUM` (`1`), while requesting or applying `HIGH` (`2`) still requires `CAP_SYS_NICE`
+///   or `can_unpriv_high`.
+pub const fn interleave_level_permitted(
+    table_requires_nice: bool,
+    req_level: u32,
+    eff_level: u32,
+    has_nice_cap: bool,
+    can_unpriv_high: bool,
+) -> bool {
+    if req_level > 2 || eff_level > 2 {
+        return false;
+    }
+    if has_nice_cap {
+        return true;
+    }
+    if table_requires_nice {
+        eff_level == 2 && can_unpriv_high
+    } else {
+        (req_level != 2 && eff_level != 2) || can_unpriv_high
+    }
+}
+
+/// Returns the status for `SET_INTERLEAVE_LEVEL` (`0xa06c_0107` / `0xa06f_0109`) when `level > 2`.
+///
+/// - When `table_requires_nice` is `true` (580.178.04, 615.71.09): CPU-RM sends the RPC to GSP-RM
+///   first and converts any non-OK RPC status (`INVALID_ARGUMENT` from `kchangrpSetInterleaveLevel`)
+///   to `NOT_SUPPORTED` via `NV_CHECK_OR_RETURN(LEVEL_INFO, status == NV_OK, NV_ERR_NOT_SUPPORTED)`.
+/// - When `table_requires_nice` is `false` (620.73.04+): `kchangrpapiCtrlCmdSetInterleaveLevel_IMPL`
+///   (`kernel_channel_group_api.c:1408-1413`) and `kchannelCtrlCmdSetInterleaveLevel_IMPL`
+///   (`kernel_channel.c:3264-3269`) call `kfifoValidateInterleaveLevelAccess_IMPL`
+///   (`kernel_fifo.c:4408-4419`) before `NV_RM_RPC_CONTROL`, returning `INVALID_ARGUMENT`.
+pub const fn interleave_invalid_level_status(table_requires_nice: bool) -> nv_rs_abi::NvStatus {
+    if table_requires_nice {
+        crate::rmapi::status::NOT_SUPPORTED
+    } else {
+        crate::rmapi::status::INVALID_ARGUMENT
+    }
+}
+
+/// Maps a non-OK `SET_INTERLEAVE_LEVEL` GSP-RM RPC status to the CPU-RM return status.
+///
+/// - When `table_requires_nice` is `true` (580.178.04, 615.71.09):
+///   `NV_CHECK_OR_RETURN(LEVEL_INFO, status == NV_OK, NV_ERR_NOT_SUPPORTED)` collapses RPC errors
+///   to `NOT_SUPPORTED`.
+/// - When `table_requires_nice` is `false` (620.73.04+): `NV_CHECK_OK_OR_RETURN(LEVEL_INFO, status)`
+///   propagates `rpc_status` directly.
+pub const fn interleave_rpc_error_status(
+    table_requires_nice: bool,
+    rpc_status: nv_rs_abi::NvStatus,
+) -> nv_rs_abi::NvStatus {
+    if table_requires_nice {
+        crate::rmapi::status::NOT_SUPPORTED
+    } else {
+        rpc_status
     }
 }
 
@@ -643,6 +718,9 @@ impl ChannelPreemptState {
 #[derive(Clone, Copy)]
 struct ChannelEntry {
     active: bool,
+    /// GPU the parent TSG was created on.  A channel handle is meaningless without it: the numeric
+    /// client can belong to another session on another GPU.
+    gpu: u32,
     client: u32,
     tsg_handle: u32,
     channel_handle: u32,
@@ -658,6 +736,7 @@ impl ChannelEntry {
     const fn empty() -> Self {
         Self {
             active: false,
+            gpu: 0,
             client: 0,
             tsg_handle: 0,
             channel_handle: 0,
@@ -1370,6 +1449,7 @@ impl GpuNiceTable {
     fn record_channel_membership(
         &mut self,
         client: u32,
+        gpu: u32,
         tsg_handle: u32,
         channel_handle: u32,
         has_gr_object: bool,
@@ -1381,6 +1461,7 @@ impl GpuNiceTable {
                 && self.channels[i].client == client
                 && self.channels[i].channel_handle == channel_handle
             {
+                self.channels[i].gpu = gpu;
                 self.channels[i].tsg_handle = tsg_handle;
                 if has_gr_object {
                     self.channels[i].has_gr_object = true;
@@ -1395,6 +1476,7 @@ impl GpuNiceTable {
         if let Some(slot) = free_slot {
             self.channels[slot] = ChannelEntry {
                 active: true,
+                gpu,
                 client,
                 tsg_handle,
                 channel_handle,
@@ -1476,6 +1558,7 @@ impl GpuNiceTable {
             {
                 if !self.record_channel_membership(
                     client,
+                    self.tsgs[i].gpu_id,
                     tsg_handle,
                     channel_handle,
                     has_gr_object,
@@ -2113,14 +2196,29 @@ impl GpuNiceTable {
     }
 
     /// Removes all TSGs and channels belonging to `client`.
+    ///
+    /// Kept for the callers that have no GPU authorization to narrow by; the free path uses
+    /// [`Self::remove_client_scoped`] instead.
     pub fn remove_client(&mut self, client: u32) {
+        self.remove_client_scoped(client, None);
+    }
+
+    /// Removes the TSGs and channels of `client` that belong to one of `authorized`.
+    ///
+    /// A client handle is a per-file name, not an identity: after a refused firmware free the same
+    /// number can already belong to another session on another GPU, whose records must survive the
+    /// retry.  `None` keeps the historical behaviour and matches every GPU that tracks the number.
+    pub fn remove_client_scoped(&mut self, client: u32, authorized: Option<&[u32]>) {
         if client == 0 {
             return;
         }
         let mut changed = false;
         let mut i = 0usize;
         while i < MAX_TRACKED_TSGS {
-            if self.tsgs[i].active && self.tsgs[i].client == client {
+            if self.tsgs[i].active
+                && self.tsgs[i].client == client
+                && Self::gpu_is_authorized(authorized, self.tsgs[i].gpu_id)
+            {
                 self.tsgs[i] = TsgEntry::empty();
                 changed = true;
             }
@@ -2128,13 +2226,23 @@ impl GpuNiceTable {
         }
         let mut c = 0usize;
         while c < MAX_TRACKED_CHANNELS {
-            if self.channels[c].active && self.channels[c].client == client {
+            if self.channels[c].active
+                && self.channels[c].client == client
+                && Self::gpu_is_authorized(authorized, self.channels[c].gpu)
+            {
                 self.channels[c] = ChannelEntry::empty();
             }
             c += 1;
         }
         if changed {
             self.recompute_pid_tsg_counts();
+        }
+    }
+
+    fn gpu_is_authorized(authorized: Option<&[u32]>, gpu: u32) -> bool {
+        match authorized {
+            None => true,
+            Some(list) => list.contains(&gpu),
         }
     }
 
@@ -3462,6 +3570,34 @@ mod tests {
         tbl.remove_gpu(1);
         assert_eq!(tbl.active_tsg_count(), 0);
         assert_eq!(tbl.active_pid_count(), 0);
+    }
+
+    #[test]
+    fn scoped_client_cleanup_leaves_the_other_gpu_alone() {
+        // A's firmware free on GPU0 was refused and is retried later.  B has meanwhile reused the
+        // same numeric client handle on GPU1 and registered a TSG there, so the retry may only
+        // clear the records of the GPUs it was authorized for.
+        const CLIENT: u32 = 0xc1d0_0001;
+        let mut tbl = GpuNiceTable::new();
+        assert!(tbl
+            .register_tsg(4242, 1000, 1000, b"blender", false, 0, 1, CLIENT, 0x100, 7, 0)
+            .is_some());
+        assert!(tbl.attach_channel(CLIENT, 0x100, 0x200, false).is_some());
+        assert_eq!(tbl.active_tsg_count(), 1);
+
+        // A's retry was authorized on GPU0 only: B's TSG and channel must stay.
+        tbl.remove_client_scoped(CLIENT, Some(&[0]));
+        assert_eq!(tbl.active_tsg_count(), 1);
+        assert_eq!(tbl.tsg_for_channel(CLIENT, 0x200), Some((1, 0x100)));
+
+        // B keeps taking part in the policy sync the host asked for.
+        tbl.mark_tsg_needs_sync(CLIENT, 0x100);
+        assert!(tbl.pop_next_sync().is_some());
+
+        // The authorization is what narrowed the cleanup: the same call on GPU1 clears them.
+        tbl.remove_client_scoped(CLIENT, Some(&[1]));
+        assert_eq!(tbl.active_tsg_count(), 0);
+        assert_eq!(tbl.tsg_for_channel(CLIENT, 0x200), None);
     }
 
     #[test]
@@ -6175,5 +6311,74 @@ mod tests {
             tbl.pid_summary(2).unwrap().applied_preempt,
             PreemptionHint::FINE_GRAINED
         );
+    }
+
+    #[test]
+    fn interleave_level_access_matches_580_615_vs_620_tables() {
+        // Out-of-range levels are always rejected.
+        assert!(!interleave_level_permitted(false, 3, 1, true, true));
+        assert!(!interleave_level_permitted(false, 1, 3, true, true));
+
+        // Privileged callers (CAP_SYS_NICE / CAP_SYS_ADMIN) are always permitted for 0..=2.
+        for req in 0..=2 {
+            for table_nice in [true, false] {
+                assert!(interleave_level_permitted(
+                    table_nice, req, req, true, false
+                ));
+            }
+        }
+
+        // 580 / 615 (table_requires_nice = true): unprivileged LOW/MEDIUM denied, HIGH needs boost.
+        assert!(!interleave_level_permitted(true, 0, 0, false, false));
+        assert!(!interleave_level_permitted(true, 1, 1, false, false));
+        assert!(!interleave_level_permitted(true, 2, 1, false, false));
+        assert!(!interleave_level_permitted(true, 2, 2, false, false));
+        assert!(interleave_level_permitted(true, 2, 2, false, true));
+
+        // 620 / 621 (table_requires_nice = false): unprivileged LOW/MEDIUM permitted; HIGH still
+        // denied unless CAP_SYS_NICE or can_unpriv_high (even if policy clamped eff_level to 1).
+        assert!(interleave_level_permitted(false, 0, 0, false, false));
+        assert!(interleave_level_permitted(false, 0, 1, false, false));
+        assert!(interleave_level_permitted(false, 1, 1, false, false));
+        assert!(!interleave_level_permitted(false, 2, 1, false, false));
+        assert!(!interleave_level_permitted(false, 2, 2, false, false));
+        assert!(!interleave_level_permitted(false, 1, 2, false, false));
+        assert!(interleave_level_permitted(false, 2, 2, false, true));
+        assert!(interleave_level_permitted(false, 1, 2, false, true));
+
+        // Verify live control table flags and level>2 / RPC error statuses across 580, 615, 620, 621.
+        assert_eq!(
+            interleave_invalid_level_status(true),
+            crate::rmapi::status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            interleave_invalid_level_status(false),
+            crate::rmapi::status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            interleave_rpc_error_status(true, crate::rmapi::status::INVALID_ARGUMENT),
+            crate::rmapi::status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            interleave_rpc_error_status(false, crate::rmapi::status::INVALID_ARGUMENT),
+            crate::rmapi::status::INVALID_ARGUMENT
+        );
+        for cmd in [
+            CMD_TSG_SET_INTERLEAVE_LEVEL,
+            CMD_CHANNEL_SET_INTERLEAVE_LEVEL,
+        ] {
+            crate::profile::set_thread_override(Some(None));
+            assert!(interleave_table_requires_nice(cmd), "580 {cmd:#x}");
+
+            crate::profile::set_thread_override(Some(Some(&crate::profile::v615_71_09::PROFILE)));
+            assert!(interleave_table_requires_nice(cmd), "615 {cmd:#x}");
+
+            crate::profile::set_thread_override(Some(Some(&crate::profile::v620_85_02::PROFILE)));
+            assert!(!interleave_table_requires_nice(cmd), "620 {cmd:#x}");
+
+            crate::profile::set_thread_override(Some(Some(&crate::profile::v621_73_03::PROFILE)));
+            assert!(!interleave_table_requires_nice(cmd), "621 {cmd:#x}");
+        }
+        crate::profile::set_thread_override(None);
     }
 }

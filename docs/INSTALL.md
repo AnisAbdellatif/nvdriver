@@ -37,6 +37,15 @@ sudo dnf install -y \
   kernel-devel-"$(uname -r)" kernel-headers
 ```
 
+`tools/validate_all.sh --offline` also runs the host sanitizer fixtures, so the
+sanitizer runtimes must be present even when the kernel build succeeds without
+them. Install the package that matches the compiler's libasan soname: on
+Fedora/Nobara and Arch that is `libasan`/`libubsan` (gcc 14+, providing
+`libasan.so.8`), on Ubuntu/Debian `libasan8`/`libubsan1` (Ubuntu 22.04's GCC 11
+uses `libasan6`/`libubsan6` and reports `libasan.so.6`). A version mismatch
+leaves the same failure: without a matching runtime the `test_file_cleanup` step
+stops with `libasan.so.8: cannot open shared object file`.
+
 ### NixOS
 
 NixOS does not populate `/lib/modules/$(uname -r)/build` or writable `/lib/modules` / `/etc/modprobe.d` paths like conventional FHS distributions. Enter a build shell that includes the matching kernel development tree (replace `linuxPackages` with your configured `boot.kernelPackages` attribute, e.g. `linuxPackages_latest`):
@@ -138,6 +147,30 @@ What `./install.sh` does automatically:
 | `SKIP_VOLTA_FOREVER=1` | `SKIP_VOLTA_FOREVER=1 ./install.sh` | Skip automatic `volta-forever` installation on Volta (V100) GPUs. |
 | `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Pass options to the immediate `modprobe nvidia_rs` load. With the default `CONFIGURE_MODPROBE=1`, the installer also saves them in `/etc/modprobe.d/nvdriver.conf`. Set `CONFIGURE_MODPROBE=0` to leave modprobe configuration untouched. If the initramfs includes the configuration, rebuild it before rebooting (Step 5). |
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
+
+#### Read-only installation preflight
+
+Before building or replacing a working driver, run:
+
+```sh
+python3 tools/install_preflight.py
+```
+
+The JSON report distinguishes unreadable or missing prepared kernel files,
+a mismatched kernel release, module-version/signature settings, compiler
+availability, Secure Boot state, PCI device ownership and visible firmware
+files across the base, updates and target-release firmware roots, including
+the private nvdriver store. Explicit RUSTC overrides are checked as a single
+executable pathname, matching the build, without running the compiler. Malformed or duplicate reported boolean flags are unverified, with no raw assignment values disclosed. Disagreements between readable `.config` and `include/config/auto.conf` are also reported as unverified. The report distinguishes parsed, missing, inaccessible and undecodable configuration files. Source-only values are identified separately; an undecodable prepared configuration cannot confirm them. It performs no build, signing, GPU access or system modification.
+For a different prepared kernel tree, use `--kernel-release` and
+`--kernel-output`; otherwise the tool follows the build's environment
+overrides. Missing information is explicitly reported; this is advisory
+diagnostics, not an installation gate or proof of driver compatibility.
+The report does not explicitly collect hostnames, GPU UUIDs or absolute user
+paths. Kernel release strings (`running_kernel`, `target_kernel` and
+`kernel_build.configured_release`) are reported verbatim and may contain a
+hostname or other identifying build label. Review these fields and the rest
+of the report before sharing.
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
@@ -277,7 +310,9 @@ done
 
 ### `Failed to initialize NVML: GPU access blocked by the operating system`
 
-Stock `libnvidia-ml.so` and `libcuda.so` check `/sys/module/nvidia/initstate == "live"` before opening `/dev/nvidia0`. When `nvidia_rs.ko` is loaded without stock `nvidia.ko`, `/sys/module/nvidia` does not exist unless presented via a mount namespace:
+Stock `libnvidia-ml.so` and `libcuda.so` check `/sys/module/nvidia/initstate == "live"` before opening `/dev/nvidia0`. When `nvidia_rs.ko` owns the major-195 nodes (`/dev/nvidiactl`, `/dev/nvidia0`), through the standard registration or `compat_chardev_major=1` (the Stage 1 desktop scripts), it presents `/sys/module/nvidia` itself as a link to `/sys/module/nvidia_rs`. Check with `cat /sys/module/nvidia/initstate` (prints `live`).
+
+When it does not own those nodes, `/sys/module/nvidia` does not exist unless presented via a mount namespace:
 
 1. Make sure `/etc/modprobe.d/nvdriver.conf` contains:
    ```text

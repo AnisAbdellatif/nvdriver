@@ -58,11 +58,21 @@ pub struct GpuTable {
     /// Per-GPU dirty bit set when a RUSD poll-mask update fails so a later request retries
     /// the surviving handles' union mask without needing heap/slab allocation.
     rusd_poll_dirty: [bool; MAX_GPUS],
+    /// Per-GPU flag set when the device sits behind a translating IOMMU (non-identity domain),
+    /// where raw physical BAR0/BAR1 PCIe P2P DMA would trigger IOMMU faults.
+    translating_iommu: [bool; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
     pub force_p2p: u32,
     pub props: SystemProps,
+}
+
+impl Gpu {
+    /// Releasing a file of this GPU now is the last release.
+    fn is_last_open(&self) -> bool {
+        self.opens == 1
+    }
 }
 
 impl GpuTable {
@@ -72,6 +82,7 @@ impl GpuTable {
             order: [NO_SLOT; MAX_GPUS],
             short_names: [[0; 64]; MAX_GPUS],
             rusd_poll_dirty: [false; MAX_GPUS],
+            translating_iommu: [false; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -94,6 +105,7 @@ impl GpuTable {
             i += 1;
         }
         self.rusd_poll_dirty[slot] = false;
+        self.translating_iommu[slot] = false;
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -115,6 +127,7 @@ impl GpuTable {
             i += 1;
         }
         self.rusd_poll_dirty[slot] = false;
+        self.translating_iommu[slot] = false;
         let position = self
             .order
             .iter()
@@ -142,14 +155,43 @@ impl GpuTable {
         gpu.attached = attached;
         Ok(())
     }
+    pub fn set_translating_iommu(&mut self, gpu_id: u32, flag: bool) {
+        if let Some(slot) = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+        {
+            self.translating_iommu[slot] = flag;
+        }
+    }
+    pub fn has_translating_iommu(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+            .is_some_and(|slot| self.translating_iommu[slot])
+    }
+    /// Returns `true` when raw physical BAR0/BAR1 PCIe P2P is permitted between `gpu_a` and
+    /// `gpu_b` (`force_p2p` enabled and neither GPU sits behind a translating IOMMU).
+    pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
+            && !self.has_translating_iommu(gpu_a)
+            && !self.has_translating_iommu(gpu_b)
+    }
 }
 
 impl GpuTable {
+    fn slot_of_minor(&self, minor: u32) -> Option<usize> {
+        self.gpus.iter().position(|gpu| {
+            gpu.as_ref()
+                .is_some_and(|gpu| gpu.card.minor_number == minor)
+        })
+    }
     fn by_minor(&mut self, minor: u32) -> Option<&mut Gpu> {
-        self.gpus
-            .iter_mut()
-            .flatten()
-            .find(|gpu| gpu.card.minor_number == minor)
+        let slot = self.slot_of_minor(minor)?;
+        self.gpus[slot].as_mut()
+    }
+    fn gpu_of_minor(&self, minor: u32) -> Option<&Gpu> {
+        self.gpus[self.slot_of_minor(minor)?].as_ref()
     }
     /// The lowest number below 32 for which `used` is false.
     fn lowest_free(&self, used: impl Fn(&AttachedGpu) -> u32) -> Option<u32> {
@@ -250,6 +292,13 @@ impl GpuTable {
             }
         }
     }
+    /// The GPU of the device node `minor` when releasing one of its files now is the last release
+    /// ([`Self::release`] detaches the GPU).
+    pub fn last_open_gpu(&self, minor: u32) -> Option<u32> {
+        self.gpu_of_minor(minor)
+            .filter(|gpu| gpu.is_last_open())
+            .map(|gpu| gpu.card.gpu_id)
+    }
     /// A file of the device node was released. Returns the GPU id when it was the last
     /// one: the GPU is detached and the caller frees the devices bound to it.
     pub fn release(&mut self, minor: u32) -> Option<u32> {
@@ -257,8 +306,9 @@ impl GpuTable {
         if gpu.opens == 0 {
             return None;
         }
+        let last = gpu.is_last_open();
         gpu.opens -= 1;
-        if gpu.opens != 0 {
+        if !last {
             return None;
         }
         gpu.attached = None;
@@ -316,6 +366,67 @@ impl GpuTable {
         gpu.facts = Some(facts);
         Ok(())
     }
+    /// Attempts to refresh every GPU currently in `CeState::Invalidated` via `read_words`,
+    /// returning `true` if any registered GPU (active or parked) still remains invalidated.
+    pub fn refresh_invalidated_ce(
+        &mut self,
+        mut read_words: impl FnMut(u32) -> Option<[u32; 11]>,
+    ) -> bool {
+        let mut any_remaining = false;
+        for gpu in self.gpus.iter_mut().flatten() {
+            let gpu_id = gpu.card.gpu_id;
+            let Some(facts) = gpu.facts.as_mut() else {
+                continue;
+            };
+            if facts.ce != super::gpu::CeState::Invalidated {
+                continue;
+            }
+            if let Some(mapping) = read_words(gpu_id).and_then(|words| {
+                super::providers::kernel_ce::CeMapping::from_registers_for_arch(
+                    facts.arch(),
+                    &words,
+                )
+            }) {
+                facts.ce = super::gpu::CeState::Loaded(mapping);
+            } else {
+                any_remaining = true;
+            }
+        }
+        any_remaining
+    }
+    /// Marks a single registered GPU's CE mapping as `Invalidated` so the next refresh
+    /// reconciles its published mapping from live BAR0 CE registers.
+    pub fn invalidate_ce_for_gpu(&mut self, gpu_id: u32) {
+        if let Some(facts) = self.facts_mut(gpu_id) {
+            facts.ce = super::gpu::CeState::Invalidated;
+        }
+    }
+    /// At a runtime start of `gpu_id` without NVLink training: a GV100's published CE map
+    /// belongs to the runtime that read it, and this start's bring-up may have installed a
+    /// different one (record 0, or the 1:1 fallback when MINION is not ready). A `Loaded` map
+    /// is marked `Invalidated` so the caller's [`Self::refresh_invalidated_ce`] re-reads it
+    /// from the live registers; if that read fails it stays `Invalidated`, which blocks the CE
+    /// queries and copy-class admission instead of serving the earlier runtime's map. Other
+    /// chips keep their board map, and a map not loaded yet is left to the attach read.
+    /// Returns whether the GPU's CE map now needs that refresh.
+    pub fn invalidate_gv100_ce_from_earlier_runtime(&mut self, gpu_id: u32) -> bool {
+        let Some(facts) = self.facts_mut(gpu_id) else {
+            return false;
+        };
+        if facts.arch()[0] == 0x140 && matches!(facts.ce, super::gpu::CeState::Loaded(_)) {
+            facts.ce = super::gpu::CeState::Invalidated;
+        }
+        facts.ce == super::gpu::CeState::Invalidated
+    }
+    /// Returns `true` if any registered GPU (active or parked) currently has
+    /// `CeState::Invalidated`.
+    pub fn any_ce_invalidated(&self) -> bool {
+        self.gpus
+            .iter()
+            .flatten()
+            .filter_map(|gpu| gpu.facts.as_ref())
+            .any(|f| f.ce == super::gpu::CeState::Invalidated)
+    }
     /// GPU ID of an attached GPU instance (`device_id` in class `0x80` alloc params).
     pub fn gpu_id_of_instance(&self, instance: u32) -> Option<u32> {
         self.gpus
@@ -334,11 +445,7 @@ impl GpuTable {
             .map(|attached| attached.gpu_instance)
     }
     pub fn gpu_id_of_minor(&self, minor: u32) -> Option<u32> {
-        self.gpus
-            .iter()
-            .flatten()
-            .find(|gpu| gpu.card.minor_number == minor)
-            .map(|gpu| gpu.card.gpu_id)
+        self.gpu_of_minor(minor).map(|gpu| gpu.card.gpu_id)
     }
     pub fn minor_of(&self, gpu_id: u32) -> Option<u32> {
         self.gpus
@@ -482,6 +589,9 @@ impl SystemView for GpuTable {
     }
     fn force_p2p(&self) -> u32 {
         self.force_p2p
+    }
+    fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
     }
     fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
         let Some(gpu) = self
@@ -666,6 +776,30 @@ mod tests {
         assert_eq!(table.release(0), None);
     }
 
+    #[test]
+    fn last_open_is_the_release_that_detaches() {
+        let mut table = GpuTable::new();
+        let gpu = Gpu {
+            card: card(0xb3, 0),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: None,
+            opens: 0,
+        };
+        assert_eq!(table.add(gpu), Ok(0));
+        assert_eq!(
+            (table.last_open_gpu(0), table.last_open_gpu(1)),
+            (None, None)
+        );
+        assert_eq!((table.open(0), table.open(0)), (Ok(()), Ok(())));
+        assert_eq!(table.last_open_gpu(0), None);
+        assert_eq!(table.release(0), None);
+        assert_eq!(table.last_open_gpu(0), Some(0xb300));
+        assert_eq!(table.release(0), Some(0xb300));
+        assert_eq!(table.last_open_gpu(0), None);
+    }
+
     /// Stock 580.178.04 on a Tesla P100 PCIe (10de:15f8): `sliStatus` 0x40 (GPU not
     /// supported) in 0x205 (+0x10) and 0x202 (+0x18). GV100 and GP102 keep 0.
     #[test]
@@ -696,5 +830,103 @@ mod tests {
         assert_eq!(sli(0x1300_00a1, 0x15f8_10de), (0x40, 0x40));
         assert_eq!(sli(0x1400_00a1, 0x1db5_10de), (0, 0));
         assert_eq!(sli(0x1320_00a1, 0x1b06_10de), (0, 0));
+    }
+
+    #[test]
+    fn parked_invalidated_ce_gpu_stays_tracked_and_recovers_on_reactivation() {
+        use super::super::gpu::CeState;
+        let mut table = GpuTable::new();
+        for (minor, bus) in [(0u32, 0x04u8), (1u32, 0x06u8)] {
+            let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+            facts.ce = CeState::Invalidated;
+            let gpu = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor as usize));
+        }
+        assert!(table.any_ce_invalidated());
+
+        // Minimal valid GV100 CE register snapshot: PCE_MAP = 0x1, GRCE_CONFIG = 0,
+        // PCE2LCE_CONFIG0 = 0x0 (PCE0 -> LCE0).
+        let valid_words = [0x1u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        // GPU 0 (0x0400) is active and refreshes; GPU 1 (0x0600) is parked (returns None).
+        let still_invalidated =
+            table.refresh_invalidated_ce(|gid| (gid == 0x0400).then_some(valid_words));
+        assert!(still_invalidated);
+        assert!(table.any_ce_invalidated());
+        assert!(matches!(
+            table.facts(0x0400).unwrap().ce,
+            CeState::Loaded(_)
+        ));
+        assert_eq!(table.facts(0x0600).unwrap().ce, CeState::Invalidated);
+
+        // Once GPU 1 reactivates, only GPU 1 is queried and recovers; flag clears cleanly.
+        let mut queried = [0u32; 2];
+        let mut qn = 0usize;
+        let still_invalidated = table.refresh_invalidated_ce(|gid| {
+            queried[qn] = gid;
+            qn += 1;
+            Some(valid_words)
+        });
+        assert!(!still_invalidated);
+        assert!(!table.any_ce_invalidated());
+        assert_eq!(&queried[..qn], &[0x0600]);
+        assert!(matches!(
+            table.facts(0x0600).unwrap().ce,
+            CeState::Loaded(_)
+        ));
+    }
+
+    /// A GV100 restarted without NVLink training does not keep the CE map an earlier runtime
+    /// published: it is re-read from the live registers, or stays `Invalidated` if that read
+    /// fails (#500). Other chips and a map not loaded yet are left alone.
+    #[test]
+    fn gv100_ce_map_from_an_earlier_runtime_is_reread_on_start() {
+        use super::super::gpu::CeState;
+        use super::super::providers::kernel_ce::CeMapping;
+        let mut table = GpuTable::new();
+        let record0 =
+            CeMapping::from_registers(&[0xf, 2, 3, 0, 1, 0xf, 0xf, 0xf, 0xf, 0, 0]).unwrap();
+        for (minor, bus, boot0) in [(0u32, 0x04u8, 0x1400_00a1u32), (1, 0x06, 0x1300_00a1)] {
+            let mut facts = GpuFacts::new(boot0, 0x1db5_10de, 0x1249_10de, 0xa1);
+            facts.ce = CeState::Loaded(record0);
+            let gpu = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor as usize));
+        }
+        // The earlier runtime published record 0; this start's bring-up wrote the 1:1 map.
+        let one_to_one = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0];
+        assert!(table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
+        assert!(!table.refresh_invalidated_ce(|_| Some(one_to_one)));
+        let CeState::Loaded(now) = table.facts(0x0400).unwrap().ce else {
+            panic!("GV100 map not re-read");
+        };
+        assert_eq!(now.pce_mask_for_lce(2), 0x4);
+        assert_eq!(record0.pce_mask_for_lce(2), 0x2);
+
+        // A failed read keeps it `Invalidated`, never the earlier map.
+        assert!(table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
+        assert!(table.refresh_invalidated_ce(|_| None));
+        assert_eq!(table.facts(0x0400).unwrap().ce, CeState::Invalidated);
+
+        // Another chip keeps its map; a map not loaded yet is left to the attach read.
+        assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x0600));
+        assert_eq!(table.facts(0x0600).unwrap().ce, CeState::Loaded(record0));
+        table.facts_mut(0x0400).unwrap().ce = CeState::NotLoaded;
+        assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
+        assert_eq!(table.facts(0x0400).unwrap().ce, CeState::NotLoaded);
+        assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x9900));
     }
 }

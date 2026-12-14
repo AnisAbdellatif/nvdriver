@@ -35,16 +35,17 @@ class CoreBoundsTests(unittest.TestCase):
         source = SOURCE.read_text()
         defines = "\n".join(line for line in source.splitlines() if line.startswith("#define NVDISP_"))
         cursor = function(source, "static void kms_hw_push_cursor_core(")
+        detach = function(source, "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{")
         commit = function(source, "static int kms_hw_commit_head(")
         # Keep the actual selection and method calls. Other methods in the commit
         # depend on the display channel and do not affect these payloads.
-        calls = re.findall(r"nvdisp_pb_push1\(.*?\);", commit, re.S)
+        calls = re.findall(r"nvdisp_pb_push1\(.*?\);", detach + "\n" + commit, re.S)
         selected = [call for call in calls if any(method in call for method in (
             "NVDISP_CORE_WIN_FMT_BOUNDS_OFF", "NVDISP_CORE_WIN_USAGE_BOUNDS_OFF",
             "NVDISP_HEAD_SET_USAGE_BOUNDS", "NVDISP_HEAD_SET_CTRL_CURSOR"))]
         self.assertEqual(len(selected), 4)
         selects = "\n".join(line for line in commit.splitlines()
-                            if "bool is_c67d_plus =" in line or "u32 max_px =" in line)
+                            if "bool is_c57d_plus =" in line or "u32 max_px =" in line)
         helper = function(source, "static u32 kms_c67d_max_px(")
         wrapper = r"""
 u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method, unsigned int fb_width) {
@@ -63,7 +64,8 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
 }
 """
         disabled = "static u32 nvdisp_cursor_ctrl_disabled("
-        program = "\n".join((MOCK, defines, function(source, "static u32 nvdisp_cursor_size_code("), helper,
+        program = "\n".join((MOCK, defines, function(source, "static inline bool nvdisp_core_is_c9_plus("),
+                             function(source, "static u32 nvdisp_cursor_size_code("), helper,
                              function(source, disabled) if disabled in source else "", cursor, wrapper))
         with tempfile.TemporaryDirectory() as tmp:
             lib = Path(tmp) / "record.so"
