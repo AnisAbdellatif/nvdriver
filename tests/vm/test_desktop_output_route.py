@@ -104,3 +104,7 @@ class DesktopOutputRouteTests(unittest.TestCase):
             subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", probe],
                            input=FIXTURE, text=True, cwd=ROOT, check=True)
             subprocess.run([probe], cwd=tmp, check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
