@@ -234,6 +234,8 @@ class IpcHandle(ctypes.Structure):
 
 
 def ipc_handle_from_bytes(raw):
+    if len(raw) != ctypes.sizeof(IpcHandle):
+        raise ValueError(f"IPC handle must be {ctypes.sizeof(IpcHandle)} bytes, got {len(raw)}")
     h = IpcHandle()
     ctypes.memmove(ctypes.byref(h), raw, 64)
     return h
@@ -264,12 +266,16 @@ class Gpu:
         c.call("cuDeviceGetName", nb, 256, self.dev)
         self.name = nb.value.decode()
         self.ctx = ctypes.c_void_p()
-        c.call("cuCtxCreate_v2", ctypes.byref(self.ctx), 0, self.dev)
-        ver, tgt = ptx_header_for_sm(*self.sm)
-        self.ptx = PTX.replace("@VER@", ver).replace("@TGT@", tgt).encode("ascii") + b"\0"
-        self.mod = ctypes.c_void_p()
-        c.call("cuModuleLoadData", ctypes.byref(self.mod), self.ptx)
         self._fn = {}
+        c.call("cuCtxCreate_v2", ctypes.byref(self.ctx), 0, self.dev)
+        try:
+            ver, tgt = ptx_header_for_sm(*self.sm)
+            self.ptx = PTX.replace("@VER@", ver).replace("@TGT@", tgt).encode("ascii") + b"\0"
+            self.mod = ctypes.c_void_p()
+            c.call("cuModuleLoadData", ctypes.byref(self.mod), self.ptx)
+        except BaseException:
+            c.raw("cuCtxDestroy_v2", self.ctx)  # keep the original error; nothing owns this context yet
+            raise
 
     def fn(self, name):
         if name not in self._fn:
@@ -303,7 +309,18 @@ class Gpu:
         self.cu.call("cuCtxSynchronize")
 
     def close(self):
-        self.cu.raw("cuCtxDestroy_v2", self.ctx)
+        rc = self.cu.raw("cuCtxDestroy_v2", self.ctx)
+        if rc:
+            raise CudaError("cuCtxDestroy_v2", rc, "context teardown failed")
+
+
+def _close_gpu(g, failing):
+    """Close a healthy context; a teardown failure surfaces unless `failing` (another error is propagating)."""
+    try:
+        g.close()
+    except Exception:
+        if not failing:
+            raise
 
 
 def vec_add_check(g, n=65536):
@@ -572,9 +589,11 @@ def check_graph(g):
     bufs, graphs = [], []
     st = ex = None
     try:
-        bufs = [g.alloc(n * 4), g.alloc(n * 4)]
+        for _ in range(2):
+            bufs.append(g.alloc(n * 4))  # tracked one by one so a failed second alloc still frees the first
         for b in bufs:
             g.h2d(b, bytes(n * 4))
+        g.sync()  # pageable H2D may return before the DMA lands; the capture stream does not wait on the legacy stream
         st = ctypes.c_void_p()
         c.call("cuStreamCreate", ctypes.byref(st), 1)
 
@@ -781,7 +800,16 @@ class Nvml:
         self.lib = load_lib("libnvidia-ml.so.1")
         self.call("nvmlInit_v2")
         self.h = ctypes.c_void_p()
-        self.call("nvmlDeviceGetHandleByIndex_v2", ctypes.c_uint(0), ctypes.byref(self.h))
+        try:
+            self.call("nvmlDeviceGetHandleByIndex_v2", ctypes.c_uint(0), ctypes.byref(self.h))
+        except BaseException:
+            self.raw("nvmlShutdown")  # keep the original error
+            raise
+
+    def shutdown(self):
+        rc = self.raw("nvmlShutdown")
+        if rc:
+            raise NvmlError("nvmlShutdown", rc, "teardown failed")
 
     def raw(self, name, *a):
         return getattr(self.lib, name)(*a)
@@ -864,7 +892,8 @@ def check_nvml_memory(nv, st):
     m2 = NvmlMem2()
     m2.version = ctypes.sizeof(NvmlMem2) | (2 << 24)
     if nv.opt("nvmlDeviceGetMemoryInfo_v2", nv.h, ctypes.byref(m2)):
-        if m2.total == 0 or m2.used + m2.free + m2.reserved > m2.total + (1 << 20):
+        # NVML: `used` already includes `reserved`, so reserved is a component of used, not an addend
+        if m2.total == 0 or m2.used + m2.free > m2.total + (1 << 20) or m2.reserved > m2.used:
             raise RuntimeError(f"inconsistent memory v2 total={m2.total} reserved={m2.reserved} used={m2.used} free={m2.free}")
         note += f" v2(reserved={m2.reserved >> 20}MiB)"
     else:
@@ -924,8 +953,9 @@ def check_nvml_power(nv, st):
         raise RuntimeError(f"power {src_name} {orig} mW outside constraints [{mn.value}, {mx.value}]")
     note = f"usage={use}mW {src_name}={orig}mW constraints=[{mn.value},{mx.value}]"
     target = max(mn.value, orig - 2000) if orig > mn.value else min(mx.value, orig + 2000)
-    if target == orig or lim is None or os.environ.get("GA10X_ALLOW_POWER_LIMIT_TEST") != "1":
-        reason = "min==max" if target == orig else ("no_pm_limit" if lim is None else "read-only")
+    if abs(target - orig) <= 1000 or lim is None or os.environ.get("GA10X_ALLOW_POWER_LIMIT_TEST") != "1":
+        # the readback tolerance is 1000 mW: a smaller step cannot be told apart from a no-op setter
+        reason = "range<=1000mW" if abs(target - orig) <= 1000 else ("no_pm_limit" if lim is None else "read-only")
         return note + f" set=skipped({reason})"
     rc = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(target))
     if rc == NVML_NOT_SUPPORTED:
@@ -935,15 +965,15 @@ def check_nvml_power(nv, st):
         if rc:
             raise NvmlError("nvmlDeviceSetPowerManagementLimit", rc, "unexpected")
         now = nv.uint("nvmlDeviceGetPowerManagementLimit")
-        if abs(now - target) > 1000:
-            raise RuntimeError(f"after set {target} mW the limit reads {now} mW")
+        if abs(now - target) > 1000 or now == orig:
+            raise RuntimeError(f"after set {target} mW the limit reads {now} mW (original {orig} mW)")
         note += f" set {target}mW verified"
     except Exception as e:
         err = e
     finally:
         r2 = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(orig))
         back = nv.uint("nvmlDeviceGetPowerManagementLimit")
-        if r2 or abs(back - orig) > 1000:
+        if r2 or back != orig:
             raise RuntimeError(f"FAILED TO RESTORE power limit: want {orig} mW rc={r2} got {back} mW (original error: {err})")
     if err:
         raise err
@@ -1013,11 +1043,17 @@ class ProcView:
 
     def __exit__(self, *exc):
         if self.mnt:
-            subprocess.run(["umount", self.mnt], capture_output=True)
+            u = subprocess.run(["umount", self.mnt], capture_output=True, text=True)
+            if u.returncode:
+                # still mounted: do not rmdir under a live mount; report unless another error is propagating
+                if exc[0] is None:
+                    raise RuntimeError(f"umount {self.mnt} failed rc={u.returncode}: {u.stderr.strip()}")
+                return
             try:
                 os.rmdir(self.mnt)
-            except OSError:
-                pass
+            except OSError as e:
+                if exc[0] is None:
+                    raise RuntimeError(f"rmdir {self.mnt} failed: {e}") from e
 
 
 def check_proc(nv, st):
@@ -1253,15 +1289,19 @@ def pm_cycle(name, nv, st):
 def child_main(args):
     if args.mode == "vec-add":
         g = Gpu()
-        vec_add_check(g, 16384)
-        g.close()
+        failing = True
+        try:
+            vec_add_check(g, 16384)
+            failing = False
+        finally:
+            _close_gpu(g, failing)
         print("VEC_ADD_CHILD_OK", flush=True)
     elif args.mode == "rc-fault":
         g = Gpu()
         vec_add_check(g, 4096)  # healthy before the fault
         g.launch("bad_write", 1, 1, None, u64(ILLEGAL_VA))
         rc = g.cu.raw("cuCtxSynchronize")
-        g.cu.raw("cuCtxDestroy_v2", g.ctx)
+        g.cu.raw("cuCtxDestroy_v2", g.ctx)  # the faulted context's teardown status is expected to be unusable; the 700 above is the result
         print(f"RC_FAULT_RESULT: cuCtxSynchronize={rc}", flush=True)
         if rc != CUDA_ERROR_ILLEGAL_ADDRESS:
             sys.exit(3)
@@ -1271,24 +1311,35 @@ def child_main(args):
     elif args.mode == "ipc":
         g = Gpu()
         c, n = g.cu, 1024
-        mh = ipc_handle_from_bytes(bytes.fromhex(args.mem_handle))
-        p = ctypes.c_uint64()
-        c.lib.cuIpcOpenMemHandle_v2.argtypes = [
-            ctypes.POINTER(ctypes.c_uint64), IpcHandle, ctypes.c_uint
-        ]
-        c.call("cuIpcOpenMemHandle_v2", ctypes.byref(p), mh, ctypes.c_uint(1))
-        if list(struct.unpack(f"<{n}I", g.d2h(p, n * 4))) != [i * 7 + 3 for i in range(n)]:
-            raise RuntimeError("child: IPC buffer contents differ from parent's pattern")
-        g.launch("inc_u32", n // 256, 256, None, p, ctypes.c_uint32(n))
-        g.sync()
-        eh = ipc_handle_from_bytes(bytes.fromhex(args.evt_handle))
-        ev = ctypes.c_void_p()
-        c.lib.cuIpcOpenEventHandle.argtypes = [ctypes.POINTER(ctypes.c_void_p), IpcHandle]
-        c.call("cuIpcOpenEventHandle", ctypes.byref(ev), eh)
-        c.call("cuEventSynchronize", ev)
-        c.call("cuEventDestroy_v2", ev)
-        c.call("cuIpcCloseMemHandle", p)
-        g.close()
+        p, ev = ctypes.c_uint64(), ctypes.c_void_p()
+        opened_mem = False
+        try:
+            mh = ipc_handle_from_bytes(bytes.fromhex(args.mem_handle))
+            c.lib.cuIpcOpenMemHandle_v2.argtypes = [
+                ctypes.POINTER(ctypes.c_uint64), IpcHandle, ctypes.c_uint
+            ]
+            c.call("cuIpcOpenMemHandle_v2", ctypes.byref(p), mh, ctypes.c_uint(1))
+            opened_mem = True
+            if list(struct.unpack(f"<{n}I", g.d2h(p, n * 4))) != [i * 7 + 3 for i in range(n)]:
+                raise RuntimeError("child: IPC buffer contents differ from parent's pattern")
+            g.launch("inc_u32", n // 256, 256, None, p, ctypes.c_uint32(n))
+            g.sync()
+            eh = ipc_handle_from_bytes(bytes.fromhex(args.evt_handle))
+            c.lib.cuIpcOpenEventHandle.argtypes = [ctypes.POINTER(ctypes.c_void_p), IpcHandle]
+            c.call("cuIpcOpenEventHandle", ctypes.byref(ev), eh)
+            c.call("cuEventSynchronize", ev)
+        finally:
+            errs = []
+            if ev.value:
+                _cleanup_cuda(errs, c, "cuEventDestroy_v2", ev)
+            if opened_mem:
+                _cleanup_cuda(errs, c, "cuIpcCloseMemHandle", p)
+            try:
+                g.close()
+            except Exception as e:
+                errs.append(str(e))
+            if errs and sys.exc_info()[0] is None:
+                raise RuntimeError(f"cleanup failed: {'; '.join(errs)}")
         print("IPC_CHILD_OK", flush=True)
 
 
@@ -1326,6 +1377,8 @@ def main():
     args = ap.parse_args()
     if args.allow_power_limit_test:
         os.environ["GA10X_ALLOW_POWER_LIMIT_TEST"] = "1"
+    if args.mode == "ipc" and not (args.mem_handle and args.evt_handle):
+        ap.error("--child ipc needs --mem-handle and --evt-handle")
     if args.mode:
         child_main(args)
         return 0
@@ -1362,7 +1415,7 @@ def main():
                          ("cuda_vmm", check_vmm), ("cuda_ipc", check_ipc),
                          ("rc_xid31_illegal_address_recovery", check_rc_fault_and_recovery)):
             r.run(name, fn, g)
-        g.close()
+        r.run("cuda_ctx_teardown", g.close)
 
     r.run("hwmon_nvdriver", check_hwmon, nv, st)
     if st:
@@ -1375,6 +1428,8 @@ def main():
         for name in ("devices", "freeze", "mem"):
             r.run(f"pm_{name}", pm_cycle, name, nv, st)
 
+    if nv:
+        r.run("nvml_shutdown", nv.shutdown)
     bad = r.failed()
     counts = {s: sum(1 for _, x, _ in r.rows if x == s) for s in ("PASS", "FAIL", "SKIP")}
     print(f"SUMMARY: {counts}", flush=True)

@@ -8,6 +8,12 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 
+def must(cond, msg=""):
+    """assert that survives python -O (validate_all.sh may inherit PYTHONOPTIMIZE)"""
+    if not cond:
+        raise AssertionError(msg)
+
+
 class FakeCU:
     def __init__(self, fail=()):
         self.calls, self.fail = [], dict(fail)
@@ -31,9 +37,12 @@ class FakeCU:
 class FakeG:
     def __init__(self, cu, launch_fails=False):
         self.cu, self.launch_fails = cu, launch_fails
-        self.dev, self.freed = ctypes.c_int(0), []
+        self.dev, self.freed, self.allocated = ctypes.c_int(0), [], []
 
-    def alloc(self, n): return 1
+    def alloc(self, n):
+        self.allocated.append(0x1000 + len(self.allocated))  # distinct handle per allocation
+        return self.allocated[-1]
+
     def free(self, p): self.freed.append(p)
     def h2d(self, *a): pass
     def sync(self): pass
@@ -49,7 +58,7 @@ def expect(fn, g, text):
     try:
         fn(g)
     except Exception as e:
-        assert text in str(e), (text, str(e))
+        must(text in str(e), (text, str(e)))
         return
     raise AssertionError(f"expected failure containing {text!r}")
 
@@ -85,38 +94,59 @@ def pm_cycle_cases():
         return None, writes
 
     e, w = run({"/sys/power/state": True})
-    assert type(e) is RuntimeError and "suspend failed" in str(e), e
-    assert ("/sys/power/pm_test", "none") in w, w  # restored
+    must(type(e) is RuntimeError and "suspend failed" in str(e), e)
+    must(("/sys/power/pm_test", "none") in w, w)  # restored
     e, w = run({"/sys/power/pm_test": 1})  # second pm_test write (restore) fails
-    assert type(e) is RuntimeError and "failed to restore" in str(e), e
+    must(type(e) is RuntimeError and "failed to restore" in str(e), e)
     e, w = run({"/sys/power/pm_test": True})
-    assert isinstance(e, m.Skip), e
+    must(isinstance(e, m.Skip), e)
 
 
 def main():
     # graph: launch fails after BeginCapture -> capture ended, stream/buffers released, original error kept
     cu = FakeCU(); g = FakeG(cu, launch_fails=True)
     expect(m.check_graph, g, "launch boom")
-    assert cu.calls.count("cuStreamEndCapture") == 1 and "cuStreamDestroy_v2" in cu.calls and len(g.freed) == 2, cu.calls
+    must(cu.calls.count("cuStreamEndCapture") == 1 and "cuStreamDestroy_v2" in cu.calls
+         and len(g.allocated) == 2 and sorted(g.freed) == sorted(g.allocated), (cu.calls, g.allocated, g.freed))
 
     # vmm: reserve fails -> handle released, nothing unmapped
     cu = FakeCU({"cuMemAddressReserve": 2}); g = FakeG(cu)
     expect(m.check_vmm, g, "cuMemAddressReserve")
-    assert "cuMemRelease" in cu.calls and "cuMemUnmap" not in cu.calls, cu.calls
+    must("cuMemRelease" in cu.calls and "cuMemUnmap" not in cu.calls, cu.calls)
 
     # cleanup failure must not pass silently
     cu = FakeCU({"cuMemRelease": 1}); g = FakeG(cu)
     try:
         m.check_vmm(g)
     except Exception as e:
-        assert "cuMemRelease" in str(e), e
+        must("cuMemRelease" in str(e), e)
     else:
         raise AssertionError("expected failure")
     # fp64 / vec_add: launch fails -> every buffer freed
     for fn in (m.check_fp64_int32_shfl, m.check_vec_add):
         cu = FakeCU(); g = FakeG(cu, launch_fails=True)
         expect(fn, g, "launch boom")
-        assert len(g.freed) >= 2, (fn.__name__, g.freed)
+        must(g.allocated and sorted(g.freed) == sorted(g.allocated), (fn.__name__, g.allocated, g.freed))
+
+    # graph: second alloc fails -> first buffer still freed
+    cu = FakeCU(); g = FakeG(cu)
+    orig_alloc = g.alloc
+
+    def flaky(n):
+        if g.allocated:
+            raise RuntimeError("alloc boom")
+        return orig_alloc(n)
+    g.alloc = flaky
+    expect(m.check_graph, g, "alloc boom")
+    must(len(g.allocated) == 1 and g.freed == g.allocated, (g.allocated, g.freed))
+
+    # IPC handles must be exactly 64 bytes
+    try:
+        m.ipc_handle_from_bytes(b"\x01" * 8)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("short IPC handle accepted")
 
     pm_cycle_cases()
     print("ga10x_core_parity cleanup: ok")
