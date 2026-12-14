@@ -73,6 +73,12 @@ def main():
         assert "cuMemRelease" in str(e), e
     else:
         raise AssertionError("expected failure")
+    # fp64 / vec_add: launch fails -> every buffer freed
+    for fn in (m.check_fp64_int32_shfl, m.check_vec_add):
+        cu = FakeCU(); g = FakeG(cu, launch_fails=True)
+        expect(fn, g, "launch boom")
+        assert len(g.freed) >= 2, (fn.__name__, g.freed)
+
     print("ga10x_core_parity cleanup: ok")
 
 

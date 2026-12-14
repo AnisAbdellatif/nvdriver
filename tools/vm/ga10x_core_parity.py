@@ -309,15 +309,26 @@ class Gpu:
 def vec_add_check(g, n=65536):
     a = array.array("f", [float(i % 97) for i in range(n)])
     b = array.array("f", [float((i * 3) % 89) for i in range(n)])
-    da, db, dc = g.alloc(n * 4), g.alloc(n * 4), g.alloc(n * 4)
-    g.h2d(da, a.tobytes())
-    g.h2d(db, b.tobytes())
-    g.launch("vec_add", n // 256, 256, None, da, db, dc, ctypes.c_uint32(n))
-    g.sync()
+    bufs = []
     c = array.array("f")
-    c.frombytes(g.d2h(dc, n * 4))
-    for d in (da, db, dc):
-        g.free(d)
+    try:
+        for _ in range(3):
+            bufs.append(g.alloc(n * 4))
+        da, db, dc = bufs
+        g.h2d(da, a.tobytes())
+        g.h2d(db, b.tobytes())
+        g.launch("vec_add", n // 256, 256, None, da, db, dc, ctypes.c_uint32(n))
+        g.sync()
+        c.frombytes(g.d2h(dc, n * 4))
+    finally:
+        errs = []
+        for d in bufs:
+            try:
+                g.free(d)
+            except Exception as e:
+                errs.append(f"free raised {e}")
+        if errs and sys.exc_info()[0] is None:
+            raise RuntimeError(f"cleanup failed: {'; '.join(errs)}")
     bad = [i for i in range(n) if c[i] != a[i] + b[i]]
     if bad:
         raise RuntimeError(f"vec_add mismatch at {len(bad)} of {n} elements, first idx {bad[0]}: got {c[bad[0]]} want {a[bad[0]] + b[bad[0]]}")
@@ -1188,14 +1199,20 @@ def pm_cycle(name, nv, st):
         wrote_pm_test = False
         orig_err = None
         try:
-            with open("/sys/power/pm_test", "w") as f:
-                f.write("devices")
+            try:
+                with open("/sys/power/pm_test", "w") as f:
+                    f.write("devices")
+            except OSError as e:
+                orig_err = Skip(f"pm_test devices unavailable: {e}")
+                raise orig_err from e
             wrote_pm_test = True
-            with open("/sys/power/state", "w") as f:
-                f.write("freeze")  # resumes by itself after the test delay
-        except OSError as e:
-            orig_err = Skip(f"pm_test devices suspend refused: {e}")
-            raise orig_err from e
+            try:
+                with open("/sys/power/state", "w") as f:
+                    f.write("freeze")  # resumes by itself after the test delay
+            except OSError as e:
+                # a driver suspend callback failure lands here: it must FAIL, not SKIP
+                orig_err = RuntimeError(f"pm_test devices suspend failed: {e}")
+                raise orig_err from e
         finally:
             if wrote_pm_test:
                 try:
