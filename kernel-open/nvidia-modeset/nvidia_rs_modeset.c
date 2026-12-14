@@ -578,6 +578,8 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_LUT_BYTES               0x4200U
 /* ILUT/OLUT_CONTROL: INTERPOLATE DISABLE | MIRROR DISABLE | MODE DIRECT10 | SIZE 1029. */
 #define NVDISP_LUT_CONTROL_DIRECT10    0x00040508U
+/* Stock no-OLUT (bypass) form: same size and mode, INTERPOLATE_ENABLE (output rounding fix off). */
+#define NVDISP_OLUT_CONTROL_BYPASS     0x00040509U
 #define NVDISP_WIN_SET_SURF_HI_ISO0    0x0658U
 #define NVDISP_WIN_SET_SURF_LO_ISO0    0x0670U
 
@@ -811,6 +813,9 @@ struct nv_rs_kms_accepted_mode {
 struct nv_rs_kms_head_state {
 	struct nv_rs_kms_device *dev;
 	u32 head;
+	/* Core may scan through the default LUT (OLUT/OCSC0 pushed); cleared only by a confirmed
+	 * modeset that pushed the no-LUT sequence. */
+	bool hw_olut_on;
 	u8  active;
 	atomic_t vblank_enabled;
 	atomic_t hw_vblank_seen;
@@ -1315,7 +1320,8 @@ static void nv_rs_ms_cb_resume(u32 gpu_id)
 	 * Under nv_rs_kms_lock a published device with refcount > 0 cannot be closed. */
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
-		if (dev->gpu_id != gpu_id || dev->refcount == 0U || !dev->identity_lut_ready)
+		if (dev->gpu_id != gpu_id || dev->refcount == 0U || dev->gpu_removed ||
+		    !dev->identity_lut_ready)
 			continue;
 		if (kms_upload_identity_lut(gpu_id, dev->identity_lut_vram_offset) != 0) {
 			/* Later flips fall back to the BYPASS/no-OLUT path. */
@@ -5534,6 +5540,27 @@ static void kms_hw_push_output_lut_core(struct nv_rs_kms_device *dev, u32 hbase)
 			hbase + NVDISP_HEAD_SET_OCSC0CONTROL, 0x00000001U);
 }
 
+/* Stock EvoSetOutputLutC5 with bypassComposition (nvSetupOutputLUT5: no surface, OCSC0
+ * disabled first, rounding fix off): used when there is no default LUT surface.  C97D+ has no
+ * OLUT ContextDMA method (0x288/0x28c are not CONTEXT_DMA/OFFSET_OLUT there), so it keeps the
+ * previous OCSC0-off + norm-scale form. */
+static void kms_hw_push_output_lut_off_core(struct nv_rs_kms_device *dev, u32 hbase)
+{
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_OCSC0CONTROL, 0U);
+	if (nvdisp_core_is_c9_plus(dev)) {
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				hbase + NVDISP_HEAD_SET_OLUT_FP_NORM_SCALE, 0xffffffffU);
+		return;
+	}
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_OLUT_CONTROL, NVDISP_OLUT_CONTROL_BYPASS);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_CTX_DMA_OLUT, 0U);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_OFFSET_OLUT, NVDISP_LUT_OUTPUT_OFFSET >> 8);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_OLUT_FP_NORM_SCALE, 0xffffffffU);
+}
+
 /* C57D+ unscaled Window usage bound: nvGetMaxPixelsFetchedPerLine = width + 14 + 8, clamped to the 15-bit field.
  * Earlier classes program a fixed bound, so only C57D+ must re-modeset when this value changes. */
 static u32 kms_c67d_max_px(u32 fb_width, u32 hdisplay)
@@ -6112,6 +6139,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	struct nv_rs_kms_head_state *hs;
 	u64 cur_handle_id;
 	bool needs_modeset, cursor_changed, will_flip, have_surface;
+	bool olut_used = false;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
@@ -6238,8 +6266,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	}
 
 	cur_handle_id = commit->cursor_mem ? commit->cursor_mem->handle_id : 0ULL;
+	/* A failed LUT refill on resume leaves a Core OLUT pointing at unrestored data: the next
+	 * commit reprograms the head with the no-LUT sequence before it accepts a flip. */
 	needs_modeset = !hs->hw_active ||
 			hs->hw_detach_pending ||
+			(hs->hw_olut_on && !dev->identity_lut_ready) ||
 			hs->hw_dpy_id != commit->dpy_id ||
 			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
 			(dev->caps.core_channel_class >= 0xc57dU &&
@@ -6486,12 +6517,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x023cU, 0x0fff0000U);
 			if (dev->identity_lut_ready) {
 				kms_hw_push_output_lut_core(dev, hbase);
+				hs->hw_olut_on = true;
+				olut_used = true;
 			} else {
-				/* No LUT surface: OCSC0 off, OLUT_FP_NORM_SCALE = 1.0. */
-				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-						hbase + NVDISP_HEAD_SET_OCSC0CONTROL, 0x00000000U);
-				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-						hbase + NVDISP_HEAD_SET_OLUT_FP_NORM_SCALE, 0xffffffffU);
+				kms_hw_push_output_lut_off_core(dev, hbase);
 			}
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x029cU, 0x00000000U);
 		}
@@ -6597,6 +6626,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			pr_warn_ratelimited("nvidia_rs_modeset: head %u HDMI AVI/GCP transmit failed\n", head);
 
 		hs->hw_active = true;
+		hs->hw_olut_on = olut_used;
 		hs->hw_detach_pending = false;
 		hs->hw_disable_cleanup_pending = false;
 		hs->hw_dpy_id = commit->dpy_id;

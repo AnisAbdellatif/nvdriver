@@ -187,9 +187,11 @@ class ColourPipelineTests(unittest.TestCase):
             function(cls.src, "static u32 nvdisp_cursor_ctrl_disabled("),
             function(cls.src, "static void kms_hw_push_cursor_core("),
             function(cls.src, "static void kms_hw_push_output_lut_core("),
+            function(cls.src, "static void kms_hw_push_output_lut_off_core("),
             function(cls.src, "static void nvdisp_fill_identity_lut("),
             function(cls.src, "static u32 nvdisp_dither_control("),
             r"""
+void out_lut_off(u32 core, u32 hbase) { struct nv_rs_kms_device d = {{core}, 0, 0}; log_n = 0; kms_hw_push_output_lut_off_core(&d, hbase); }
 void out_lut(u32 hbase) { struct nv_rs_kms_device d = {{0xc77d}, 0, 0}; log_n = 0; kms_hw_push_output_lut_core(&d, hbase); }
 void cursor(u32 core, u32 w, u32 ctx) {
     struct nv_rs_kms_device d = {{core}, 0, 0};
@@ -237,6 +239,16 @@ u32 dither(u32 t, u32 a, u32 dp, u32 bpc) { return nvdisp_dither_control(t, a, d
         want += [(0x2400 + 0x280, 0x00040508), (0x2400 + 0x288, lut_ctx),
                  (0x2400 + 0x28c, 0x2100 >> 8), (0x2400 + 0x284, 0xffffffff), (0x2400 + 0x240, 1)]
         self.assertEqual(self.log(), want)
+
+    def test_no_lut_sequence_matches_stock_bypass_output_lut(self):
+        self.assertEqual(self.define("NVDISP_OLUT_CONTROL_BYPASS"), 1 | (2 << 2) | (1029 << 8))
+        for core in (0xc57d, 0xc67d, 0xc77d):
+            with self.subTest(core=hex(core)):
+                self.lib.out_lut_off(core, 0x2400)
+                self.assertEqual(self.log(), [(0x2640, 0), (0x2680, 0x00040509), (0x2688, 0),
+                                              (0x268c, 0x21), (0x2684, 0xffffffff)])
+        self.lib.out_lut_off(0xc97d, 0x2800)
+        self.assertEqual(self.log(), [(0x2a40, 0), (0x2a84, 0xffffffff)])
 
     def test_lut_control_is_direct10_1029_entries_no_interpolation(self):
         ctrl = self.define("NVDISP_LUT_CONTROL_DIRECT10")
@@ -328,7 +340,10 @@ u32 dither(u32 t, u32 a, u32 dp, u32 bpc) { return nvdisp_dither_control(t, a, d
 
     def test_head_modeset_uses_output_lut_only_with_a_lut_surface(self):
         c = function(self.src, "static int kms_hw_commit_head(")
-        self.assertRegex(c, r"if \(dev->identity_lut_ready\) \{\s*kms_hw_push_output_lut_core\(dev, hbase\);")
+        self.assertRegex(c, r"if \(dev->identity_lut_ready\) \{\s*kms_hw_push_output_lut_core\(dev, hbase\);"
+                            r"\s*hs->hw_olut_on = true;\s*olut_used = true;\s*\} else \{\s*kms_hw_push_output_lut_off_core\(dev, hbase\);")
+        self.assertIn("(hs->hw_olut_on && !dev->identity_lut_ready) ||", c[c.index("needs_modeset = "):])
+        self.assertRegex(c, r"hs->hw_active = true;\s*hs->hw_olut_on = olut_used;")
         self.assertIn("nvdisp_dither_control(dither_type, dither_algo,", c)
         alloc = function(self.src, "static void kms_alloc_identity_lut(")
         self.assertIn("nvdisp_core_is_c9_plus(dev)", alloc)
@@ -363,7 +378,7 @@ struct nv_rs_modeset_vram_alloc { u64 vram_offset, bar1_phys, size, token; };
 struct nv_rs_kms_device {
     u32 gpu_id, refcount; struct { u32 core_channel_class; } caps;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
-    u64 identity_lut_vram_token, identity_lut_vram_offset; bool identity_lut_ready;
+    u64 identity_lut_vram_token, identity_lut_vram_offset; bool identity_lut_ready, gpu_removed;
 };
 struct nv_rs_kms_device devs[2];
 int nv_rs_kms_devices, nv_rs_kms_lock, nv_rs_drm_lifecycle_rwsem;
@@ -373,7 +388,8 @@ u16 vram[0x4200 / 2];
 static struct { void (*gpu_resume)(u32); } nv_rs_drm_cbs;
 static bool nv_rs_drm_cbs_set;
 static int step(void) { return ++calls == fail_at; }
-static void drm_resume(u32 id) { (void)id; drm_resumed++; }
+int seen_ready = -1; u16 seen_word;
+static void drm_resume(u32 id) { (void)id; drm_resumed++; seen_ready = devs[0].identity_lut_ready; seen_word = vram[(4 + 1) * 4]; }
 static int fls(unsigned int x) { return x ? 32 - __builtin_clz(x) : 0; }
 static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *d) { return d->caps.core_channel_class >= 0xc97dU; }
 static int nv_rs_modeset_vram_alloc(u32 g, u64 sz, u64 al, u32 fl, struct nv_rs_modeset_vram_alloc *va) {
@@ -419,13 +435,14 @@ class LutLifecycleTests(unittest.TestCase):
             r"""
 void reset(int fail, u32 core) {
     memset(devs, 0, sizeof(devs)); memset(vram, 0, sizeof(vram));
-    fail_at = fail; calls = warns = freed = drm_resumed = 0; freed_token = 0;
+    fail_at = fail; calls = warns = freed = drm_resumed = 0; freed_token = 0; seen_ready = -1; seen_word = 0;
     devs[0].gpu_id = 1; devs[0].refcount = 1; devs[0].caps.core_channel_class = core;
     devs[0].win_ready[0] = devs[0].win_ready[2] = true;
 }
 void alloc(void) { kms_alloc_identity_lut(&devs[0], 0xc1, 3); }
 void resume(u32 gpu) { nv_rs_drm_cbs.gpu_resume = drm_resume; nv_rs_drm_cbs_set = true; nv_rs_ms_cb_resume(gpu); }
 int ready(void) { return devs[0].identity_lut_ready; }
+void mark_removed(void) { devs[0].gpu_removed = true; }
 u64 token(void) { return devs[0].identity_lut_vram_token; }
 u16 word(u32 i) { return vram[i]; }
 """,
@@ -488,6 +505,8 @@ u16 word(u32 i) { return vram[i]; }
         self.assertEqual(self.var("last_bar1_off", ctypes.c_uint64), 0x700000)
         self.assertTrue(self.lib.ready())
         self.assertEqual((self.var("drm_resumed"), self.var("locked")), (1, 0))
+        # DRM's callback already sees the refilled LUT.
+        self.assertEqual((self.var("seen_ready"), self.var("seen_word", ctypes.c_uint16)), (1, 0x1400))
         # Another GPU's resume leaves this surface alone.
         ctypes.memset(ctypes.addressof(self.var_array()), 0, 0x4200)
         self.lib.resume(2)
@@ -501,6 +520,17 @@ u16 word(u32 i) { return vram[i]; }
         self.assertFalse(self.lib.ready())
         self.assertEqual((self.var("warns"), self.var("freed"), self.lib.token()), (1, 0, 0x77))
         self.assertEqual(self.var("drm_resumed"), 1)
+        # ...and on failure already sees the LUT path dropped.
+        self.assertEqual(self.var("seen_ready"), 0)
+
+    def test_resume_skips_a_removed_gpu_session(self):
+        self.lib.reset(0, 0xc67d)
+        self.lib.alloc()
+        self.lib.mark_removed()
+        ctypes.memset(ctypes.addressof(self.var_array()), 0, 0x4200)
+        self.lib.resume(1)
+        self.assertEqual(self.lib.word((4 + 1) * 4), 0)
+        self.assertTrue(self.lib.ready())
 
     def var_array(self):
         return (ctypes.c_uint16 * (0x4200 // 2)).in_dll(self.lib, "vram")

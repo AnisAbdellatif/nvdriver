@@ -1778,6 +1778,7 @@ struct nv_rs_kms_mode_timings { u32 dummy; u32 hdisplay; };
 struct nv_rs_dp_dsc_plan { u32 dsc_enabled; };
 struct nv_rs_modeset_dma_buf { void *cpu_va; };
 struct nv_rs_kms_head_state {
+    bool hw_olut_on;
     bool hw_hdmi_packets_ok;
     u32  hw_hdmi_pkt_tries;
     bool hw_scanout_live;
@@ -1796,6 +1797,7 @@ struct nv_rs_kms_head_state {
     bool crc_notifier_ready;
 };
 struct nv_rs_kms_device {
+    bool identity_lut_ready;
     bool gpu_removed;
     bool hw_channels_ready;
     struct { u32 core_channel_class, window_channel_class; } caps;
@@ -2455,6 +2457,7 @@ struct nv_rs_kms_retained_session {{
     u64 lut_vram_token;
 }};
 struct nv_rs_kms_head_state {{
+    bool hw_olut_on;
     int vblank_enabled, hw_vblank_seq;
     u32 vblank_seq;
     int vblank_irq_slot;
@@ -3295,6 +3298,7 @@ struct nv_rs_kms_gpu_caps {{
     u64 bar0_phys, bar0_size;
 }};
 struct nv_rs_kms_head_state {{
+    bool hw_olut_on;
     struct nv_rs_kms_device *dev;
     u32 head;
     int vblank_enabled, vblank_waiters_count, hw_vblank_seq, vblank_irq_slot;
@@ -3807,6 +3811,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define BUILD_BUG_ON(x) _Static_assert(!(x), #x)
 {extract_function(source, "struct nv_rs_kms_accepted_mode {")};
 struct nv_rs_kms_head_state {{
+    bool hw_olut_on;
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
     bool hw_hdmi_packets_ok, hw_scanout_live;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
@@ -3904,6 +3909,7 @@ static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) 
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_dp_dsc_plan *p) {{ (void)d; (void)hbase; (void)p; }}
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)hbase; (void)c; }}
 static void kms_hw_push_output_lut_core(struct nv_rs_kms_device *d, u32 hbase) {{ (void)d; (void)hbase; }}
+static void kms_hw_push_output_lut_off_core(struct nv_rs_kms_device *d, u32 hbase) {{ (void)d; (void)hbase; }}
 static u32 nvdisp_dither_control(u32 t, u32 a, bool dp, u32 bpc) {{ (void)t; (void)a; (void)dp; (void)bpc; return 0U; }}
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{
     (void)d;
