@@ -9,8 +9,8 @@
  *   gcc -static -O2 -Wall -Wextra -o target/desktop-drm-smoke tools/desktop_drm_smoke.c
  *
  * Usage:
- *   desktop-drm-smoke [drm_card_path] [modeset_dev_path]
- *   desktop-drm-smoke [--card <path>] [--connector <name>] [modeset_dev_path]
+ *   desktop-drm-smoke [--connector <name>] [drm_card_path [modeset_dev_path]]
+ *   desktop-drm-smoke --card <path> [--connector <name>] [modeset_dev_path]
  */
 
 #include <drm/drm.h>
