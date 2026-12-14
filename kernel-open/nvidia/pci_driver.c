@@ -384,12 +384,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         return error;
     }
     pci_set_drvdata(pdev, owner);
-#ifdef CONFIG_PM_SLEEP
-    /* Honor nv_rs_pmops_prepare()'s return value in pci_pm_prepare() so a
-     * failed system resume can disable direct_complete while cleanly
-     * runtime-suspended GPUs still preserve direct_complete. */
-    dev_pm_set_driver_flags(&pdev->dev, DPM_FLAG_SMART_PREPARE);
-#endif
+    /* Driver PM flags are set once, in nv_rs_rtd3_enable(): dev_pm_set_driver_flags()
+     * replaces rather than ORs, and stock nv_pci_probe sets only NO_DIRECT_COMPLETE. */
     /* Decide the RTD3 mode before the device nodes appear so opens see it. A runtime suspend
      * forgets the client heap zero, so the next boot after one zeroes the whole heap again. */
     nv_rs_rtd3_mode = nv_rs_rtd3_init(pdev, owner, info.boot42);
@@ -1007,12 +1003,9 @@ static int nv_rs_pmops_prepare(struct device *dev)
     if (!owner)
         return 1;
     gpu = nv_rs_gpu_owner_state(owner);
-    /* With DPM_FLAG_SMART_PREPARE set at probe, returning 0 forces
-     * pci_pm_prepare() to disable direct_complete so a GPU whose prior system
-     * resume failed (and was marked RPM_SUSPENDED for runtime retry) still
-     * executes suspend/resume callbacks on the next suspend-to-idle cycle.
-     * Returning 1 lets pci_pm_prepare() fall through to pci_dev_keep_suspended()
-     * so cleanly runtime-suspended GPUs preserve direct_complete. */
+    /* DPM_FLAG_NO_DIRECT_COMPLETE (set at probe, as stock nv_pci_probe does) already
+     * disables direct_complete, so suspend/resume callbacks always run; the value is kept
+     * for a kernel without that flag, where 0 still forces the callbacks. */
     if (nv_rs_gpu_pm_has_resume_failed(gpu) || nv_rs_gpu_pm_is_suspended(gpu))
         return 0;
     return 1;
@@ -1184,13 +1177,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         if (flags & NV_RS_PM_RESUME_FROM_SYSTEM)
             nv_rs_modeset_notify_resume(gpu_id);
     }
-    nv_rs_gpu_pm_runtime_resume_finish(gpu);
     return 0;
-
-fail_disable:
-    /* Balance pci_enable_device_mem so a retry does not leak enable_cnt. */
-    pci_disable_device(pdev);
-    return -EIO;
 }
 
 static const struct dev_pm_ops nv_rs_pm_ops = {
