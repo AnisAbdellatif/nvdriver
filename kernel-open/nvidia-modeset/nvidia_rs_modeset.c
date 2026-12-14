@@ -843,6 +843,8 @@ struct nv_rs_kms_device {
 	struct list_head link;
 	struct list_head closing_link;
 	u32 refcount;
+	/* GPU removed: never handed to a new open and never programmed again (under nv_rs_kms_lock). */
+	bool gpu_removed;
 	u32 gpu_id;
 	u32 h_client;
 	bool rm_open;
@@ -1190,10 +1192,20 @@ static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 
 static void nv_rs_ms_cb_remove(u32 gpu_id)
 {
+	struct nv_rs_kms_device *dev;
+
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_remove)
 		nv_rs_drm_cbs.gpu_remove(gpu_id);
 	up_read(&nv_rs_drm_lifecycle_rwsem);
+	/* A session DRM had to leak (scanout not quiesced), or one an NVKMS client still holds,
+	 * keeps the removed GPU's BAR and RM state: a re-probe of the same gpu_id must not get it. */
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+		if (dev->gpu_id == gpu_id)
+			dev->gpu_removed = true;
+	}
+	mutex_unlock(&nv_rs_kms_lock);
 }
 
 static void nv_rs_ms_cb_suspend(u32 gpu_id)
@@ -1734,7 +1746,8 @@ static void kms_dp_retain_masks_locked(u32 gpu_id, u32 sink, u32 fec,
 	/* If a live device for this GPU already holds an active RM client,
 	 * deliver newly-retired masks directly so it never misses them. */
 	list_for_each_entry(live, &nv_rs_kms_devices, link) {
-		if (live->gpu_id == gpu_id && live->refcount > 0 && live->h_client != 0U) {
+		if (live->gpu_id == gpu_id && live->refcount > 0 && live->h_client != 0U &&
+		    !live->gpu_removed) {
 			live->dsc_teardown_sink_mask |= sink;
 			live->dsc_teardown_fec_mask |= fec;
 			live->dsc_teardown_fec_ready_mask |= fec_ready;
@@ -2066,7 +2079,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	for (;;) {
 		mutex_lock(&nv_rs_kms_lock);
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
-			if (existing->gpu_id == gpu_id && existing->refcount > 0) {
+			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
+			    !existing->gpu_removed) {
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
 				existing->refcount++;
@@ -2089,7 +2103,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		settled = kms_release_stopped_retained_sessions(gpu_id);
 		mutex_lock(&nv_rs_kms_lock);
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
-			if (existing->gpu_id == gpu_id && existing->refcount > 0) {
+			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
+			    !existing->gpu_removed) {
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
 				existing->refcount++;
@@ -5156,6 +5171,31 @@ static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)
 /* Submits Core channel head detach (window detach, cursor off, CRC off, DISPLAY_ID0=0,
  * CORE_UPDATE) and waits for Core idle so scanout is confirmed quiesced before touching
  * DP sink DSC / GPU FEC link controls. */
+/* NVC67E disable: null the Window ISO surface and UPDATE before the Core detach (stock 580
+ * nvkms-evo3 window disable).  True only once the Window channel drained it; a Window that
+ * cannot be queued or does not drain may still read the old surface. */
+static bool kms_hw_detach_head_window(struct nv_rs_kms_device *dev, u32 head)
+{
+	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
+
+	if (!dev->win_ready[head] || !dev->win_pb[head].cpu_va)
+		return true;
+	if (!nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 32U))
+		return false;
+	if (dev->caps.window_channel_class >= 0xc97eU) {
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				NVDISP_WIN_SET_SURF_HI_ISO0, 0U);
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				NVDISP_WIN_SET_SURF_LO_ISO0, 0U);
+	} else {
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				NVDISP_WIN_SET_CTX_DMA_ISO0, 0U);
+	}
+	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_UPDATE, 0x1U);
+	nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+	return nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]);
+}
+
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 {
 	u32 head_stride, hbase, win = head;
@@ -5644,24 +5684,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (!hs->hw_disable_cleanup_pending) {
 			bool core_ok;
 
-			/* NVC67E disable: null the Window ISO surface and UPDATE before the Core
-			 * detach (stock 580 nvkms-evo3 window disable). */
-			if (!win_idle &&
-			    nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 32U)) {
-				if (dev->caps.window_channel_class >= 0xc97eU) {
-					nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-							NVDISP_WIN_SET_SURF_HI_ISO0, 0U);
-					nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-							NVDISP_WIN_SET_SURF_LO_ISO0, 0U);
-				} else {
-					nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-							NVDISP_WIN_SET_CTX_DMA_ISO0, 0U);
-				}
-				nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-						NVDISP_WIN_UPDATE, 0x1U);
-				nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
-				win_idle = nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]);
-			}
+			if (!win_idle)
+				win_idle = kms_hw_detach_head_window(dev, head);
 			core_ok = kms_hw_detach_head_core(dev, head);
 			if (!core_ok || !win_idle) {
 				/* Detach is unconfirmed; force quiesce + full Core modeset if
@@ -5782,6 +5806,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (paddr == 0ULL)
 			return -EINVAL;
 	}
+	/* Before C97E the Window reads the surface only through a ContextDMA: a primary with
+	 * none (e.g. sysmem pages, which never get one) cannot be scanned out, so refuse it the
+	 * same way instead of sending UPDATE with the old surface still bound. */
+	if (will_flip && dev->caps.window_channel_class < 0xc97eU &&
+	    (!commit->primary_mem || commit->primary_mem->rm_ctxdma_handle == 0U))
+		return -EINVAL;
 
 	/* Reserve Window pushbuffer space up front so Core modeset/cursor submission is never
 	 * split from a Window flip that times out with -EBUSY. */
@@ -6290,6 +6320,10 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 
 	hs = &dev->heads[commit->head];
 	mutex_lock(&nv_rs_kms_lock);
+	if (dev->gpu_removed) {
+		mutex_unlock(&nv_rs_kms_lock);
+		return -ENODEV;
+	}
 	if (dev->h_client != 0U)
 		kms_dp_adopt_retained_cleanups_locked(dev);
 	ret = kms_hw_commit_head(dev, commit);
@@ -6322,7 +6356,9 @@ static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 
 		if (!hs->hw_active && !hs->hw_detach_pending && !hs->hw_scanout_live)
 			continue;
-		if (!kms_hw_detach_head_core(dev, i)) {
+		/* Like the normal disable: the scanout is quiesced only once the Window no longer
+		 * reads the surface and the Core detach is confirmed; otherwise DRM keeps its pins. */
+		if (!kms_hw_detach_head_window(dev, i) || !kms_hw_detach_head_core(dev, i)) {
 			ret = -EBUSY;
 			continue;
 		}

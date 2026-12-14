@@ -120,7 +120,7 @@ class DrmTeardownRetention(unittest.TestCase):
                      "nv_rs_drm_quiesce_or_defer", "teardown_link"):
             self.assertNotIn(gone, self.src)
         body = re.search(r"\nstatic void nv_rs_drm_destroy_device\(.*?\n\}", self.src, re.S).group(0)
-        self.assertRegex(body, r"if \(nv_rs_drm_quiesce_crtcs\(nv_dev\)\)\s*drm_dev_put\(nv_dev->dev\);\s*else")
+        self.assertRegex(body, r"if \(nv_rs_drm_quiesce_crtcs\(nv_dev\)\) \{\s*drm_dev_put\(nv_dev->dev\);\s*\} else")
         self.assertIn("leaking drm device", body)
 
     def test_kms_ops_handoff_is_size_checked(self):
@@ -139,7 +139,10 @@ static void *nv_rs_kms_lock;
 #define mutex_unlock(l) ((void)(l), locked--)
 struct nv_rs_kms_head_state { bool hw_active, hw_detach_pending, hw_scanout_live, hw_dsc_enabled; u32 hw_max_px; };
 struct nv_rs_kms_device { u32 h_client; struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS]; };
-static u32 detach_ok_mask, detach_calls;
+static u32 detach_ok_mask, detach_calls, win_ok_mask = ~0U, win_calls;
+static bool kms_hw_detach_head_window(struct nv_rs_kms_device *d, u32 h) {
+    (void)d; assert(locked == 1); win_calls |= 1U << h; return (win_ok_mask >> h) & 1U;
+}
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {
     (void)d; assert(locked == 1); detach_calls |= 1U << h; return (detach_ok_mask >> h) & 1U;
 }
@@ -161,6 +164,13 @@ int main(void) {
     detach_calls = 0; detach_ok_mask = 0x2U;
     assert(kms_quiesce_scanout(&d) == 0 && detach_calls == 0x2U && !d.heads[1].hw_detach_pending);
     assert(d.h_client == 0x55);
+    /* A Window that does not drain keeps the head live and skips the Core detach. */
+    d.heads[3].hw_scanout_live = true;
+    detach_calls = win_calls = 0; detach_ok_mask = ~0U; win_ok_mask = ~0x8U;
+    assert(kms_quiesce_scanout(&d) == -16 && win_calls == 0x8U && detach_calls == 0);
+    assert(d.heads[3].hw_scanout_live);
+    win_ok_mask = ~0U;
+    assert(kms_quiesce_scanout(&d) == 0 && detach_calls == 0x8U && !d.heads[3].hw_scanout_live);
     return 0;
 }
 """
@@ -210,6 +220,82 @@ def func(src, name):
     return m.group(0)
 
 
+REMOVE_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint32_t u32;
+#define down_read(x) ((void)0)
+#define up_read(x) ((void)0)
+#define mutex_lock(x) (locked++)
+#define mutex_unlock(x) (locked--)
+#define list_for_each_entry(pos, head, member) for (u32 _i = 0; _i < 3U && ((pos) = &devs[_i], 1); _i++)
+struct nv_rs_kms_device { u32 gpu_id; bool gpu_removed; };
+static struct nv_rs_kms_device devs[3] = {{1, false}, {2, false}, {1, false}};
+static int locked, nv_rs_kms_lock, nv_rs_kms_devices, nv_rs_drm_lifecycle_rwsem, drm_removed;
+static struct { void (*gpu_remove)(u32); } nv_rs_drm_cbs;
+static bool nv_rs_drm_cbs_set = true;
+static void drm_remove(u32 id) { (void)id; assert(!devs[0].gpu_removed); drm_removed++; }
+%s
+int main(void) {
+    nv_rs_drm_cbs.gpu_remove = drm_remove;
+    nv_rs_ms_cb_remove(1);
+    assert(drm_removed == 1 && locked == 0);
+    assert(devs[0].gpu_removed && !devs[1].gpu_removed && devs[2].gpu_removed);
+    return 0;
+}
+"""
+
+
+class GpuRemovalLeak(unittest.TestCase):
+    """A session or DRM device leaked at GPU removal or module exit is never reused or called back."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.src = MODESET.read_text()
+        cls.drm = SRC.read_text()
+
+    def test_remove_marks_every_session_of_the_gpu_after_drm(self):
+        import subprocess
+        import tempfile
+
+        body = func(self.src, "nv_rs_ms_cb_remove")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "remove_probe"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-Wno-unused-variable", "-x", "c", "-", "-o", str(exe)],
+                           input=REMOVE_HARNESS.replace("%s", body), text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_removed_session_is_not_reused_or_programmed(self):
+        opened = func(self.src, "kms_open_device")
+        self.assertEqual(opened.count("existing->refcount > 0 &&\n\t\t\t    !existing->gpu_removed"), 2)
+        self.assertRegex(func(self.src, "kms_commit_head"),
+                         r"if \(dev->gpu_removed\) \{\s*mutex_unlock\(&nv_rs_kms_lock\);\s*return -ENODEV;")
+        self.assertIn("!live->gpu_removed", self.src)
+
+    def test_leaked_drm_device_detaches_its_bar1_revokers(self):
+        retire = func(self.drm, "nv_rs_gem_retire_bar1_revoker")
+        order = [retire.index(x) for x in ("mem->bar1_revoked = true;", "g->bar1_revoker.revoke(&g->bar1_revoker);",
+                                           "list_del_init(&g->bar1_revoker.link);")]
+        self.assertEqual(order, sorted(order))
+        for name in ("nv_rs_drm_destroy_device", "nv_rs_drm_cb_gpu_remove"):
+            body = func(self.drm, name)
+            self.assertLess(body.index("nv_rs_drm_retire_leaked_revokers("), body.index("leaking drm device"), name)
+
+
+class DrmSuspendStopsDeferredFlips(unittest.TestCase):
+    def test_retry_work_never_commits_while_suspended(self):
+        drm = SRC.read_text()
+        retry = func(drm, "nv_rs_crtc_flip_retry_fn")
+        self.assertLess(retry.index("nv_dev->hw_suspended"), retry.index("nv_kms.commit_head("))
+        setter = func(drm, "nv_rs_drm_set_suspended")
+        self.assertRegex(setter, r"mutex_lock\(&nv_crtc->pending_lock\);\s*nv_dev->hw_suspended = suspended;")
+        self.assertRegex(setter, r"if \(suspended\)\s*cancel_delayed_work_sync\(&nv_crtc->flip_retry_work\);")
+        self.assertRegex(setter, r"else if \(pending\)\s*schedule_delayed_work\(&nv_crtc->flip_retry_work, 0\);")
+        self.assertIn("nv_rs_drm_set_suspended(nv_dev, true);", func(drm, "nv_rs_drm_cb_gpu_suspend"))
+        self.assertIn("nv_rs_drm_set_suspended(nv_dev, false);", func(drm, "nv_rs_drm_cb_gpu_resume"))
+
+
 class KmsCommitScanoutContract(unittest.TestCase):
     """rc 0 from kms_hw_commit_head must mean the old surface is no longer scanned."""
 
@@ -226,6 +312,22 @@ class KmsCommitScanoutContract(unittest.TestCase):
         self.assertIn("return -EINVAL", c[reject:reject + 60])
         self.assertLess(reject, c.find("nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 256U)"))
         self.assertLess(reject, c.find("/* 1. Full Core modeset"))
+
+    def test_primary_without_ctxdma_rejected_before_c97e(self):
+        c = self.commit
+        reject = c.find("dev->caps.window_channel_class < 0xc97eU &&")
+        self.assertNotEqual(reject, -1)
+        self.assertRegex(c[reject:reject + 200],
+                         r"\(!commit->primary_mem \|\| commit->primary_mem->rm_ctxdma_handle == 0U\)\)\s*return -EINVAL;")
+        self.assertLess(reject, c.find("nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 256U)"))
+        self.assertLess(reject, c.find("/* 1. Full Core modeset"))
+
+    def test_disable_and_quiesce_share_the_window_detach(self):
+        w = func(self.src, "kms_hw_detach_head_window")
+        self.assertIn("NVDISP_WIN_SET_CTX_DMA_ISO0, 0U", w)
+        self.assertIn("NVDISP_WIN_SET_SURF_LO_ISO0, 0U", w)
+        self.assertIn("return nvdisp_pb_wait_idle(win_ctrl", w)
+        self.assertIn("win_idle = kms_hw_detach_head_window(dev, head);", self.commit)
 
     def test_active_crtc_without_primary_detaches_window(self):
         c = self.commit

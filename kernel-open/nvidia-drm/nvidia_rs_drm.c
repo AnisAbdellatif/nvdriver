@@ -428,6 +428,9 @@ struct nv_rs_drm_device {
 	u32 num_connectors;
 	bool mode_config_inited;
 	bool removing;
+	/* GPU suspended (BAR0 may be in D3hot): deferred flips wait for resume.  Written under
+	 * every CRTC's pending_lock, so the retry work reads it under its own. */
+	bool hw_suspended;
 	u64 modifiers[8];
 	struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
 	struct drm_plane primary_planes[NV_RS_KMS_MAX_HEADS];
@@ -3132,7 +3135,7 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 	int rc;
 
 	mutex_lock(&nv_crtc->pending_lock);
-	if (!nv_crtc->has_pending_commit || !nv_dev || !nv_dev->kms_dev) {
+	if (!nv_crtc->has_pending_commit || !nv_dev || !nv_dev->kms_dev || nv_dev->hw_suspended) {
 		mutex_unlock(&nv_crtc->pending_lock);
 		return;
 	}
@@ -3999,6 +4002,48 @@ static bool nv_rs_drm_quiesce_crtcs(struct nv_rs_drm_device *nv_dev)
 	return !need_force_quiesce;
 }
 
+/* Revokes and detaches the BAR1 revoker of a GEM object pinned by a leaked device, the way
+ * kms_zap_mem_bar1_revokers() would: mark the memory revoked so no later fault maps it, unmap
+ * the CPU mappings, then unlink, so nvidia_rs_modeset never calls into this module's revoke
+ * code after it unloads. */
+static void nv_rs_gem_retire_bar1_revoker(struct drm_framebuffer *fb)
+{
+	struct nv_rs_gem_object *g = fb ? to_nv_fb(fb)->nv_gem : NULL;
+	struct nv_rs_kms_memory *mem = g ? g->kms_mem : NULL;
+
+	if (!mem || !g->bar1_revoker_attached)
+		return;
+	mutex_lock(&mem->bar1_lock);
+	mem->bar1_revoked = true;
+	mutex_unlock(&mem->bar1_lock);
+	mutex_lock(&mem->bar1_revoke_lock);
+	if (g->bar1_revoker_attached) {
+		if (g->bar1_revoker.revoke)
+			g->bar1_revoker.revoke(&g->bar1_revoker);
+		list_del_init(&g->bar1_revoker.link);
+		g->bar1_revoker_attached = false;
+	}
+	mutex_unlock(&mem->bar1_revoke_lock);
+}
+
+/* A leaked device keeps only the framebuffers its CRTCs still pin (every file is closed). */
+static void nv_rs_drm_retire_leaked_revokers(struct nv_rs_drm_device *nv_dev)
+{
+	u32 i;
+
+	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+		struct nv_rs_inflight_fb *n;
+
+		mutex_lock(&nv_crtc->pending_lock);
+		nv_rs_gem_retire_bar1_revoker(nv_crtc->active_primary_fb);
+		nv_rs_gem_retire_bar1_revoker(nv_crtc->active_cursor_fb);
+		list_for_each_entry(n, &nv_crtc->inflight_fbs, link)
+			nv_rs_gem_retire_bar1_revoker(n->fb);
+		mutex_unlock(&nv_crtc->pending_lock);
+	}
+}
+
 static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 {
 	if (!nv_dev)
@@ -4011,13 +4056,15 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		 * CRTC-held FB refs so GEM -> drm_device refcount reaches zero safely. */
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
 		 * runs in nv_rs_drm_release() once the last DRM reference is dropped. */
-		if (nv_rs_drm_quiesce_crtcs(nv_dev))
+		if (nv_rs_drm_quiesce_crtcs(nv_dev)) {
 			drm_dev_put(nv_dev->dev);
-		else
+		} else {
 			/* Nothing can retry later (module exit, or PCI access already gone): keep
 			 * the device and its fb pins. A leak is safe, freeing under live scanout is not. */
+			nv_rs_drm_retire_leaked_revokers(nv_dev);
 			pr_err("nvidia_rs_drm: leaking drm device for gpu_id=0x%x: scanout not quiesced\n",
 			       nv_dev->gpu_id);
+		}
 		return;
 	}
 	if (nv_dev->plat_dev)
@@ -4091,6 +4138,7 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 			 * deferred retry would touch a dead BAR. Keep the list-ownership
 			 * reference (and the framebuffer pins) instead: a leak is safe, a
 			 * free under possibly-live scanout is not. */
+			nv_rs_drm_retire_leaked_revokers(found);
 			pr_err("nvidia_rs_drm: leaking drm device for gpu_id=0x%x: scanout not quiesced before GPU removal\n",
 			       found->gpu_id);
 		}
@@ -4099,14 +4147,38 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 	nv_rs_drm_destroy_device(found);
 }
 
+/* Marks the device (un)suspended for the deferred-flip work.  Suspend also waits for a
+ * running retry, so none touches the hardware after this returns; resume restarts the
+ * pending ones (kept with their pins and events while suspended). */
+static void nv_rs_drm_set_suspended(struct nv_rs_drm_device *nv_dev, bool suspended)
+{
+	u32 i;
+
+	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+		bool pending;
+
+		mutex_lock(&nv_crtc->pending_lock);
+		nv_dev->hw_suspended = suspended;
+		pending = nv_crtc->has_pending_commit;
+		mutex_unlock(&nv_crtc->pending_lock);
+		if (suspended)
+			cancel_delayed_work_sync(&nv_crtc->flip_retry_work);
+		else if (pending)
+			schedule_delayed_work(&nv_crtc->flip_retry_work, 0);
+	}
+}
+
 static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 {
 	struct nv_rs_drm_device *nv_dev;
 
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev)
+		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev) {
 			drm_kms_helper_poll_disable(nv_dev->dev);
+			nv_rs_drm_set_suspended(nv_dev, true);
+		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
 }
@@ -4118,6 +4190,7 @@ static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
 		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev) {
+			nv_rs_drm_set_suspended(nv_dev, false);
 			drm_kms_helper_poll_enable(nv_dev->dev);
 			drm_kms_helper_hotplug_event(nv_dev->dev);
 		}

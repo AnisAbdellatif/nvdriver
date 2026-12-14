@@ -62,6 +62,7 @@ struct nv_rs_modeset_dma_buf {
 };
 
 struct nv_rs_kms_device {
+    bool gpu_removed;
     u32 h_client;
     bool dp_manual_enabled;
     bool dp_uhbr_capable;
@@ -1795,6 +1796,7 @@ struct nv_rs_kms_head_state {
     bool crc_notifier_ready;
 };
 struct nv_rs_kms_device {
+    bool gpu_removed;
     bool hw_channels_ready;
     struct { u32 core_channel_class, window_channel_class; } caps;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
@@ -1892,6 +1894,15 @@ def extract_block(source: str, start_marker: str, end_marker: str) -> str:
 def extract_function(source: str, signature: str) -> str:
     start = source.index(signature)
     return source[start:source.index("\n}", start) + 2]
+
+
+def detach_head_window(source):
+    signature = "static bool kms_hw_detach_head_window(struct nv_rs_kms_device *dev, u32 head)\n{"
+    defines = "\n".join(f"#ifndef {n}\n#define {n} {v}\n#endif" for n, v in (
+        ("NV_UDISP_CHANNEL_STRIDE", "0x1000U"), ("NVDISP_WIN_SET_SURF_HI_ISO0", "0x0244U"),
+        ("NVDISP_WIN_SET_SURF_LO_ISO0", "0x0248U"), ("NVDISP_WIN_SET_CTX_DMA_ISO0", "0x0240U"),
+        ("NVDISP_WIN_UPDATE", "0x0200U")))
+    return defines + "\nstatic inline" + extract_function(source, signature)[len("static"):]
 
 
 def detach_head_core(source):
@@ -2105,12 +2116,12 @@ fn main() {{
 {pending_fn}
 {needs_quiesce_fn}
 {detach_head_core(source)}
+{detach_head_window(source)}
 {drain_fn}
 {quiesce_enable_fn}
 static int run_disable(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs,
                        const struct nv_rs_kms_head_commit *commit) {{
     u32 head = commit->head;
-    void __iomem *win_ctrl = NULL;
 {disable_block}
     return 0;
 }}
@@ -2437,6 +2448,7 @@ struct nv_rs_kms_head_state {{
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
 }};
 struct nv_rs_kms_device {{
+    bool gpu_removed;
     struct list_head link;
     struct list_head closing_link;
     u32 refcount;
@@ -2565,6 +2577,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {pending_fn}
 {needs_quiesce_fn}
 {detach_head_core(source)}
+{detach_head_window(source)}
 {retain_block}
 {retain_masks_fn}
 {retain_fn}
@@ -2797,6 +2810,7 @@ struct nv_rs_kms_connector_info {{
     u8 display_type, connected, internal;
 }};
 struct nv_rs_kms_device {{
+    bool gpu_removed;
     u32 h_client;
     bool rm_disp_ready;
     bool has_physical_connectors;
@@ -3147,6 +3161,7 @@ struct nv_rs_kms_head_state {{
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
 }};
 struct nv_rs_kms_device {{
+    bool gpu_removed;
     struct list_head link;
     struct list_head closing_link;
     u32 refcount, gpu_id, h_client, num_heads;
@@ -3228,6 +3243,7 @@ static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ return d
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 s, u32 f, u32 r) {{ d->dsc_teardown_sink_mask |= s | f | r; }}
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *h) {{ return h->hw_dsc_enabled || h->hw_detach_pending; }}
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return true; }}
+static inline bool kms_hw_detach_head_window(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return true; }}
 static u32 mock_free_client_st = 0U;
 static u32 mock_pause_free_client = 0U;
 static bool entered_retire_free = false;
@@ -3635,6 +3651,7 @@ struct nv_rs_kms_head_state {{
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
 }};
 struct nv_rs_kms_device {{
+    bool gpu_removed;
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; }} caps;
     void __iomem *disp_bar0;
@@ -3748,6 +3765,7 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 
 {cancel_pwr_fn}
 {needs_quiesce_fn}
 {detach_head_core(source)}
+{detach_head_window(source)}
 {drain_fn}
 {rollback_fn}
 {quiesce_enable_fn}
@@ -4121,6 +4139,7 @@ struct nv_rs_kms_mode_timings {{
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
 }};
 struct nv_rs_kms_device {{
+    bool gpu_removed;
     u32 h_client;
     bool rm_disp_ready, has_physical_connectors, dp_manual_enabled, dp_uhbr_capable;
     struct {{ u32 core_channel_class, max_sors; }} caps;
@@ -4479,6 +4498,7 @@ struct nv_rs_kms_alloc_device_reply_head {{
 struct nv_rs_kms_connector_info {{ u32 dpy_id; }};
 struct nv_rs_kms_gpu_caps {{ u8 display_present; }};
 struct nv_rs_kms_device {{
+    bool gpu_removed;
     u32 gpu_id; u32 num_heads; struct nv_rs_kms_gpu_caps caps;
 }};
 struct nv_rs_kms_device_slot {{
