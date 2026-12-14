@@ -54,6 +54,45 @@ def expect(fn, g, text):
     raise AssertionError(f"expected failure containing {text!r}")
 
 
+def pm_cycle_cases():
+    """pm_cycle('devices'): a failed suspend write FAILs (not SKIP); a failed pm_test restore always raises."""
+    import builtins, io
+    from unittest import mock
+
+    def run(fail_paths):
+        files = {"/sys/power/state": "freeze mem", "/sys/power/pm_test": "[none] devices"}
+        writes = []
+
+        def fake_open(path, mode="r", *a, **k):
+            if path in fail_paths and "w" in mode and (fail_paths[path] is True or len(writes) >= fail_paths[path]):
+                raise OSError(5, "fake EIO")
+            if "w" in mode:
+                class W(io.StringIO):
+                    def write(s, v):
+                        writes.append((path, v))
+                        return len(v)
+                return W()
+            return io.StringIO(files[path])
+
+        with mock.patch.object(m, "open", fake_open, create=True), \
+             mock.patch.object(m, "has_9p_root_or_repo", lambda: False), \
+             mock.patch.object(m.os, "access", lambda *a: True), \
+             mock.patch.object(m.os.path, "exists", lambda p: p in files):
+            try:
+                m.pm_cycle("devices", None, None)
+            except BaseException as e:
+                return e, writes
+        return None, writes
+
+    e, w = run({"/sys/power/state": True})
+    assert type(e) is RuntimeError and "suspend failed" in str(e), e
+    assert ("/sys/power/pm_test", "none") in w, w  # restored
+    e, w = run({"/sys/power/pm_test": 1})  # second pm_test write (restore) fails
+    assert type(e) is RuntimeError and "failed to restore" in str(e), e
+    e, w = run({"/sys/power/pm_test": True})
+    assert isinstance(e, m.Skip), e
+
+
 def main():
     # graph: launch fails after BeginCapture -> capture ended, stream/buffers released, original error kept
     cu = FakeCU(); g = FakeG(cu, launch_fails=True)
@@ -79,6 +118,7 @@ def main():
         expect(fn, g, "launch boom")
         assert len(g.freed) >= 2, (fn.__name__, g.freed)
 
+    pm_cycle_cases()
     print("ga10x_core_parity cleanup: ok")
 
 

@@ -1144,7 +1144,7 @@ def reexec_ram_staged():
     os.execve(py, [py, "-u", "-S", script] + sys.argv[1:], env)
 
 
-def post_resume_verify_ram(st):
+def post_resume_verify_ram(nv, st):
     """Run fresh-process CUDA vec_add + hwmon directly from the private staged dir."""
     dst = pm_tmp_dir()
     if not dst:
@@ -1162,13 +1162,14 @@ def post_resume_verify_ram(st):
     cp2 = subprocess.run(hwmon_cmd, cwd="/tmp", env=env, capture_output=True, text=True, timeout=30)
     if cp2.returncode != 0 or "HWMON_CHILD_OK" not in cp2.stdout:
         raise RuntimeError(f"hwmon after resume failed rc={cp2.returncode}: {tail(cp2)}")
-    return "RAM-staged post-resume CUDA vec_add + hwmon ok"
+    nv.uint("nvmlDeviceGetTemperature", ctypes.c_int(0))  # NVML is already loaded from tmpfs
+    return "RAM-staged post-resume CUDA vec_add + NVML + hwmon ok"
 
 
 def post_resume_verify(nv, st):
     dst = pm_tmp_dir()
     if dst and os.path.exists(os.path.join(dst, "ready")):
-        return post_resume_verify_ram(st)
+        return post_resume_verify_ram(nv, st)
     cp = run_child(["vec-add"])
     if cp.returncode != 0 or "VEC_ADD_CHILD_OK" not in cp.stdout:
         raise RuntimeError(f"CUDA after resume failed rc={cp.returncode}: {tail(cp)}")
