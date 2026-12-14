@@ -330,31 +330,43 @@ def check_vec_add(g):
 
 def check_fp64_int32_shfl(g):
     n = 4096
-    dd, di = g.alloc(n * 8), g.alloc(n * 4)
-    g.launch("mix", n // 256, 256, None, dd, di, ctypes.c_uint32(n))
-    g.sync()
-    fd = array.array("d")
-    fd.frombytes(g.d2h(dd, n * 8))
-    iv = array.array("I")
-    iv.frombytes(g.d2h(di, n * 4))
-    g.free(dd)
-    g.free(di)
-    M = 0xFFFFFFFF
-    for i in range(n):
-        wd = i * 1.5 + 0.5
-        wi = ((((i * i) & M) ^ 0x5BD1E995) + i) & M
-        if fd[i] != wd or iv[i] != wi:
-            raise RuntimeError(f"mix mismatch at {i}: f64 {fd[i]!r} want {wd!r}; u32 {iv[i]:#x} want {wi:#x}")
-    do = g.alloc(64 * 4)
-    g.launch("shfl_sum", 1, 64, None, do)
-    g.sync()
-    sv = struct.unpack("<64I", g.d2h(do, 256))
-    g.free(do)
-    for t in range(64):
-        want = 496 + 1024 * (t // 32)
-        if sv[t] != want:
-            raise RuntimeError(f"shfl.sync.bfly mismatch tid={t}: got {sv[t]} want {want}")
-    return "fp64 fma, int32, shfl.sync.bfly.b32"
+    allocs = []
+    try:
+        dd = g.alloc(n * 8)
+        allocs.append(dd)
+        di = g.alloc(n * 4)
+        allocs.append(di)
+        g.launch("mix", n // 256, 256, None, dd, di, ctypes.c_uint32(n))
+        g.sync()
+        fd = array.array("d")
+        fd.frombytes(g.d2h(dd, n * 8))
+        iv = array.array("I")
+        iv.frombytes(g.d2h(di, n * 4))
+        M = 0xFFFFFFFF
+        for i in range(n):
+            wd = i * 1.5 + 0.5
+            wi = ((((i * i) & M) ^ 0x5BD1E995) + i) & M
+            if fd[i] != wd or iv[i] != wi:
+                raise RuntimeError(f"mix mismatch at {i}: f64 {fd[i]!r} want {wd!r}; u32 {iv[i]:#x} want {wi:#x}")
+        do = g.alloc(64 * 4)
+        allocs.append(do)
+        g.launch("shfl_sum", 1, 64, None, do)
+        g.sync()
+        sv = struct.unpack("<64I", g.d2h(do, 256))
+        for t in range(64):
+            want = 496 + 1024 * (t // 32)
+            if sv[t] != want:
+                raise RuntimeError(f"shfl.sync.bfly mismatch tid={t}: got {sv[t]} want {want}")
+        return "fp64 fma, int32, shfl.sync.bfly.b32"
+    finally:
+        errs = []
+        for p in allocs:
+            try:
+                g.free(p)
+            except Exception as e:
+                errs.append(f"free raised {e}")
+        if errs and sys.exc_info()[0] is None:
+            raise RuntimeError(f"cleanup failed: {'; '.join(errs)}")
 
 
 def _cleanup_cuda(cleanup_errors, c, fn, *args):
@@ -476,115 +488,150 @@ def check_managed(g):
     c = g.cu
     n = 65536
     nb = n * 4
-    ptrs = [ctypes.c_uint64() for _ in range(3)]
-    for p in ptrs:
-        c.call("cuMemAllocManaged", ctypes.byref(p), sz(nb), ctypes.c_uint(1))
-    pa, pb, pc = ptrs
-    A = (ctypes.c_float * n).from_address(pa.value)
-    B = (ctypes.c_float * n).from_address(pb.value)
-    for i in range(n):
-        A[i] = float(i % 97)
-        B[i] = float((i * 3) % 89)
-    notes = []
+    ptrs = []
+    st = None
+    try:
+        for _ in range(3):
+            p = ctypes.c_uint64()
+            c.call("cuMemAllocManaged", ctypes.byref(p), sz(nb), ctypes.c_uint(1))
+            ptrs.append(p)
+        pa, pb, pc = ptrs
+        A = (ctypes.c_float * n).from_address(pa.value)
+        B = (ctypes.c_float * n).from_address(pb.value)
+        for i in range(n):
+            A[i] = float(i % 97)
+            B[i] = float((i * 3) % 89)
+        notes = []
 
-    def soft(rc, what):
-        if rc == CUDA_ERROR_NOT_SUPPORTED:
-            notes.append(f"{what}=NOT_SUPPORTED")
-        elif rc:
-            raise CudaError(what, rc, "unexpected")
+        def soft(rc, what):
+            if rc == CUDA_ERROR_NOT_SUPPORTED:
+                notes.append(f"{what}=NOT_SUPPORTED")
+            elif rc:
+                raise CudaError(what, rc, "unexpected")
 
-    dev_loc = CuMemLocation(1, g.dev.value)
-    cpu_loc = CuMemLocation(2, 0)
-    if c.has("cuMemAdvise_v2"):
-        soft(c.raw("cuMemAdvise_v2", pa, sz(nb), 1, dev_loc), "advise READ_MOSTLY")
-        soft(c.raw("cuMemAdvise_v2", pc, sz(nb), 3, dev_loc), "advise PREFERRED_LOCATION")
-    else:
-        soft(c.raw("cuMemAdvise", pa, sz(nb), 1, g.dev), "advise READ_MOSTLY")
-        soft(c.raw("cuMemAdvise", pc, sz(nb), 3, g.dev), "advise PREFERRED_LOCATION")
-    st = ctypes.c_void_p()
-    c.call("cuStreamCreate", ctypes.byref(st), 1)
+        dev_loc = CuMemLocation(1, g.dev.value)
+        cpu_loc = CuMemLocation(2, 0)
+        if c.has("cuMemAdvise_v2"):
+            soft(c.raw("cuMemAdvise_v2", pa, sz(nb), 1, dev_loc), "advise READ_MOSTLY")
+            soft(c.raw("cuMemAdvise_v2", pc, sz(nb), 3, dev_loc), "advise PREFERRED_LOCATION")
+        else:
+            soft(c.raw("cuMemAdvise", pa, sz(nb), 1, g.dev), "advise READ_MOSTLY")
+            soft(c.raw("cuMemAdvise", pc, sz(nb), 3, g.dev), "advise PREFERRED_LOCATION")
+        st = ctypes.c_void_p()
+        c.call("cuStreamCreate", ctypes.byref(st), 1)
 
-    def prefetch(p, to_dev):
-        if c.has("cuMemPrefetchAsync_v2"):
-            return c.raw("cuMemPrefetchAsync_v2", p, sz(nb), dev_loc if to_dev else cpu_loc, ctypes.c_uint(0), st)
-        return c.raw("cuMemPrefetchAsync", p, sz(nb), ctypes.c_int(g.dev.value if to_dev else -1), st)
+        def prefetch(p, to_dev):
+            if c.has("cuMemPrefetchAsync_v2"):
+                return c.raw("cuMemPrefetchAsync_v2", p, sz(nb), dev_loc if to_dev else cpu_loc, ctypes.c_uint(0), st)
+            return c.raw("cuMemPrefetchAsync", p, sz(nb), ctypes.c_int(g.dev.value if to_dev else -1), st)
 
-    for p in ptrs:
-        soft(prefetch(p, True), "prefetch->GPU")
-    g.launch("vec_add", n // 256, 256, st, pa, pb, pc, ctypes.c_uint32(n))
-    g.launch("inc_u32", n // 256, 256, st, pb, ctypes.c_uint32(n))  # GPU write into B (bits of float; checked separately)
-    soft(prefetch(pc, False), "prefetch->CPU")
-    c.call("cuStreamSynchronize", st)
-    C = (ctypes.c_float * n).from_address(pc.value)
-    for i in (0, 1, 1234, n // 2, n - 1):
-        want = float(i % 97) + float((i * 3) % 89)
-        if C[i] != want:
-            raise RuntimeError(f"managed vec_add mismatch at {i}: got {C[i]} want {want}")
-    Bw = (ctypes.c_uint32 * n).from_address(pb.value)
-    b0 = struct.unpack("<I", struct.pack("<f", float((5 * 3) % 89)))[0] + 1
-    if Bw[5] != b0:
-        raise RuntimeError(f"managed GPU write not visible to CPU: got {Bw[5]:#x} want {b0:#x}")
-    c.call("cuStreamDestroy_v2", st)
-    for p in ptrs:
-        g.free(p)
-    return "advise/prefetch " + (", ".join(notes) if notes else "ok")
+        for p in ptrs:
+            soft(prefetch(p, True), "prefetch->GPU")
+        g.launch("vec_add", n // 256, 256, st, pa, pb, pc, ctypes.c_uint32(n))
+        g.launch("inc_u32", n // 256, 256, st, pb, ctypes.c_uint32(n))  # GPU write into B (bits of float; checked separately)
+        soft(prefetch(pc, False), "prefetch->CPU")
+        c.call("cuStreamSynchronize", st)
+        C = (ctypes.c_float * n).from_address(pc.value)
+        for i in (0, 1, 1234, n // 2, n - 1):
+            want = float(i % 97) + float((i * 3) % 89)
+            if C[i] != want:
+                raise RuntimeError(f"managed vec_add mismatch at {i}: got {C[i]} want {want}")
+        Bw = (ctypes.c_uint32 * n).from_address(pb.value)
+        b0 = struct.unpack("<I", struct.pack("<f", float((5 * 3) % 89)))[0] + 1
+        if Bw[5] != b0:
+            raise RuntimeError(f"managed GPU write not visible to CPU: got {Bw[5]:#x} want {b0:#x}")
+        return "advise/prefetch " + (", ".join(notes) if notes else "ok")
+    finally:
+        errs = []
+        if st is not None and st.value:
+            _cleanup_cuda(errs, c, "cuStreamSynchronize", st)
+            _cleanup_cuda(errs, c, "cuStreamDestroy_v2", st)
+        for p in ptrs:
+            try:
+                g.free(p)
+            except Exception as e:
+                errs.append(f"free raised {e}")
+        if errs and sys.exc_info()[0] is None:
+            raise RuntimeError(f"cleanup failed: {'; '.join(errs)}")
 
 
 def check_graph(g):
     c, n = g.cu, 1024
-    bufs = [g.alloc(n * 4), g.alloc(n * 4)]
-    for b in bufs:
-        g.h2d(b, bytes(n * 4))
-    st = ctypes.c_void_p()
-    c.call("cuStreamCreate", ctypes.byref(st), 1)
+    bufs, graphs = [], []
+    st = ex = None
+    try:
+        bufs = [g.alloc(n * 4), g.alloc(n * 4)]
+        for b in bufs:
+            g.h2d(b, bytes(n * 4))
+        st = ctypes.c_void_p()
+        c.call("cuStreamCreate", ctypes.byref(st), 1)
 
-    def capture(buf):
-        c.call("cuStreamBeginCapture_v2", st, 0)  # GLOBAL
-        g.launch("inc_u32", n // 256, 256, st, buf, ctypes.c_uint32(n))
-        gr = ctypes.c_void_p()
-        c.call("cuStreamEndCapture", st, ctypes.byref(gr))
-        return gr
+        def capture(buf):
+            c.call("cuStreamBeginCapture_v2", st, 0)  # GLOBAL
+            gr = ctypes.c_void_p()
+            try:
+                g.launch("inc_u32", n // 256, 256, st, buf, ctypes.c_uint32(n))
+            except BaseException:
+                # leave capture mode so later checks can synchronize; keep the launch error
+                c.raw("cuStreamEndCapture", st, ctypes.byref(gr))
+                if gr.value:
+                    graphs.append(gr)
+                raise
+            c.call("cuStreamEndCapture", st, ctypes.byref(gr))
+            graphs.append(gr)
+            return gr
 
-    g1 = capture(bufs[0])
-    ex = ctypes.c_void_p()
-    c.call("cuGraphInstantiateWithFlags", ctypes.byref(ex), g1, ctypes.c_ulonglong(0))
-    for _ in range(5):
-        c.call("cuGraphLaunch", ex, st)
-    c.call("cuStreamSynchronize", st)
-    if set(struct.unpack(f"<{n}I", g.d2h(bufs[0], n * 4))) != {5}:
-        raise RuntimeError("graph 5x replay: buffer A != 5")
-    note = "5x replay ok"
-    g2 = capture(bufs[1])
-    info = ctypes.create_string_buffer(64)
-    if c.has("cuGraphExecUpdate_v2"):
-        rc = c.raw("cuGraphExecUpdate_v2", ex, g2, info)
-        res = struct.unpack("<i", info.raw[:4])[0]
-    elif c.has("cuGraphExecUpdate"):
-        node = ctypes.c_void_p()
-        res_c = ctypes.c_int()
-        rc = c.raw("cuGraphExecUpdate", ex, g2, ctypes.byref(node), ctypes.byref(res_c))
-        res = res_c.value
-    else:
-        rc, res = None, None
-    if rc is None:
-        note += ", update skipped (no cuGraphExecUpdate)"
-    else:
-        if rc or res:
-            raise RuntimeError(f"cuGraphExecUpdate rc={rc} updateResult={res}")
-        c.call("cuGraphLaunch", ex, st)
+        g1 = capture(bufs[0])
+        ex = ctypes.c_void_p()
+        c.call("cuGraphInstantiateWithFlags", ctypes.byref(ex), g1, ctypes.c_ulonglong(0))
+        for _ in range(5):
+            c.call("cuGraphLaunch", ex, st)
         c.call("cuStreamSynchronize", st)
-        a = set(struct.unpack(f"<{n}I", g.d2h(bufs[0], n * 4)))
-        b = set(struct.unpack(f"<{n}I", g.d2h(bufs[1], n * 4)))
-        if a != {5} or b != {1}:
-            raise RuntimeError(f"graph update relaunch wrong: A={sorted(a)[:3]} want 5, B={sorted(b)[:3]} want 1")
-        note += ", exec update + relaunch ok"
-    c.call("cuGraphExecDestroy", ex)
-    c.call("cuGraphDestroy", g1)
-    c.call("cuGraphDestroy", g2)
-    c.call("cuStreamDestroy_v2", st)
-    for b in bufs:
-        g.free(b)
-    return note
+        if set(struct.unpack(f"<{n}I", g.d2h(bufs[0], n * 4))) != {5}:
+            raise RuntimeError("graph 5x replay: buffer A != 5")
+        note = "5x replay ok"
+        g2 = capture(bufs[1])
+        info = ctypes.create_string_buffer(64)
+        if c.has("cuGraphExecUpdate_v2"):
+            rc = c.raw("cuGraphExecUpdate_v2", ex, g2, info)
+            res = struct.unpack("<i", info.raw[:4])[0]
+        elif c.has("cuGraphExecUpdate"):
+            node = ctypes.c_void_p()
+            res_c = ctypes.c_int()
+            rc = c.raw("cuGraphExecUpdate", ex, g2, ctypes.byref(node), ctypes.byref(res_c))
+            res = res_c.value
+        else:
+            rc, res = None, None
+        if rc is None:
+            note += ", update skipped (no cuGraphExecUpdate)"
+        else:
+            if rc or res:
+                raise RuntimeError(f"cuGraphExecUpdate rc={rc} updateResult={res}")
+            c.call("cuGraphLaunch", ex, st)
+            c.call("cuStreamSynchronize", st)
+            a = set(struct.unpack(f"<{n}I", g.d2h(bufs[0], n * 4)))
+            b = set(struct.unpack(f"<{n}I", g.d2h(bufs[1], n * 4)))
+            if a != {5} or b != {1}:
+                raise RuntimeError(f"graph update relaunch wrong: A={sorted(a)[:3]} want 5, B={sorted(b)[:3]} want 1")
+            note += ", exec update + relaunch ok"
+        return note
+    finally:
+        errs = []
+        if st is not None:
+            _cleanup_cuda(errs, c, "cuStreamSynchronize", st)
+        if ex is not None and ex.value:
+            _cleanup_cuda(errs, c, "cuGraphExecDestroy", ex)
+        for gr in graphs:
+            _cleanup_cuda(errs, c, "cuGraphDestroy", gr)
+        if st is not None and st.value:
+            _cleanup_cuda(errs, c, "cuStreamDestroy_v2", st)
+        for b in bufs:
+            try:
+                g.free(b)
+            except Exception as e:
+                errs.append(f"free raised {e}")
+        if errs and sys.exc_info()[0] is None:
+            raise RuntimeError(f"cleanup failed: {'; '.join(errs)}")
 
 
 def check_vmm(g):
@@ -596,23 +643,34 @@ def check_vmm(g):
     c.call("cuMemGetAllocationGranularity", ctypes.byref(gran), ctypes.byref(prop), 0)
     size = max(gran.value, 2 << 20)
     h = ctypes.c_uint64()
-    c.call("cuMemCreate", ctypes.byref(h), sz(size), ctypes.byref(prop), ctypes.c_ulonglong(0))
     va = ctypes.c_uint64()
-    c.call("cuMemAddressReserve", ctypes.byref(va), sz(size), sz(gran.value), u64(0), ctypes.c_ulonglong(0))
-    c.call("cuMemMap", va, sz(size), sz(0), h, ctypes.c_ulonglong(0))
-    acc = CuMemAccessDesc(CuMemLocation(1, g.dev.value), 3)
-    c.call("cuMemSetAccess", va, sz(size), ctypes.byref(acc), sz(1))
-    n = 1024
-    g.h2d(va, struct.pack(f"<{n}I", *range(n)))
-    g.launch("inc_u32", n // 256, 256, None, va, ctypes.c_uint32(n))
-    g.sync()
-    ok = list(struct.unpack(f"<{n}I", g.d2h(va, n * 4))) == [i + 1 for i in range(n)]
-    c.call("cuMemUnmap", va, sz(size))
-    c.call("cuMemRelease", h)
-    c.call("cuMemAddressFree", va, sz(size))
-    if not ok:
-        raise RuntimeError("VMM mapped buffer: kernel write/readback mismatch")
-    return f"granularity={gran.value >> 10}KiB size={size >> 20}MiB"
+    have_h = have_va = mapped = False
+    try:
+        c.call("cuMemCreate", ctypes.byref(h), sz(size), ctypes.byref(prop), ctypes.c_ulonglong(0))
+        have_h = True
+        c.call("cuMemAddressReserve", ctypes.byref(va), sz(size), sz(gran.value), u64(0), ctypes.c_ulonglong(0))
+        have_va = True
+        c.call("cuMemMap", va, sz(size), sz(0), h, ctypes.c_ulonglong(0))
+        mapped = True
+        acc = CuMemAccessDesc(CuMemLocation(1, g.dev.value), 3)
+        c.call("cuMemSetAccess", va, sz(size), ctypes.byref(acc), sz(1))
+        n = 1024
+        g.h2d(va, struct.pack(f"<{n}I", *range(n)))
+        g.launch("inc_u32", n // 256, 256, None, va, ctypes.c_uint32(n))
+        g.sync()
+        if list(struct.unpack(f"<{n}I", g.d2h(va, n * 4))) != [i + 1 for i in range(n)]:
+            raise RuntimeError("VMM mapped buffer: kernel write/readback mismatch")
+        return f"granularity={gran.value >> 10}KiB size={size >> 20}MiB"
+    finally:
+        errs = []
+        if mapped:
+            _cleanup_cuda(errs, c, "cuMemUnmap", va, sz(size))
+        if have_h:
+            _cleanup_cuda(errs, c, "cuMemRelease", h)
+        if have_va:
+            _cleanup_cuda(errs, c, "cuMemAddressFree", va, sz(size))
+        if errs and sys.exc_info()[0] is None:
+            raise RuntimeError(f"cleanup failed: {'; '.join(errs)}")
 
 
 def run_child(args, timeout=120):
@@ -633,25 +691,36 @@ def tail(cp):
 
 def check_ipc(g):
     c, n = g.cu, 1024
-    d = g.alloc(n * 4)
-    g.h2d(d, struct.pack(f"<{n}I", *[i * 7 + 3 for i in range(n)]))
-    mh = IpcHandle()
-    c.call("cuIpcGetMemHandle", ctypes.byref(mh), d)
-    ev = ctypes.c_void_p()
-    c.call("cuEventCreate", ctypes.byref(ev), ctypes.c_uint(0x6))  # INTERPROCESS | DISABLE_TIMING
-    eh = IpcHandle()
-    c.call("cuIpcGetEventHandle", ctypes.byref(eh), ev)
-    c.call("cuEventRecord", ev, None)
-    c.call("cuEventSynchronize", ev)
-    cp = run_child(["ipc", "--mem-handle", bytes(mh.reserved).hex(), "--evt-handle", bytes(eh.reserved).hex()])
-    if cp.returncode != 0 or "IPC_CHILD_OK" not in cp.stdout:
-        raise RuntimeError(f"IPC child failed rc={cp.returncode}: {tail(cp)}")
-    got = list(struct.unpack(f"<{n}I", g.d2h(d, n * 4)))
-    if got != [i * 7 + 4 for i in range(n)]:
-        raise RuntimeError("parent did not observe the child's write through the IPC mapping")
-    c.call("cuEventDestroy_v2", ev)
-    g.free(d)
-    return "cuIpcGet/OpenMemHandle + Get/OpenEventHandle across child"
+    d, ev = None, None
+    try:
+        d = g.alloc(n * 4)
+        g.h2d(d, struct.pack(f"<{n}I", *[i * 7 + 3 for i in range(n)]))
+        mh = IpcHandle()
+        c.call("cuIpcGetMemHandle", ctypes.byref(mh), d)
+        ev = ctypes.c_void_p()
+        c.call("cuEventCreate", ctypes.byref(ev), ctypes.c_uint(0x6))  # INTERPROCESS | DISABLE_TIMING
+        eh = IpcHandle()
+        c.call("cuIpcGetEventHandle", ctypes.byref(eh), ev)
+        c.call("cuEventRecord", ev, None)
+        c.call("cuEventSynchronize", ev)
+        cp = run_child(["ipc", "--mem-handle", bytes(mh.reserved).hex(), "--evt-handle", bytes(eh.reserved).hex()])
+        if cp.returncode != 0 or "IPC_CHILD_OK" not in cp.stdout:
+            raise RuntimeError(f"IPC child failed rc={cp.returncode}: {tail(cp)}")
+        got = list(struct.unpack(f"<{n}I", g.d2h(d, n * 4)))
+        if got != [i * 7 + 4 for i in range(n)]:
+            raise RuntimeError("parent did not observe the child's write through the IPC mapping")
+        return "cuIpcGet/OpenMemHandle + Get/OpenEventHandle across child"
+    finally:
+        errs = []
+        if ev is not None and ev.value:
+            _cleanup_cuda(errs, c, "cuEventDestroy_v2", ev)
+        if d is not None:
+            try:
+                g.free(d)
+            except Exception as e:
+                errs.append(f"free raised {e}")
+        if errs and sys.exc_info()[0] is None:
+            raise RuntimeError(f"cleanup failed: {'; '.join(errs)}")
 
 
 def check_rc_fault_and_recovery(g):
