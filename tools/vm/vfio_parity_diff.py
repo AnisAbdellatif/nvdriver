@@ -148,6 +148,9 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
                 pass
         m = PARITY_LINE_RE.match(s)
         if m:
+            prev = checks.get(m.group(2))
+            if prev and prev["status"] == "FAIL":
+                continue  # a FAIL is sticky: a later same-name PASS must not hide it
             checks[m.group(2)] = {"status": m.group(1), "detail": (m.group(3) or "").strip()}
     gsp_match = GSP_UP_RE.search(log_text)
     gsp_init_ms = int(gsp_match.group(1), 16) if gsp_match else None
@@ -277,7 +280,8 @@ def build_guest_probe_command(workload_cmd: str) -> str:
         f'echo "{SMI_XML_END}"'
     )
     # Newlines (not ';') delimit the workload so a trailing ';' or '# comment' cannot swallow the probes.
-    return f"(\n{workload_cmd}\nWL_RC=$?\n{smi_probe}\n{hwmon_probe}\nexit $WL_RC\n)"
+    # dmesg -n 1 + leading newline keep kernel console lines out of the captured XML/hwmon blocks.
+    return f"(\n{workload_cmd}\nWL_RC=$?\ndmesg -n 1 2>/dev/null\necho\n{smi_probe}\n{hwmon_probe}\nexit $WL_RC\n)"
 
 
 def resolve_default_workload_cmd() -> str:
@@ -486,6 +490,8 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--compare-only requires --stock-report and --rust-report")
         s_rep = json.loads(Path(args.stock_report).read_text())
         r_rep = json.loads(Path(args.rust_report).read_text())
+        if s_rep.get("bdfs") and r_rep.get("bdfs") and s_rep["bdfs"] != r_rep["bdfs"]:
+            ap.error(f"stock and rust reports cover different GPUs: {s_rep['bdfs']} vs {r_rep['bdfs']}")
         if not args.bdf:
             captured_bdfs = r_rep.get("bdfs") or s_rep.get("bdfs")
             if isinstance(captured_bdfs, list) and captured_bdfs:

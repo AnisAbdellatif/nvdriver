@@ -252,6 +252,22 @@ class VfioParityDiffTests(unittest.TestCase):
             r = subprocess.run(["sh", "-c", cmd.replace("nvidia-smi -q -x", "true")], capture_output=True, text=True, check=False)
             self.assertIn(vdiff.HWMON_END, r.stdout)
 
+    def test_compare_only_refuses_different_gpu_reports(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "l.log").write_text("x")
+            reps = []
+            for n, bdf in (("a", "0000:01:00.0"), ("b", "0000:02:00.0")):
+                f = p / f"{n}.json"
+                f.write_text(json.dumps({"passed": True, "log": str(p / "l.log"), "bdfs": [bdf]}))
+                reps.append(str(f))
+            with self.assertRaises(SystemExit):
+                vdiff.main(["--compare-only", "--stock-report", reps[0], "--rust-report", reps[1], "-o", str(p / "o.json")])
+
+    def test_failed_check_is_sticky(self) -> None:
+        log = "PASS x\nFAIL x\nPASS x\n"
+        self.assertEqual(vdiff.parse_workload_summary(log)["checks"]["x"]["status"], "FAIL")
+
     def test_run_vfio_arm_ignores_stale_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rep = Path(td) / "r.json"
