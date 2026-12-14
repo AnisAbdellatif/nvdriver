@@ -60,6 +60,12 @@ trap cleanup EXIT
 command -v acpi_listen >/dev/null && { acpi_listen > "$OUT/acpi_events.log" 2>&1 & PIDS+=($!); }
 udevadm monitor -k -u -s power_supply -p > "$OUT/uevents.log" 2>&1 & PIDS+=($!)
 journalctl -k -f -o short-precise --no-pager > "$OUT/kernel.log" 2>&1 & PIDS+=($!)
+helpers_alive() {
+  local p
+  for p in "${PIDS[@]}"; do kill -0 "$p" 2>/dev/null || return 1; done
+}
+sleep 1
+helpers_alive || { echo "a logger helper (acpi_listen/udevadm/journalctl) exited at start; see $OUT/*.log" >&2; sync; exit 1; }
 if [ $# -gt 0 ]; then
   setsid "$@" > "$OUT/load.log" 2>&1 &
   LOAD_PID=$!
@@ -85,7 +91,11 @@ while [ "$(date +%s)" -lt "$END" ]; do
   if ps -eo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then echo "D-state nvidia task: stop" >&2; sync; exit 1; fi
   ts=$(date +%s.%N)
   ac=$(cat "$AC/online"); st=$(cat "$BAT/status")
-  uw=$(( $(cat "$BAT/power_now" 2>/dev/null || echo 0) / 1000000 ))
+  helpers_alive || { echo "a logger helper exited mid-run; capture incomplete" >&2; sync; exit 1; }
+  # watts with 3 decimals; NA when the battery exposes neither power_now nor current_now*voltage_now
+  uw=$(awk -v d="$BAT" 'function rd(f,  v){ if ((getline v < (d "/" f)) <= 0) return ""; return v }
+    BEGIN { p = rd("power_now"); if (p == "") { i = rd("current_now"); v = rd("voltage_now"); if (i != "" && v != "") p = i * v / 1000000 }
+            if (p == "") print "NA"; else printf "%.3f\n", p / 1000000 }')
   if ! raw=$(B nvidia-smi -i "$GPU_IDX" --query-gpu=$Q --format=csv,noheader,nounits 2>&1); then
     echo "nvidia-smi sample query failed: $raw" >&2
     sync; exit 1
