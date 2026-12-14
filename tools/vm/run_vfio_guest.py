@@ -688,6 +688,37 @@ def build_vfio_device_arg(
     return ",".join(parts)
 
 
+def vfio_slot_device_args(
+    bdf: str,
+    comps: Sequence[str],
+    bus: str,
+    *,
+    rombar_off: bool = False,
+    romfile: Optional[str] = None,
+) -> List[str]:
+    """`-device vfio-pci` args for the target plus its same-slot companions on one guest slot.
+
+    Each device keeps its host function number as guest function; function 0 carries
+    `multifunction=on`. A group without a function-0 device cannot be exposed as multifunction.
+    """
+    if not comps:
+        return ["-device", build_vfio_device_arg(bdf, bus, rombar_off=rombar_off, romfile=romfile)]
+    devs = [(bdf, True)] + [(c, False) for c in comps]
+    fns = [int(b.rsplit(".", 1)[1], 16) for b, _ in devs]
+    if len(set(fns)) != len(fns) or 0 not in fns:
+        raise ValueError(f"cannot place {bdf} with companions {list(comps)} on one guest slot (duplicate or missing function 0)")
+    out: List[str] = []
+    for (dev, is_target), fn in zip(devs, fns, strict=True):
+        out += ["-device", build_vfio_device_arg(
+            dev, bus,
+            rombar_off=rombar_off and is_target,
+            romfile=romfile if is_target else None,
+            addr=f"0x00.{fn}",
+            multifunction=(fn == 0),
+        )]
+    return out
+
+
 def _aml_pkg_length(payload_len: int) -> bytes:
     """Encode an ACPI AML PkgLength covering `payload_len` + the PkgLength itself."""
     if payload_len + 1 <= 0x3F:
@@ -1195,21 +1226,8 @@ def build_qemu_cmd(
             comps = comp_map.get(bdf, [])
             qemu_cmd += [
                 "-device", f"xio3130-downstream,id={bus_id},bus=sw_up,slot={slot},chassis={slot + 1}",
-                "-device", build_vfio_device_arg(
-                    bdf,
-                    bus_id,
-                    rombar_off=rombar_off,
-                    romfile=romfile,
-                    addr="0x00.0" if comps else None,
-                    multifunction=bool(comps),
-                ),
             ]
-            for comp in comps:
-                fn = int(comp.rsplit(".", 1)[1], 16)
-                qemu_cmd += [
-                    "-device",
-                    build_vfio_device_arg(comp, bus_id, addr=f"0x00.{fn}"),
-                ]
+            qemu_cmd += vfio_slot_device_args(bdf, comps, bus_id, rombar_off=rombar_off, romfile=romfile)
     else:
         for idx, bdf in enumerate(bdfs):
             slot = idx + 1
@@ -1220,21 +1238,8 @@ def build_qemu_cmd(
             comps = comp_map.get(bdf, [])
             qemu_cmd += [
                 "-device", rp_arg,
-                "-device", build_vfio_device_arg(
-                    bdf,
-                    rp_id,
-                    rombar_off=rombar_off,
-                    romfile=romfile,
-                    addr="0x00.0" if comps else None,
-                    multifunction=bool(comps),
-                ),
             ]
-            for comp in comps:
-                fn = int(comp.rsplit(".", 1)[1], 16)
-                qemu_cmd += [
-                    "-device",
-                    build_vfio_device_arg(comp, rp_id, addr=f"0x00.{fn}"),
-                ]
+            qemu_cmd += vfio_slot_device_args(bdf, comps, rp_id, rombar_off=rombar_off, romfile=romfile)
     qemu_cmd += [
         "-virtfs", f"local,path={root},mount_tag=repo,security_model=none",
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
@@ -1687,6 +1692,8 @@ def main() -> int:
     initramfs_path = out_dir / "initramfs.cpio.gz"
     log_out = Path(args.log_out) if args.log_out else ROOT / f"reports/vfio-guest-{tag}.log"
     report_out = Path(args.report_out) if args.report_out else ROOT / f"reports/vfio-guest-{tag}.json"
+    if log_out.resolve() == report_out.resolve():
+        ap.error("--log-out and --report-out must name different files")
     log_out.parent.mkdir(parents=True, exist_ok=True)
     report_out.parent.mkdir(parents=True, exist_ok=True)
 

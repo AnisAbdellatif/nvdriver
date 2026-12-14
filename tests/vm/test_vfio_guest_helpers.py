@@ -705,6 +705,18 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             self.assertFalse(vfio.stage_stock_kmods(src_dir, Path(td) / "dst"))
             self.assertFalse(vfio.stage_stock_kmods(Path(td) / "missing", Path(td) / "dst"))
 
+    def test_slot_devices_keep_host_function_numbers(self) -> None:
+        args = vfio.vfio_slot_device_args("0000:01:00.0", ["0000:01:00.1"], "rp0")
+        self.assertIn("addr=0x00.0,multifunction=on", args[1])
+        self.assertIn("addr=0x00.1", args[3])
+        self.assertNotIn("multifunction", args[3])
+        # Nonzero-function target with a function-0 companion: no address collision.
+        args = vfio.vfio_slot_device_args("0000:01:00.1", ["0000:01:00.0"], "rp0")
+        self.assertIn("host=0000:01:00.1,bus=rp0,addr=0x00.1", args[1])
+        self.assertIn("host=0000:01:00.0,bus=rp0,addr=0x00.0,multifunction=on", args[3])
+        with self.assertRaises(ValueError):
+            vfio.vfio_slot_device_args("0000:01:00.1", ["0000:01:00.2"], "rp0")
+
 
 class StockLoadBlockTests(unittest.TestCase):
     def test_drm_insmod_is_best_effort(self) -> None:
@@ -736,7 +748,8 @@ class StageBusyboxTests(unittest.TestCase):
         (self.fs / "sbin").symlink_to("usr/sbin")
 
     def _staged_libs(self) -> list[str]:
-        return [p.name for p in (self.fs / "usr").rglob("*") if p.is_file()]
+        # Search the whole root (NixOS stages libs under nix/store, not usr); skip the busybox binary itself.
+        return [p.name for p in self.fs.rglob("*") if p.is_file() and p.name != "busybox"]
 
     def test_discovers_static_busybox_and_respects_an_explicit_source(self) -> None:
         tools = self.fs.parent / "bin"
