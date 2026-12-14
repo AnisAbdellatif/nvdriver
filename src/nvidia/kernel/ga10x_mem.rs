@@ -20,7 +20,7 @@
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
-use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
+use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
