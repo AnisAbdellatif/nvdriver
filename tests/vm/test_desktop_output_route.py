@@ -34,6 +34,7 @@ static int mock_ioctl(int fd, unsigned long op, ...) {
         struct drm_mode_get_connector *q = arg;
         int connected = q->connector_id == 55 && !all_disconnected;
         q->connection = connected ? 1 : 2;
+        q->connector_type = DRM_MODE_CONNECTOR_DisplayPort; q->connector_type_id = 1;
         if (connected && q->count_modes >= 80 && q->modes_ptr) {
             struct drm_mode_modeinfo *m = (void *)(uintptr_t)q->modes_ptr;
             m[0].hdisplay = 1920; m[0].vdisplay = 1080;
@@ -88,6 +89,15 @@ int main(void) {
         atomic_plane = 0;
         (void)check_atomic_modeset_vblank(-1, &result);
         assert(atomic_plane == 33);
+    }
+    /* connector filter: matching name selects 55, a non-matching name selects nothing */
+    {
+        struct smoke_result named = {0}, other = {0};
+        grow_modes = 1;
+        assert(check_resources_and_connector(-1, &named, "DP-1") && named.first_connector_id == 55);
+        assert(!strcmp(named.connector_name, "DP-1"));
+        grow_modes = 1;
+        assert(!check_resources_and_connector(-1, &other, "HDMI-A-1") && !other.connector);
     }
     all_disconnected = 1;
     struct smoke_result empty = {0};

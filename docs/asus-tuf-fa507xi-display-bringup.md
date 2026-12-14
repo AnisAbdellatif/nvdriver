@@ -18,7 +18,7 @@ Do **not** invent hardware values; fill `TBD` entries only from an attended stoc
   - Check `/proc/sys/kernel/tainted` (no oops/WARN) and `ps -eo stat,comm` (no `D`-state `nv_open_q`/`nvidia`) before opening `/dev/nvidia*`.
   - Wrap every command touching `/dev/nvidia*` in a short foreground `timeout`.
   - Never reset/remove a GPU via sysfs or `setpci`, never run unconfirmed `mmiotrace`, and never run `reboot`/`shutdown`/`poweroff` from an agent.
-- `tools/verify_desktop_acceptance.sh` requires a `3840x2160` mode on the NVIDIA DRM card (`4k_connector_present`) and exits nonzero without it. In AMD-driven hybrid mode with no 4K display attached to NVIDIA, that check fails even when NVIDIA rendering works; use `desktop_gl_vk_probe` standalone for that case.
+- `tools/verify_desktop_acceptance.sh` requires a `3840x2160` mode on the NVIDIA DRM card (`4k_connector_present`) and exits nonzero without it. In AMD-driven hybrid mode with no 4K display attached to NVIDIA, that check fails even when NVIDIA rendering works; use `desktop_gl_vk_probe` standalone for that case, always with `--expect-renderer <NVIDIA name>` (without it the probe accepts whichever GPU, AMD or llvmpipe, renders).
 - Use `tools/verify_desktop_acceptance.sh` (auto-discovers `0x10de` DRM card/render node) and `tools/ioctl_capture/desktop_gl_vk_probe.c` (`--expect-renderer`, separate `gles_result=` and `vk_result=` lines) to confirm NVIDIA rendering rather than AMD/llvmpipe fallback.
 
 ## Display Ownership State Matrix
