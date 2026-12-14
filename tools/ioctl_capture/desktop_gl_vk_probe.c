@@ -593,6 +593,13 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     glFinish_fn p_glFinish = dlsym(libgles, "glFinish");
     glReadPixels_fn p_glReadPixels = dlsym(libgles, "glReadPixels");
     glGetString_fn p_glGetString = dlsym(libgles, "glGetString");
+    if (!p_eglInitialize || !p_eglTerminate || !p_eglQueryString || !p_eglBindAPI ||
+        !p_eglChooseConfig || !p_eglCreatePbufferSurface || !p_eglCreateContext ||
+        !p_eglMakeCurrent || !p_eglDestroyContext || !p_eglDestroySurface ||
+        !p_glClearColor || !p_glClear || !p_glFinish || !p_glReadPixels || !p_glGetString) {
+        fprintf(stderr, "dlsym(libEGL/libGLESv2) missing core symbols\n");
+        return 4;
+    }
 
     EGLint maj = 0, min = 0;
     if (dpy == EGL_NO_DISPLAY || !p_eglInitialize(dpy, &maj, &min)) {
@@ -713,6 +720,12 @@ static int test_gbm_egl_gles(const char *drm_path, const char *expect_renderer)
     gbm_bo_get_stride_fn p_gbm_bo_get_stride = dlsym(libgbm, "gbm_bo_get_stride");
     gbm_bo_get_modifier_fn p_gbm_bo_get_modifier = dlsym(libgbm, "gbm_bo_get_modifier");
     eglGetPlatformDisplay_fn p_eglGetPlatformDisplay = dlsym(libegl, "eglGetPlatformDisplay");
+    if (!p_gbm_create_device || !p_gbm_device_destroy || !p_gbm_bo_create || !p_gbm_bo_destroy ||
+        !p_gbm_bo_get_fd || !p_gbm_bo_get_stride || !p_eglGetPlatformDisplay) {
+        fprintf(stderr, "dlsym(libgbm/libEGL) missing core symbols\n");
+        printf("gles_result=FAIL renderer=%s\n", renderer_str);
+        return 1;
+    }
 
     int fd = open(drm_path, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
