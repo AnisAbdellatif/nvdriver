@@ -243,7 +243,7 @@ def diff_nested(
     elif isinstance(stock, list) and isinstance(rust, list):
         if len(stock) != len(rust):
             strict.append({"field": f"{prefix}.length", "stock": len(stock), "rust": len(rust)})
-        for idx, (s_item, r_item) in enumerate(zip(stock, rust)):
+        for idx, (s_item, r_item) in enumerate(zip(stock, rust, strict=True)):
             s_sub, v_sub = diff_nested(s_item, r_item, prefix=f"{prefix}[{idx}]", volatile_fields=volatile)
             strict.extend(s_sub)
             vol_deltas.extend(v_sub)
@@ -498,6 +498,11 @@ def main(argv: list[str] | None = None) -> int:
         out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
         out_path.parent.mkdir(parents=True, exist_ok=True)
     else:
+        # An explicit override that does not exist must not silently fall back to a default baseline.
+        if args.romfile and not Path(args.romfile).is_file():
+            ap.error(f"--romfile not found: {args.romfile}")
+        if args.stock_kmods_dir and not Path(args.stock_kmods_dir).is_dir():
+            ap.error(f"--stock-kmods-dir not a directory: {args.stock_kmods_dir}")
         tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
         out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
         out_path.parent.mkdir(parents=True, exist_ok=True)

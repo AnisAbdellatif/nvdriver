@@ -215,6 +215,13 @@ class VfioParityDiffTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 vdiff.main(["--compare-only", "--stock-report", str(rep), "--rust-report", str(rep), "-o", str(p / "o.json")])
 
+    def test_missing_explicit_overrides_are_hard_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            for flag in ("--romfile", "--stock-kmods-dir"):
+                with mock.patch.object(vdiff, "run_vfio_arm") as arm, self.assertRaises(SystemExit):
+                    vdiff.main([flag, str(Path(td) / "gone")])
+                arm.assert_not_called()
+
     def test_run_vfio_arm_ignores_stale_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rep = Path(td) / "r.json"
