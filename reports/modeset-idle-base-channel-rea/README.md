@@ -23,7 +23,12 @@ tag `580.178.04` (an oracle for values, not copied code). Categories: `[D]` stat
 
 ## Not established
 - RM `GET_CHANNEL_INFO` vs `PUT == GET` equivalence on silicon (needs a capture of both while a flip is in flight).
-- Privileged and sub-owner permission levels are not modeled by this driver; only the modeset owner passes.
+- Privileged openers: stock admits them (`.text+0x1cb0` tests pOpenDev byte `+0xe50` before the owner `pDevEvo[0x4e]` and
+  sub-owner checks) [D]. This driver does not track that flag for any NVKMS gate, so a privileged non-owner gets `-EPERM`
+  here (`shortcut:` in the handler). The modeset owner and a committed SUB_OWNER acquire (`has_permission`: in use, not
+  pending, acquirer == this file) pass.
+- `deviceHandle == 0`: the stock handle lookup fails, so the ioctl returns `-EPERM` [D]; the validator no longer
+  rejects it with `-EINVAL`.
 
 ## Guest VM capture (emulated device, no host GPU)
 `NV_RS_VMLINUZ=target/vm/vmlinuz python3 tools/vm/run_desktop_drm_guest.py` (QEMU/KVM guest, project modules built from this

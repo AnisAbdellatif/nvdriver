@@ -49,7 +49,7 @@ static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h, v
 	*out = f->dev;
 	return true;
 }
-static int nv_rs_nvkms_validate_idle_base_channel(u64 a, u32 size, u32 h) { (void)a; return (size == 36 && h) ? 0 : -EINVAL; }
+static int nv_rs_nvkms_validate_idle_base_channel(u64 a, u32 size, u32 h) { (void)a; (void)h; return size == 36 ? 0 : -EINVAL; }
 '''
 CASES = r'''
 static u32 *ctrl(struct nv_rs_kms_device *d, u32 head) { return (u32 *)((u8 *)d->disp_bar0 + 0x10000U + head * 0x1000U); }
@@ -85,7 +85,7 @@ int main(void) {
     now_us = 0; RUN(1, 0, 0); assert(rc == 0 && args[6] == 0);
     /* errors */
     RUN(2, 1, 0); assert(rc == -EPERM); /* stock: unknown device handle returns FALSE -> -EPERM */
-    RUN(0, 1, 0); assert(rc == -EINVAL);
+    RUN(0, 1, 0); assert(rc == -EPERM); /* stock: handle 0 is never found -> FALSE -> -EPERM */
     f.owner = false; closes = 0; RUN(1, 1, 0); assert(rc == -EPERM && closes == 0 && args[5] == 0xaa);
     /* a committed SUB_OWNER grant is admitted (nvKmsOpenDevHasSubOwnerPermissionOrBetter) */
     f.sub_owner = true; RUN(1, 1, 0); assert(rc == 0 && closes == 1); f.sub_owner = false; f.owner = true;

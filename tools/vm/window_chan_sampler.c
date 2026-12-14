@@ -1,5 +1,7 @@
 /* Sample the display window-channel PUT/GET registers (BAR0 + 0x690000 + win*0x1000, +0x0/+0x4) through sysfs
- * resource0 and print one line per change: "<CLOCK_MONOTONIC ns> win put get". Usage: window_chan_sampler <bdf> <seconds> */
+ * resource0 and print one line per change: "<CLOCK_MONOTONIC ns> win put get". Usage: window_chan_sampler <bdf> <seconds>
+ * Guest-only (VFIO VM), NvDisplay boards (NVC37x+, Volta and later) only: on EVO or display-less GPUs this offset is not
+ * the window-channel user area. It reads BAR0 in a tight loop on purpose, to catch sub-millisecond PUT != GET. */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdint.h>
