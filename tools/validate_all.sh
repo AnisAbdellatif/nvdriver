@@ -82,6 +82,7 @@ step test_parity_ledger python3 tests/parity-ledger/test_ledger_integrity.py
 step test_drm_exit_order python3 tests/modeset/test_drm_exit_order.py
 step test_modeset_c67d_bounds python3 tests/vm/test_modeset_c67d_bounds.py
 step test_modeset_dp_dsc python3 tests/vm/test_modeset_dp_dsc.py
+step test_modeset_output_protocol python3 tests/vm/test_modeset_output_protocol.py
 step test_drm_imported_framebuffer python3 tests/vm/test_drm_imported_framebuffer.py
 step test_drm_connector_reprobe python3 tests/vm/test_drm_connector_reprobe.py
 step test_connector_edid python3 tests/vm/test_connector_edid.py
