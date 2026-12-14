@@ -1714,7 +1714,6 @@ pub(crate) fn pre(
             wr(top, 28, 0);
             return Some(0);
         }
-        // NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 under 615: CPU-RM's own answer from its class database (stock does not
         // NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 on an AD10x (580 and 615): CPU-RM's own answer from its class database
         // (stock does not forward it to GSP-RM, whose list differs: `nv_rs_core::gpu::class_list_gmc`)
         0x0080_0292 if m.is_device() => {
