@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# preflight-allow-file: no-health-gate guest-side payload, runs inside the disposable VFIO VM
 """GA10x+ (AD106M / sm_89 and friends) core parity suite for QEMU/KVM VFIO guests.
 
 Self-contained (Python 3 + ctypes, PTX JIT, no nvcc).  Loads libcuda.so.1 and
@@ -958,7 +959,7 @@ def check_hwmon(nv, st):
         try:
             return open(os.path.join(d, f)).read().strip()
         except OSError as e:
-            raise RuntimeError(f"{d}/{f}: {e}")
+            raise RuntimeError(f"{d}/{f}: {e}") from e
 
     ints = {f: int(rd(f)) for f in ("temp1_input", "temp1_max", "temp1_crit", "power1_average", "power1_cap",
                                     "in0_input", "gpc_clock_mhz", "mem_clock_mhz", "gpu_util_pct", "mem_util_pct")}
@@ -1194,7 +1195,7 @@ def pm_cycle(name, nv, st):
                 f.write("freeze")  # resumes by itself after the test delay
         except OSError as e:
             orig_err = Skip(f"pm_test devices suspend refused: {e}")
-            raise orig_err
+            raise orig_err from e
         finally:
             if wrote_pm_test:
                 try:

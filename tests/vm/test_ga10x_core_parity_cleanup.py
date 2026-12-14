@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Host test: ga10x_core_parity checks release CUDA resources on every error path (fake libcuda)."""
-import ctypes, importlib.util, os, sys
+import ctypes, importlib.util, os
 
 spec = importlib.util.spec_from_file_location(
     "ga10x", os.path.join(os.path.dirname(__file__), "..", "..", "tools", "vm", "ga10x_core_parity.py"))
