@@ -538,6 +538,9 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_HEAD_SET_OLUT_FP_NORM_SCALE 0x0284U
 #define NVDISP_HEAD_SET_CTX_DMA_OLUT   0x0288U
 #define NVDISP_HEAD_SET_OFFSET_OLUT    0x028cU
+/* NVC97D replaces CTX_DMA/OFFSET_OLUT with a surface address (clc97d.h, head-relative). */
+#define NVDISP_C9_HEAD_SET_SURFACE_ADDRESS_HI_OLUT 0x0158U
+#define NVDISP_C9_HEAD_SET_SURFACE_ADDRESS_LO_OLUT 0x015cU
 #define NVDISP_HEAD_SET_DSC_CONTROL    0x02d4U
 #define NVDISP_HEAD_SET_DSC_PPS_CTRL   0x02d8U
 #define NVDISP_HEAD_SET_DSC_PPS_HEAD   0x02dcU
@@ -5540,23 +5543,26 @@ static void kms_hw_push_output_lut_core(struct nv_rs_kms_device *dev, u32 hbase)
 			hbase + NVDISP_HEAD_SET_OCSC0CONTROL, 0x00000001U);
 }
 
-/* Stock EvoSetOutputLutC5 with bypassComposition (nvSetupOutputLUT5: no surface, OCSC0
+/* Stock EvoSetOutputLutC5/C9 with bypassComposition (nvSetupOutputLUT5: no surface, OCSC0
  * disabled first, rounding fix off): used when there is no default LUT surface.  C97D+ has no
- * OLUT ContextDMA method (0x288/0x28c are not CONTEXT_DMA/OFFSET_OLUT there), so it keeps the
- * previous OCSC0-off + norm-scale form. */
+ * OLUT ContextDMA (0x288/0x28c are other methods there): SetOLUTSurfaceAddress(NULL) writes a
+ * zero SURFACE_ADDRESS_HI/LO_OLUT instead. */
 static void kms_hw_push_output_lut_off_core(struct nv_rs_kms_device *dev, u32 hbase)
 {
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_OCSC0CONTROL, 0U);
-	if (nvdisp_core_is_c9_plus(dev)) {
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_OLUT_FP_NORM_SCALE, 0xffffffffU);
-		return;
-	}
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			hbase + NVDISP_HEAD_SET_OLUT_CONTROL, NVDISP_OLUT_CONTROL_BYPASS);
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_CTX_DMA_OLUT, 0U);
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-			hbase + NVDISP_HEAD_SET_OFFSET_OLUT, NVDISP_LUT_OUTPUT_OFFSET >> 8);
+	if (nvdisp_core_is_c9_plus(dev)) {
+		/* EvoSetOutputLutC9 -> SetOLUTSurfaceAddress(NULL): HI 0, LO 0 (ENABLE_DISABLE, TARGET 0). */
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				hbase + NVDISP_C9_HEAD_SET_SURFACE_ADDRESS_HI_OLUT, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				hbase + NVDISP_C9_HEAD_SET_SURFACE_ADDRESS_LO_OLUT, 0U);
+	} else {
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_CTX_DMA_OLUT, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				hbase + NVDISP_HEAD_SET_OFFSET_OLUT, NVDISP_LUT_OUTPUT_OFFSET >> 8);
+	}
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			hbase + NVDISP_HEAD_SET_OLUT_FP_NORM_SCALE, 0xffffffffU);
 }

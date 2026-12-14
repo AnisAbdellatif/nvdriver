@@ -247,8 +247,10 @@ u32 dither(u32 t, u32 a, u32 dp, u32 bpc) { return nvdisp_dither_control(t, a, d
                 self.lib.out_lut_off(core, 0x2400)
                 self.assertEqual(self.log(), [(0x2640, 0), (0x2680, 0x00040509), (0x2688, 0),
                                               (0x268c, 0x21), (0x2684, 0xffffffff)])
+        # EvoSetOutputLutC9 bypass: same OLUT_CONTROL, then SURFACE_ADDRESS_HI/LO_OLUT 0 (clc97d.h 0x2158/0x215c).
         self.lib.out_lut_off(0xc97d, 0x2800)
-        self.assertEqual(self.log(), [(0x2a40, 0), (0x2a84, 0xffffffff)])
+        self.assertEqual(self.log(), [(0x2a40, 0), (0x2a80, 0x00040509), (0x2958, 0), (0x295c, 0),
+                                      (0x2a84, 0xffffffff)])
 
     def test_lut_control_is_direct10_1029_entries_no_interpolation(self):
         ctrl = self.define("NVDISP_LUT_CONTROL_DIRECT10")
