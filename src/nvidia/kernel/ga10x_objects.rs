@@ -1100,6 +1100,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
     }
     if c.flcn_ctx_pa != 0 && c.flcn_ctx_size != 0 {
+        let mut retired = true;
         if c.flcn_ctx_va != 0 {
             if let Some(root) = vas_root(g, c.client, c.vas) {
                 let mut off = 0u64;
@@ -1107,11 +1108,24 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
                     g.mem.unmap4k(root, c.flcn_ctx_va + off);
                     off += 0x1000;
                 }
-                let _ = g.mem.fb_flush(); // preflight-allow: best-effort PTE-clear drain on an unmap path; nothing is freed after it
-                let _ = g.mem.tlb_invalidate_downgrade(root); // preflight-allow: best-effort PTE-clear drain on an unmap path; nothing is freed after it
+                retired =
+                    g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate_downgrade(root).is_ok();
             }
         }
-        g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
+        // shortcut: an unretired backing is leaked (the GPU may still walk its stale PTEs), not
+        // retried; reclaim it through a retirement queue like `unretired_vas` if leaks matter.
+        if retired {
+            g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
+        } else {
+            ga10x_gsp::error(
+                g.pci,
+                b"chan_release: Falcon context not retired, backing leaked (pa, size)\0",
+                c.flcn_ctx_pa,
+                c.flcn_ctx_size,
+                0,
+                0,
+            );
+        }
     }
     let inst = c.inst;
     let c = &mut g.objs.chan[i];
@@ -1139,10 +1153,13 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.err_mem = 0;
     g.mem.free(inst, 0x1000);
 }
+/// Clears the GR context-buffer PTEs and retires them. Returns `false` when the FB flush or TLB
+/// invalidate failed: the GPU may still reach the buffers, so the caller must not free them.
 #[inline(never)]
-fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) {
+#[must_use]
+fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) -> bool {
     if root == 0 {
-        return;
+        return true;
     }
     let mut any = false;
     for k in 0..3 {
@@ -1158,9 +1175,27 @@ fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) 
             off += 0x1000;
         }
     }
-    if any {
-        let _ = g.mem.fb_flush(); // preflight-allow: best-effort PTE-clear drain on an unmap path; nothing is freed after it
-        let _ = g.mem.tlb_invalidate_downgrade(0); // preflight-allow: best-effort PTE-clear drain on an unmap path; nothing is freed after it
+    !any || (g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate_downgrade(0).is_ok())
+}
+
+/// Frees the three per-TSG GR context buffers once their mappings are retired; leaks them
+/// (with an error record) otherwise.
+fn free_ctx_bufs(g: &mut Ga10xGpu, retired: bool, pa: &[u64; 3], len: &[u64; 3]) {
+    if !retired {
+        ga10x_gsp::error(
+            g.pci,
+            b"GR context buffers not retired, backing leaked (main, pm, patch)\0",
+            pa[0],
+            pa[1],
+            pa[2],
+            0,
+        );
+        return;
+    }
+    for k in 0..3 {
+        if pa[k] != 0 && len[k] != 0 {
+            g.mem.free(pa[k], len[k]);
+        }
     }
 }
 
@@ -1176,15 +1211,9 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     let ctx_map_len = g.objs.tsg[i].ctx_map_len;
     g.sys.free(m0, mthd_size);
     g.sys.free(m1, mthd_size);
-    if ctx_map_root != 0 {
-        unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
-    }
+    let retired = unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
     if ctx_promoted {
-        for k in 0..3 {
-            if ctx[k] != 0 && ctx_size[k] != 0 {
-                g.mem.free(ctx[k], ctx_size[k]);
-            }
-        }
+        free_ctx_bufs(g, retired, &ctx, &ctx_size);
     }
     let t = &mut g.objs.tsg[i];
     t.handle = 0;
@@ -2174,10 +2203,8 @@ pub(crate) fn gr_object_alloc(
                             mapped_va[id as usize] = va;
                             mapped_len[id as usize] = buf_sz;
                         }
-                        unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
-                        for k in 0..3 {
-                            g.mem.free(pa[k], ctx[k]);
-                        }
+                        let retired = unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
+                        free_ctx_bufs(g, retired, &pa, &ctx);
                         return Err(err);
                     }
                     if id < 3 {
@@ -2239,10 +2266,8 @@ pub(crate) fn gr_object_alloc(
                 u64::from(ch_vas),
                 u64::from(st.unwrap_or(u32::MAX)),
             );
-            unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
-            for k in 0..3 {
-                g.mem.free(pa[k], ctx[k]);
-            }
+            let retired = unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
+            free_ctx_bufs(g, retired, &pa, &ctx);
             return st;
         }
         g.gr_global_init = true;
