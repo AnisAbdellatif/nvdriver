@@ -6186,8 +6186,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				NVDISP_WIN_SET_SIZE_OUT, wh);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_INPUT_SCALER, 0x00000011U);
-		/* NVC57E+ (NvDisplay 3+): without an ILUT ContextDMA, non-FP16 surfaces
-		 * require SET_COMPOSITION_CONTROL_BYPASS_ENABLE (bit 16 = 0x00010000). */
+		/* NVC57E+ (NvDisplay 3+): a non-FP16 surface needs an ILUT to reach FP16.
+		 * Stock 580's DRM flip binds its identity ILUT (EvoFlipC5) and programs
+		 * UpdateCompositionC3 (0x80/0/0x11); without that ILUT this writes the
+		 * BYPASS form stock uses for console restore (EvoBypassCompositionC5,
+		 * COMPOSITION_CONTROL_BYPASS 0x00010000). */
 		if (dev->caps.window_channel_class >= 0xc57eU) {
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_COMP_CTRL, 0x00010000U);
@@ -6196,8 +6199,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			 * blendingMode OPAQUE, key disabled), as nvkms-console-restore.c and a
 			 * plane without blend properties request: COMP_CTRL DEPTH = 8 - layer
 			 * (11:4) = 0x80, CONSTANT_ALPHA K1 = 0, FACTOR = match/no-match SRC ONE,
-			 * DST ZERO = 0x11. The C57E+ arm above is the same request's
-			 * EvoBypassCompositionC5 (bypassComposition TRUE). */
+			 * DST ZERO = 0x11. */
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_COMP_CTRL, 0x00000080U);
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
