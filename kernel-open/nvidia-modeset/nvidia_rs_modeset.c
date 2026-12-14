@@ -425,6 +425,14 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV0073_CMD_DFP_GET_INFO               0x00731140U
 #define NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE   0x00730273U
 #define NV0073_CMD_SPECIFIC_OR_GET_INFO       0x0073028bU
+/* NV0073_CTRL_SPECIFIC_OR_GET_INFO_PARAMS ditherType (+0x14) / ditherAlgo (+0x18). */
+#define NV0073_OR_DITHER_TYPE_6_BITS          0x0U
+#define NV0073_OR_DITHER_TYPE_8_BITS          0x1U
+#define NV0073_OR_DITHER_TYPE_OFF             0x3U
+#define NV0073_OR_DITHER_ALGO_DYNAMIC_2X2     0x2U
+#define NV0073_OR_DITHER_ALGO_STATIC_2X2      0x3U
+#define NV0073_OR_DITHER_ALGO_TEMPORAL        0x4U
+#define NV0073_OR_DITHER_ALGO_UNKNOWN         0xffffffffU
 #define NV0073_CMD_SPECIFIC_SET_MONITOR_POWER 0x00730295U
 #define NV0073_CMD_SPECIFIC_SET_HDMI_FRL_CFG  0x0073029aU
 #define NV0073_CMD_DFP_ASSIGN_SOR             0x00731152U
@@ -497,6 +505,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_HEAD_SET_CONTROL        0x0008U
 #define NVDISP_HEAD_SET_PCLK_FREQ      0x000cU
 #define NVDISP_HEAD_SET_OUTPUT_SCALER  0x0014U
+#define NVDISP_HEAD_SET_DITHER_CONTROL 0x0018U
 #define NVDISP_HEAD_SET_PCLK_CFG       0x001cU
 #define NVDISP_HEAD_SET_DISPLAY_ID0    0x0020U
 #define NVDISP_HEAD_SET_PCLK_MAX       0x0028U
@@ -515,13 +524,20 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_HEAD_SET_CTX_CURSOR1    0x008cU
 #define NVDISP_HEAD_SET_OFF_CURSOR0    0x0090U
 #define NVDISP_HEAD_SET_OFF_CURSOR1    0x0094U
-#define NVDISP_HEAD_SET_STORAGE_CURSOR 0x0098U
+#define NVDISP_HEAD_SET_PRESENT_CONTROL_CURSOR 0x0098U
 #define NVDISP_HEAD_SET_CTRL_CURSOR    0x009cU
 #define NVDISP_HEAD_SET_CTRL_CURSOR_COMP 0x00a0U
 #define NVDISP_HEAD_SET_PCLK_FREQ_HI   0x00c0U
 #define NVDISP_HEAD_SET_PCLK_MAX_HI    0x00c4U
 #define NVDISP_HEAD_SET_CUR_ADDR_HI    0x0170U
 #define NVDISP_HEAD_SET_CUR_ADDR_LO    0x0178U
+/* NVC57D..NVC77D head output colour pipeline (clc57d.h/clc67d.h/clc77d.h). */
+#define NVDISP_HEAD_SET_OCSC0CONTROL   0x0240U
+#define NVDISP_HEAD_SET_OCSC0_C00      0x0244U
+#define NVDISP_HEAD_SET_OLUT_CONTROL   0x0280U
+#define NVDISP_HEAD_SET_OLUT_FP_NORM_SCALE 0x0284U
+#define NVDISP_HEAD_SET_CTX_DMA_OLUT   0x0288U
+#define NVDISP_HEAD_SET_OFFSET_OLUT    0x028cU
 #define NVDISP_HEAD_SET_DSC_CONTROL    0x02d4U
 #define NVDISP_HEAD_SET_DSC_PPS_CTRL   0x02d8U
 #define NVDISP_HEAD_SET_DSC_PPS_HEAD   0x02dcU
@@ -551,6 +567,16 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_WIN_SET_COMP_ALPHA      0x02f0U
 #define NVDISP_WIN_SET_COMP_FACTOR     0x02f4U
 #define NVDISP_WIN_SET_CONTROL         0x0308U
+#define NVDISP_WIN_SET_ILUT_CONTROL    0x0440U
+#define NVDISP_WIN_SET_CTX_DMA_ILUT    0x0444U
+#define NVDISP_WIN_SET_OFFSET_ILUT     0x0448U
+/* Stock 580 default LUT surface (NVEvoLutDataRec, nvkms-types.h): base[1029] then output[1029]
+ * aligned to 0x100, 8-byte entries; AllocLutSurfaceEvoInVidmem rounds the size up to 64. */
+#define NVDISP_LUT_ENTRIES             1029U
+#define NVDISP_LUT_OUTPUT_OFFSET       0x2100U
+#define NVDISP_LUT_BYTES               16704U
+/* ILUT/OLUT_CONTROL: INTERPOLATE DISABLE | MIRROR DISABLE | MODE DIRECT10 | SIZE 1029. */
+#define NVDISP_LUT_CONTROL_DIRECT10    0x00040508U
 #define NVDISP_WIN_SET_SURF_HI_ISO0    0x0658U
 #define NVDISP_WIN_SET_SURF_LO_ISO0    0x0670U
 
@@ -583,6 +609,8 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV_KMS_H_CURSOR_CH_BASE  0x00080040U
 #define NV_KMS_H_CRC_MEM_BASE    0x00080050U
 #define NV_KMS_H_CRC_CTX_BASE    0x00080058U
+#define NV_KMS_H_LUT_MEM         0x00080060U
+#define NV_KMS_H_LUT_CTX         0x00080061U
 #define NVDISP_HEAD_SET_CONTEXT_DMA_CRC 0x0180U
 #define NVDISP_HEAD_SET_CRC_CONTROL     0x0184U
 #define NV_KMS_H_FB_MEM_BASE     0x00090000U
@@ -848,6 +876,7 @@ struct nv_rs_kms_retained_session {
 	struct nv_rs_modeset_dma_buf core_pb;
 	struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
 	struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
+	u64 lut_vram_token;
 };
 
 struct nv_rs_kms_device {
@@ -884,6 +913,10 @@ struct nv_rs_kms_device {
 	u32 win_put[NV_RS_KMS_MAX_HEADS];
 	bool win_ready[NV_RS_KMS_MAX_HEADS];
 	bool cursor_ready[NV_RS_KMS_MAX_HEADS];
+	/* Stock-layout identity LUT surface (base ILUT + output OLUT) in VRAM.  The token is kept
+	 * from the RM registration on, and freed only once the client free is confirmed. */
+	u64 identity_lut_vram_token;
+	bool identity_lut_ready;
 	u32 num_heads;
 	u32 boot_display_mask;
 	u32 dsc_teardown_sink_mask;      /* displayId bits needing DPCD 0x00160 = 0 */
@@ -1396,6 +1429,96 @@ static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev)
 	return dev->caps.core_channel_class >= 0xc97dU;
 }
 
+/* Stock 580 default LUT contents (NVEvoLutDataRec; entries are {R, G, B, unused} u16):
+ *  - base (ILUT, EvoSetupIdentityBaseLutC5): entry 4 + i = nvUnorm10ToFp16(i) = fp16(i / 1024)
+ *    for i < 1024, exact in fp16;
+ *  - output (OLUT, EvoSetupIdentityOutputLutC5): entry 4 + i = i << 6;
+ *  - in both, entry 4 + 1024 copies entry 4 + 1023 and the 4 VSS header entries stay zero. */
+static void nvdisp_fill_identity_lut(u16 *lut)
+{
+	u16 *base = lut;
+	u16 *out = lut + NVDISP_LUT_OUTPUT_OFFSET / 2U;
+	u32 i, c;
+
+	memset(lut, 0, NVDISP_LUT_BYTES);
+	for (i = 0; i < 1024U; i++) {
+		u16 fp16 = 0U;
+
+		if (i > 0U) {
+			u32 msb = (u32)(fls(i) - 1);
+
+			/* i / 1024 = 2^(msb - 10) * (i / 2^msb): biased exponent msb + 5. */
+			fp16 = (u16)(((msb + 5U) << 10) | ((i << (10U - msb)) & 0x3ffU));
+		}
+		for (c = 0; c < 3U; c++) {
+			base[(4U + i) * 4U + c] = fp16;
+			out[(4U + i) * 4U + c] = (u16)(i << 6);
+		}
+	}
+	for (c = 0; c < 4U; c++) {
+		base[(4U + 1024U) * 4U + c] = base[(4U + 1023U) * 4U + c];
+		out[(4U + 1024U) * 4U + c] = out[(4U + 1023U) * 4U + c];
+	}
+}
+
+/* Allocates the default LUT surface like stock AllocLutSurfaceEvoInVidmem (VRAM, ISO, 4 KiB
+ * aligned), fills it, and binds its ContextDMA to the Core and every Window channel.  From the
+ * RM registration on, the VRAM stays owned by the device and is freed with the client
+ * (kms_close_device), so no failure arm frees memory an RM object may still describe. */
+static void kms_alloc_identity_lut(struct nv_rs_kms_device *dev, u32 h_client, u32 head_count)
+{
+	struct nv_rs_modeset_vram_alloc va;
+	u64 bar1 = 0;
+	void __iomem *map;
+	u16 *tmp;
+	u32 h;
+
+	if (dev->caps.core_channel_class < 0xc57dU || nvdisp_core_is_c9_plus(dev))
+		return;
+	memset(&va, 0, sizeof(va));
+	if (nv_rs_modeset_vram_alloc(dev->gpu_id, NVDISP_LUT_BYTES, 4096ULL, 1U, &va) != 0)
+		return;
+	if (va.size < NVDISP_LUT_BYTES ||
+	    nv_rs_modeset_vram_bar1_info(dev->gpu_id, va.vram_offset, va.size, &bar1) != 0 ||
+	    bar1 == 0ULL)
+		goto free_vram;
+	tmp = kmalloc(NVDISP_LUT_BYTES, GFP_KERNEL);
+	if (!tmp)
+		goto free_vram;
+	map = ioremap_wc(bar1, NVDISP_LUT_BYTES);
+	if (!map) {
+		kfree(tmp);
+		goto free_vram;
+	}
+	nvdisp_fill_identity_lut(tmp);
+	memcpy_toio(map, tmp, NVDISP_LUT_BYTES);
+	wmb();
+	iounmap(map);
+	kfree(tmp);
+	if (nv_rs_modeset_gsp_register_mem(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
+					   NV_KMS_H_LUT_MEM, 0x0040U, va.vram_offset,
+					   va.size, 0, 0) != 0)
+		goto free_vram;
+	dev->identity_lut_vram_token = va.token;
+	if (nv_rs_modeset_gsp_alloc_ctxdma(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
+					   NV_KMS_H_SUBDEVICE, NV_KMS_H_LUT_CTX,
+					   NV_KMS_H_LUT_MEM, 0, 0, va.size - 1) != 0 ||
+	    nv_rs_modeset_gsp_bind_ctxdma(dev->gpu_id, h_client, NV_KMS_H_CORE_CH,
+					  NV_KMS_H_LUT_CTX) != 0)
+		return;
+	for (h = 0; h < head_count && h < NV_RS_KMS_MAX_HEADS; h++) {
+		if (dev->win_ready[h] &&
+		    nv_rs_modeset_gsp_bind_ctxdma(dev->gpu_id, h_client,
+						  NV_KMS_H_WIN_CH_BASE + h,
+						  NV_KMS_H_LUT_CTX) != 0)
+			return;
+	}
+	dev->identity_lut_ready = true;
+	return;
+free_vram:
+	nv_rs_modeset_vram_free(dev->gpu_id, va.token);
+}
+
 static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 {
 	u32 h_client = 0;
@@ -1687,6 +1810,8 @@ win_crc_notifier:
 				 * it.  win_ready[] stays set so teardown still frees
 				 * every object that was allocated. */
 				dev->hw_channels_ready = core_init_ok;
+			if (core_init_ok)
+				kms_alloc_identity_lut(dev, h_client, head_count);
 			} else {
 				pr_warn("nvidia_rs_modeset: core channel alloc failed rc=0x%x\n", st);
 			}
@@ -1875,6 +2000,8 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 	mutex_unlock(&nv_rs_kms_lock);
 	if (s->core_pb.os_handle)
 		nv_rs_modeset_dma_free(&s->core_pb);
+	if (s->lut_vram_token)
+		nv_rs_modeset_vram_free(s->gpu_id, s->lut_vram_token);
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		if (s->crc_notifier_buf[i].os_handle)
 			nv_rs_modeset_dma_free(&s->crc_notifier_buf[i]);
@@ -2836,7 +2963,12 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		 * confirms teardown of h_client. */
 		kms_dp_retain_pending_cleanups(dev, root_freed ? 0U : unquiesced_mask);
 		kms_retire_retained_sessions(dev->gpu_id, true);
+		dev->identity_lut_ready = false;
 		if (root_freed) {
+			if (dev->identity_lut_vram_token) {
+				nv_rs_modeset_vram_free(dev->gpu_id, dev->identity_lut_vram_token);
+				dev->identity_lut_vram_token = 0;
+			}
 			if (dev->core_pb.os_handle)
 				nv_rs_modeset_dma_free(&dev->core_pb);
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
@@ -2849,7 +2981,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			}
 		} else {
 			bool has_unconfirmed = (unquiesced_mask != 0U) ||
-					       (dev->core_pb.os_handle != NULL);
+					       (dev->core_pb.os_handle != NULL) ||
+					       (dev->identity_lut_vram_token != 0U);
 
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 				dev->heads[i].crc_notifier_ready = false;
@@ -2880,6 +3013,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 						dev->dsc_pending_power_off_mask & unquiesced_mask;
 					ret->core_pb = dev->core_pb;
 					memset(&dev->core_pb, 0, sizeof(dev->core_pb));
+					ret->lut_vram_token = dev->identity_lut_vram_token;
+					dev->identity_lut_vram_token = 0;
 					for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 						ret->crc_notifier_buf[i] =
 							dev->heads[i].crc_notifier_buf;
@@ -4136,16 +4271,20 @@ static bool kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
  * Promotes HDMI whose effective TMDS character clock (`pclk * bpc / 8`) exceeds 600 MHz
  * to SOR_PROTOCOL_HDMI_FRL (0xc). */
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
-				     u32 conn_type, u64 tmds_hz)
+				     u32 conn_type, u64 tmds_hz, u32 *dither_type,
+				     u32 *dither_algo)
 {
 	u8 params[56];
 	u32 proto = kms_sor_protocol_for_conn(conn_type);
 
-	if (conn_type == NV_RS_KMS_CONN_HDMI && tmds_hz > 600000000ULL)
-		return NVDISP_SOR_PROTO_HDMI_FRL;
-
+	/* Stock 580 GetOrInfo: a failed query leaves DITHER_TYPE_OFF / DITHER_ALGO_UNKNOWN. */
+	if (dither_type)
+		*dither_type = NV0073_OR_DITHER_TYPE_OFF;
+	if (dither_algo)
+		*dither_algo = NV0073_OR_DITHER_ALGO_UNKNOWN;
 	if (!dev || !dev->h_client || dpy_id == 0)
-		return proto;
+		return (conn_type == NV_RS_KMS_CONN_HDMI && tmds_hz > 600000000ULL) ?
+		       NVDISP_SOR_PROTO_HDMI_FRL : proto;
 
 	memset(params, 0, sizeof(params));
 	memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
@@ -4155,6 +4294,10 @@ static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 		memcpy(&or_type, params + 0x0c, sizeof(or_type));
 		memcpy(&or_proto, params + 0x10, sizeof(or_proto));
+		if (dither_type)
+			memcpy(dither_type, params + 0x14, sizeof(*dither_type));
+		if (dither_algo)
+			memcpy(dither_algo, params + 0x18, sizeof(*dither_algo));
 		if (or_type == 2U) { /* SOR */
 			switch (or_proto) {
 			case NVDISP_SOR_PROTO_SINGLE_TMDS_A:
@@ -4169,7 +4312,49 @@ static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 			}
 		}
 	}
+	if (conn_type == NV_RS_KMS_CONN_HDMI && tmds_hz > 600000000ULL)
+		return NVDISP_SOR_PROTO_HDMI_FRL;
 	return proto;
+}
+
+/* HEAD_SET_DITHER_CONTROL for the default (AUTO) dithering request, as stock 580 computes it:
+ * nvChooseDitheringEvo() from the RM OR_GET_INFO dither type/algo, then nvSetDitheringEvo() and
+ * EvoSetDitherC3().  ENABLE 0:0, BITS 5:4 (TO_6_BITS 0, TO_8_BITS 1), MODE 10:8. */
+static u32 nvdisp_dither_control(u32 rm_type, u32 rm_algo, bool uses_dp, u32 bpc)
+{
+	bool enabled = rm_type != NV0073_OR_DITHER_TYPE_OFF;
+	/* Current depth, as an OR dither type: only 6 and 8 bits have a depth (else OFF). */
+	u32 type = (rm_type == NV0073_OR_DITHER_TYPE_6_BITS ||
+		    rm_type == NV0073_OR_DITHER_TYPE_8_BITS) ? rm_type : NV0073_OR_DITHER_TYPE_OFF;
+	/* Current mode: only the 2x2 and temporal algorithms have a mode (else UNKNOWN). */
+	u32 algo = (rm_algo == NV0073_OR_DITHER_ALGO_DYNAMIC_2X2 ||
+		    rm_algo == NV0073_OR_DITHER_ALGO_STATIC_2X2 ||
+		    rm_algo == NV0073_OR_DITHER_ALGO_TEMPORAL) ? rm_algo
+							       : NV0073_OR_DITHER_ALGO_UNKNOWN;
+	u32 ctrl = 0U;
+
+	if (uses_dp && bpc <= 8U) {
+		enabled = true;
+		type = (bpc <= 6U) ? NV0073_OR_DITHER_TYPE_6_BITS : NV0073_OR_DITHER_TYPE_8_BITS;
+	}
+	if (!enabled) {
+		type = NV0073_OR_DITHER_TYPE_OFF;
+		algo = NV0073_OR_DITHER_ALGO_UNKNOWN;
+	}
+	if (algo == NV0073_OR_DITHER_ALGO_UNKNOWN)
+		algo = NV0073_OR_DITHER_ALGO_DYNAMIC_2X2;
+	if (enabled && type == NV0073_OR_DITHER_TYPE_6_BITS)
+		ctrl = 0x1U;
+	else if (enabled && type == NV0073_OR_DITHER_TYPE_8_BITS)
+		ctrl = 0x1U | (1U << 4);
+	switch (algo) {
+	case NV0073_OR_DITHER_ALGO_STATIC_2X2:
+		return ctrl | (3U << 8);
+	case NV0073_OR_DITHER_ALGO_TEMPORAL:
+		return ctrl | (4U << 8);
+	default:
+		return ctrl | (2U << 8); /* DYNAMIC_2X2 */
+	}
 }
 
 /* Issues NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_FRL_CONFIG (0x0073029a, 16 bytes)
@@ -5219,77 +5404,101 @@ static u32 nvdisp_fourcc_to_hw_fmt(u32 win_class, u32 fourcc)
 
 static u32 nvdisp_cursor_ctrl_disabled(const struct nv_rs_kms_device *dev)
 {
-	/* C57D+ (Turing) and C67D/C77D+ still validate FORMAT with ENABLE clear: the
-	 * class rejects the cursor method outright when it is sent as 0. */
-	return dev->caps.core_channel_class >= 0xc57dU ? 0xcfU : 0U;
+	/* Stock 580 nvEvoGetHeadSetControlCursorValueC3(NULL): ENABLE_DISABLE | FORMAT_A8R8G8B8
+	 * on every NvDisplay class (C57D+ also rejects the method when FORMAT is 0). */
+	(void)dev;
+	return 0xcfU;
 }
 
+/* Stock 580 EvoSetCursorImageC3 (pre-C9 ContextDMA classes): PRESENT_CONTROL_CURSOR MONO,
+ * SetCursorSurfaceAddress (CONTEXT_DMA_CURSOR(0..1), OFFSET_CURSOR(0..1) in one burst; handle 0
+ * when there is no image), CONTROL_CURSOR, then CONTROL_CURSOR_COMPOSITION.  DRM's default
+ * cursor blend (PREMULTI, alpha 0xffff) is PREMULT_SURFACE_ALPHA with surfaceAlpha 0xff:
+ * K1 255 | CURSOR_COLOR_FACTOR K1 (2 << 8) | VIEWPORT NEG_K1_TIMES_SRC (7 << 12) | BLEND. */
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 				    const struct nv_rs_kms_head_commit *commit)
 {
-	bool cur_valid = false;
+	bool want = commit->cursor_mem && commit->cursor_w > 0;
+	/* ENABLE=1 (bit 31) | SIZE (bits 9:8) | FORMAT=A8R8G8B8 (0xcf, bits 7:0). */
+	u32 cur_ctrl_val = want ? (0x800000cfU |
+				   ((nvdisp_cursor_size_code(commit->cursor_w) & 0x3U) << 8))
+				: nvdisp_cursor_ctrl_disabled(dev);
 
-	if (commit->cursor_mem && commit->cursor_w > 0) {
-		u32 sz_code = nvdisp_cursor_size_code(commit->cursor_w);
-		/* ENABLE=1 (bit 31) | SIZE (sz_code << 8, bits 9:8) | FORMAT=A8R8G8B8 (0xcf, bits 7:0). */
-		u32 cur_ctrl_val = 0x800000cfU | ((sz_code & 0x3U) << 8);
+	if (nvdisp_core_is_c9_plus(dev)) {
+		/* Blackwell C9/CA: only enable HW cursor when backed by a real VRAM
+		 * offset (never program VRAM address 0x0 for non-vidmem buffers). */
+		bool cur_valid = want && commit->cursor_mem->is_vidmem &&
+				 commit->cursor_mem->vram_offset != 0ULL;
 
-		if (nvdisp_core_is_c9_plus(dev)) {
-			/* Blackwell C9/CA: only enable HW cursor when backed by a real VRAM
-			 * offset (never program VRAM address 0x0 for non-vidmem buffers). */
-			if (commit->cursor_mem->is_vidmem && commit->cursor_mem->vram_offset != 0ULL) {
-				u64 caddr = commit->cursor_mem->vram_offset;
-				u32 clo = ((u32)(caddr & ~0xfULL)) | 0x5U; /* VIDMEM | VALID */
-
-				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-						hbase + NVDISP_HEAD_SET_CUR_ADDR_HI,
-						(u32)(caddr >> 32));
-				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-						hbase + NVDISP_HEAD_SET_CUR_ADDR_LO, clo);
-				cur_valid = true;
-			}
-		} else if (commit->cursor_mem->rm_ctxdma_handle != 0) {
-			u32 hctx = commit->cursor_mem->rm_ctxdma_handle;
-
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_CTX_CURSOR0, hctx);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_CTX_CURSOR1, hctx);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_OFF_CURSOR0, 0U);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_OFF_CURSOR1, 0U);
-			cur_valid = true;
-		}
 		if (cur_valid) {
+			u64 caddr = commit->cursor_mem->vram_offset;
+			u32 clo = ((u32)(caddr & ~0xfULL)) | 0x5U; /* VIDMEM | VALID */
+
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_STORAGE_CURSOR, 0U);
+					hbase + NVDISP_HEAD_SET_CUR_ADDR_HI, (u32)(caddr >> 32));
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_CTRL_CURSOR, cur_ctrl_val);
-			/* Premultiplied alpha cursor blend (EvoSetCursorImageC3):
-			 * K1=255 | CURSOR_COLOR_FACTOR=K1 (2<<8) |
-			 * VIEWPORT_COLOR_FACTOR=NEG_K1_TIMES_SRC (7<<12) | MODE=BLEND (0). */
+					hbase + NVDISP_HEAD_SET_CUR_ADDR_LO, clo);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_CTRL_CURSOR_COMP, 0x000072ffU);
-		}
-	}
-	if (!cur_valid) {
-		if (!nvdisp_core_is_c9_plus(dev)) {
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_CTX_CURSOR0, 0U);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_CTX_CURSOR1, 0U);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_OFF_CURSOR0, 0U);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_OFF_CURSOR1, 0U);
+					hbase + NVDISP_HEAD_SET_PRESENT_CONTROL_CURSOR, 0U);
 		}
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_CTRL_CURSOR,
-				nvdisp_cursor_ctrl_disabled(dev));
+				cur_valid ? cur_ctrl_val : nvdisp_cursor_ctrl_disabled(dev));
+	} else {
+		u32 hctx = want ? commit->cursor_mem->rm_ctxdma_handle : 0U;
+
+		if (hctx == 0U)
+			cur_ctrl_val = nvdisp_cursor_ctrl_disabled(dev);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_CTRL_CURSOR_COMP, 0x000072ffU);
+				hbase + NVDISP_HEAD_SET_PRESENT_CONTROL_CURSOR, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				hbase + NVDISP_HEAD_SET_CTX_CURSOR0, hctx);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				hbase + NVDISP_HEAD_SET_CTX_CURSOR1, hctx);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				hbase + NVDISP_HEAD_SET_OFF_CURSOR0, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				hbase + NVDISP_HEAD_SET_OFF_CURSOR1, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				hbase + NVDISP_HEAD_SET_CTRL_CURSOR, cur_ctrl_val);
 	}
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_CTRL_CURSOR_COMP, 0x000072ffU);
+}
+
+/* Stock 580 EvoSetOutputLutC5 for an SDR head with no client OLUT (nvSetupOutputLUT5 picks the
+ * default LUT surface at offsetof(NVEvoLutDataRec, output)):
+ *  - OCSC0 coefficients from nvEvo3PickOCsc0 with satCos 1024 and the output rounding fix
+ *    (module parameter output_rounding_fix, default on): CrYCb709toRGB x RGBtoCrYCb709 in
+ *    float32, which nvCscCoefConvertS514 rounds to the identity (1.0 = 0x10000), plus 0.5/1024
+ *    added to the three offsets (C03/C13/C23 = 0x20);
+ *  - OLUT_CONTROL DIRECT10, 1029 entries, INTERPOLATE off (rounding fix on);
+ *  - CONTEXT_DMA_OLUT / OFFSET_OLUT (offset >> 8), OLUT_FP_NORM_SCALE default 0xffffffff;
+ *  - OCSC0CONTROL ENABLE last. */
+static const u32 nvdisp_ocsc0_identity_rounded[12] = {
+	0x00010000U, 0x00000000U, 0x00000000U, 0x00000020U,
+	0x00000000U, 0x00010000U, 0x00000000U, 0x00000020U,
+	0x00000000U, 0x00000000U, 0x00010000U, 0x00000020U,
+};
+
+static void kms_hw_push_output_lut_core(struct nv_rs_kms_device *dev, u32 hbase)
+{
+	u32 i;
+
+	for (i = 0; i < 12U; i++)
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				hbase + NVDISP_HEAD_SET_OCSC0_C00 + i * 4U,
+				nvdisp_ocsc0_identity_rounded[i]);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_OLUT_CONTROL, NVDISP_LUT_CONTROL_DIRECT10);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_CTX_DMA_OLUT, NV_KMS_H_LUT_CTX);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_OFFSET_OLUT, NVDISP_LUT_OUTPUT_OFFSET >> 8);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_OLUT_FP_NORM_SCALE, 0xffffffffU);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_OCSC0CONTROL, 0x00000001U);
 }
 
 /* C57D+ unscaled Window usage bound: nvGetMaxPixelsFetchedPerLine = width + 14 + 8, clamped to the 15-bit field.
@@ -5617,7 +5826,8 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 	is_10bpc = nvdisp_fourcc_is_10bpc(fb_format);
 	tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
-	sor_proto = kms_query_or_protocol_gsp(dev, dpy_id, connector_type, tmds_hz);
+	sor_proto = kms_query_or_protocol_gsp(dev, dpy_id, connector_type, tmds_hz,
+					      NULL, NULL);
 	if (sor_proto != NVDISP_SOR_PROTO_DP_A && sor_proto != NVDISP_SOR_PROTO_DP_B)
 		return 0;
 
@@ -6082,6 +6292,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		u32 fallback_sor = (commit->sor_index < max_sors) ? commit->sor_index : (head % max_sors);
 		u32 sor;
 		u32 sor_proto;
+		u32 dither_type, dither_algo;
 		bool link_ok = true;
 		int vrc;
 		/* NVC57D/NVC67D/NVC77D/NVC97D/NVCA7D_HEAD_SET_CONTROL_OUTPUT_RESOURCE:
@@ -6135,7 +6346,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (sor >= max_sors)
 			sor = fallback_sor;
 		sor_proto = kms_query_or_protocol_gsp(dev, commit->dpy_id,
-						      commit->connector_type, tmds_hz);
+						      commit->connector_type, tmds_hz,
+						      &dither_type, &dither_algo);
 		if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
 			kms_enable_hdmi_gsp(dev, commit->dpy_id, true);
 			if (sor_proto == NVDISP_SOR_PROTO_HDMI_FRL &&
@@ -6173,7 +6385,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
 		}
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put,
-					 hs->pending_dsc_plan.dsc_enabled ? 736U : 416U)) {
+					 hs->pending_dsc_plan.dsc_enabled ? 880U : 560U)) {
 			kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
 			hs->hw_active = false;
 			hs->hw_dsc_enabled = false;
@@ -6234,15 +6446,28 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				hbase + NVDISP_HEAD_SET_USAGE_BOUNDS, is_c57d_plus ? 0x1014U : 0x4U);
 		if (dev->caps.core_channel_class >= 0xc57dU) {
 			/* NVC57D+ default head color pipeline: black desktop color, full 12-bit clamp
-			 * range, OLUT_FP_NORM_SCALE = 1.0 (0xffffffff), OCSC0/OCSC1 disabled. */
+			 * range, OCSC1 disabled. */
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x0220U, 0x000000ffU);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x0224U, 0x00000000U);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x0238U, 0x0fff0000U);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x023cU, 0x0fff0000U);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x0240U, 0x00000000U);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x0284U, 0xffffffffU);
+			if (dev->identity_lut_ready) {
+				kms_hw_push_output_lut_core(dev, hbase);
+			} else {
+				/* No LUT surface: OCSC0 off, OLUT_FP_NORM_SCALE = 1.0. */
+				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+						hbase + NVDISP_HEAD_SET_OCSC0CONTROL, 0x00000000U);
+				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+						hbase + NVDISP_HEAD_SET_OLUT_FP_NORM_SCALE, 0xffffffffU);
+			}
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x029cU, 0x00000000U);
 		}
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				hbase + NVDISP_HEAD_SET_DITHER_CONTROL,
+				nvdisp_dither_control(dither_type, dither_algo,
+						      sor_proto == NVDISP_SOR_PROTO_DP_A ||
+						      sor_proto == NVDISP_SOR_PROTO_DP_B,
+						      is_10bpc ? 10U : 8U));
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_RASTER_SIZE,
 				((m->vtotal & 0x7fffU) << 16) |
@@ -6355,7 +6580,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_cursor_w = commit->cursor_w;
 	} else if (cursor_changed) {
 		/* Fast Core update for cursor image/enable change without modeset or link retrain. */
-		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U))
+		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 80U))
 			return -EBUSY;
 		kms_hw_push_cursor_core(dev, hbase, commit);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
@@ -6443,14 +6668,29 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_INPUT_SCALER, 0x00000011U);
 		/* NVC57E+ (NvDisplay 3+): a non-FP16 surface needs an ILUT to reach FP16.
-		 * Stock 580's DRM flip binds its identity ILUT (EvoFlipC5) and programs
-		 * UpdateCompositionC3 (0x80/0/0x11); without that ILUT this writes the
-		 * BYPASS form stock uses for console restore (EvoBypassCompositionC5,
-		 * COMPOSITION_CONTROL_BYPASS 0x00010000). */
-		if (dev->caps.window_channel_class >= 0xc57eU) {
+		 * Stock 580's DRM flip (EvoFlipC5Common) binds its default identity ILUT
+		 * (DIRECT10, 1029 entries, base LUT at offset 0) for non-FP16 formats,
+		 * unbinds it for FP16, then UpdateCompositionC3 (0x80/0/0x11).  Without a
+		 * LUT surface this writes the BYPASS form stock uses for console restore
+		 * (EvoBypassCompositionC5, COMPOSITION_CONTROL_BYPASS 0x00010000). */
+		if (dev->caps.window_channel_class >= 0xc57eU && !dev->identity_lut_ready) {
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_COMP_CTRL, 0x00010000U);
 		} else {
+			if (dev->caps.window_channel_class >= 0xc57eU) {
+				bool fp16 = commit->fb_format == NV_DRM_FMT_ABGR16161616F ||
+					    commit->fb_format == NV_DRM_FMT_XBGR16161616F;
+
+				if (!fp16)
+					nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+							NVDISP_WIN_SET_ILUT_CONTROL,
+							NVDISP_LUT_CONTROL_DIRECT10);
+				nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+						NVDISP_WIN_SET_CTX_DMA_ILUT,
+						fp16 ? 0U : NV_KMS_H_LUT_CTX);
+				nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+						NVDISP_WIN_SET_OFFSET_ILUT, 0U);
+			}
 			/* Stock 580 UpdateCompositionC3 with zeroed composition params (both
 			 * blendingMode OPAQUE, key disabled), as nvkms-console-restore.c and a
 			 * plane without blend properties request: COMP_CTRL DEPTH = 8 - layer

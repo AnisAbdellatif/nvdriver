@@ -801,7 +801,15 @@ class KmsCloseOrdering(unittest.TestCase):
 
     def test_failed_root_free_retains_what_channels_can_fetch(self):
         close = func(self.src, "kms_close_device")
-        self.assertRegex(close, r"if \(root_freed\) \{\s*if \(dev->core_pb\.os_handle\)\s*nv_rs_modeset_dma_free")
+        self.assertRegex(close, r"if \(root_freed\) \{\s*if \(dev->identity_lut_vram_token\) \{"
+                                r"\s*nv_rs_modeset_vram_free\(dev->gpu_id, dev->identity_lut_vram_token\);"
+                                r"\s*dev->identity_lut_vram_token = 0;\s*\}"
+                                r"\s*if \(dev->core_pb\.os_handle\)\s*nv_rs_modeset_dma_free")
+        # The LUT surface the Core/Window channels fetch is retained with the client, like the push buffers.
+        self.assertIn("(dev->identity_lut_vram_token != 0U);", close)
+        self.assertIn("ret->lut_vram_token = dev->identity_lut_vram_token;", close)
+        release = func(self.src, "kms_retained_session_release")
+        self.assertIn("nv_rs_modeset_vram_free(s->gpu_id, s->lut_vram_token);", release)
         self.assertIn("list_add_tail(&ret->link, &nv_rs_retained_session_list);", close)
         mem = close[close.index("mutex_lock(&nv_rs_kms_lock);\n\tif (client_freed) {"):]
         self.assertLess(mem.index("kms_free_memory_entry(dev, entry)"), mem.index("} else if (!list_empty(&dev->mem_list)) {"))
@@ -854,8 +862,8 @@ class KmsCommitCacheContract(unittest.TestCase):
     def test_c37e_composition_matches_stock_opaque_layer0(self):
         # Stock 580 UpdateCompositionC3, OPAQUE/OPAQUE, key disabled, depth 8 - layer 0.
         c = func(MODESET.read_text(), "kms_hw_commit_head")
-        arm = c[c.index("window_channel_class >= 0xc57eU"):]
-        arm = arm[arm.index("} else {"):arm.index("window_channel_class >= 0xc57eU", 1)]
+        arm = c[c.index("window_channel_class >= 0xc57eU && !dev->identity_lut_ready"):]
+        arm = arm[arm.index("} else {"):arm.index("u32 fi;")]
         vals = re.findall(r"NVDISP_WIN_SET_COMP_(CTRL|ALPHA|FACTOR), (0x[0-9a-f]+)U", arm)
         self.assertEqual(vals, [("CTRL", "0x00000080"), ("ALPHA", "0x00000000"),
                                 ("FACTOR", "0x00000011")])
