@@ -36,6 +36,7 @@ VOLATILE_SMI_FIELDS = {
     "driver_version",
     "cuda_version",
     "temperature.gpu_temp",
+    "temperature.gpu_temp_tlimit",
     "temperature.memory_temp",
     "gpu_power_readings.power_draw",
     "gpu_power_readings.instant_power_draw",
@@ -58,6 +59,7 @@ VOLATILE_SMI_FIELDS = {
     "fan_speed",
     "pci.rx_util",
     "pci.tx_util",
+    "pci.pci_gpu_link_info.pcie_gen.device_current_link_gen",
     "pci.pci_gpu_link_info.pcie_gen.current_link_gen",
     "pci.pci_gpu_link_info.link_widths.current_link_width",
 }
