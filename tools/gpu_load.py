@@ -2,6 +2,11 @@
 """Pure-FMA CUDA load via libcuda + JIT'd PTX (no nvcc/torch needed). usage: gpu_load.py SECONDS"""
 import ctypes as C, glob, os, sys, time
 
+try:
+    DURATION = float(sys.argv[1])
+except (IndexError, ValueError):
+    sys.exit("usage: gpu_load.py SECONDS")
+
 # Health gate from AGENTS.md section 2: never open /dev/nvidia* on a sick driver.
 try:
     with open("/proc/sys/kernel/tainted") as f:
@@ -18,15 +23,15 @@ for stat_path in glob.glob("/proc/[0-9]*/stat"):
             continue
         comm = st[st.find("(") + 1:rp]
         state = st[rp + 2:rp + 3]
-        if state == "D" and (comm.startswith("nv_open_q") or comm.startswith("nvidia")):
+        if state == "D" and ("nv_open_q" in comm or "nvidia" in comm):
             sys.exit(f"D-state {comm} task ({os.path.dirname(stat_path)}): stop")
     except OSError:
         pass
 
-# shortcut: sm_75 PTX (oldest arch CUDA 13 supports) is JIT-compiled for every later arch (only fma/mad/cvt used); raise if a newer instruction is added.
+# shortcut: sm_50 PTX is JIT-compiled by the driver for every later arch (Volta, Turing, Ada...) (only fma/mad/cvt used); raise if a newer instruction is added.
 PTX = b"""
 .version 8.0
-.target sm_75
+.target sm_50
 .address_size 64
 .visible .entry spin(.param .u64 out, .param .u32 iters)
 {
@@ -55,7 +60,7 @@ ck(cu.cuModuleGetFunction(C.byref(fn), mod, b"spin"), "cuModuleGetFunction")
 ck(cu.cuMemAlloc_v2(C.byref(buf), BLOCKS * THREADS * 4), "cuMemAlloc")
 iters = C.c_uint32(200000)
 args = (C.c_void_p * 2)(C.cast(C.pointer(buf), C.c_void_p), C.cast(C.pointer(iters), C.c_void_p))
-end = time.time() + float(sys.argv[1]); n = 0
+end = time.time() + DURATION; n = 0
 while time.time() < end:
     ck(cu.cuLaunchKernel(fn, BLOCKS, 1, 1, THREADS, 1, 1, 0, None, args, None), "launch")
     ck(cu.cuCtxSynchronize(), "sync"); n += 1
