@@ -276,7 +276,8 @@ def build_guest_probe_command(workload_cmd: str) -> str:
         'nvidia-smi -q -x 2>/dev/null || true; '
         f'echo "{SMI_XML_END}"'
     )
-    return f"( {workload_cmd}; WL_RC=$?; {smi_probe}; {hwmon_probe}; exit $WL_RC )"
+    # Newlines (not ';') delimit the workload so a trailing ';' or '# comment' cannot swallow the probes.
+    return f"(\n{workload_cmd}\nWL_RC=$?\n{smi_probe}\n{hwmon_probe}\nexit $WL_RC\n)"
 
 
 def resolve_default_workload_cmd() -> str:
@@ -517,6 +518,8 @@ def main(argv: list[str] | None = None) -> int:
         s_log_path = ROOT / f"reports/vfio-parity-run-{tag}-stock.log"
         r_rep_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.json"
         r_log_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.log"
+        if out_path.resolve() in {q.resolve() for q in (s_rep_path, s_log_path, r_rep_path, r_log_path)}:
+            ap.error(f"-o {out_path} would overwrite a live run report/log")
         s_rep, s_log = run_vfio_arm(
             "stock",
             bdfs,

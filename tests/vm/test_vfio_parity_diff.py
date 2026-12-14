@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -236,6 +237,20 @@ class VfioParityDiffTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 vdiff.main(["--compare-only", "--stock-report", str(rep), "--rust-report", str(rep), "-o", str(rep)])
             self.assertIn("passed", rep.read_text())
+
+    def test_live_mode_refuses_output_aliasing_run_artifacts(self) -> None:
+        tag = "0000_b3_00_0"
+        alias = vdiff.ROOT / f"reports/vfio-parity-run-{tag}-stock.json"
+        with mock.patch.object(vdiff, "run_vfio_arm") as arm, self.assertRaises(SystemExit):
+            vdiff.main(["-o", str(alias)])
+        arm.assert_not_called()
+
+    def test_probe_command_survives_trailing_semicolon_and_comment(self) -> None:
+        for wl in ("true;", "true # note"):
+            cmd = vdiff.build_guest_probe_command(wl)
+            self.assertIn(f"\n{wl}\nWL_RC=$?\n", cmd)
+            r = subprocess.run(["sh", "-c", cmd.replace("nvidia-smi -q -x", "true")], capture_output=True, text=True, check=False)
+            self.assertIn(vdiff.HWMON_END, r.stdout)
 
     def test_run_vfio_arm_ignores_stale_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:
