@@ -1694,7 +1694,7 @@ def main() -> int:
         extra_args += ["-drive", f"file={dev},format=raw,if=virtio,readonly=on,cache=writeback"]
         # virtio-blk enumerates in attach order as vda, vdb, ...; the guest needs the driver
         # loaded first when the host kernel builds it as a module.
-        mount_lines += [f"insmod /kmods/virtio_blk.ko 2>/dev/null || true",
+        mount_lines += ["insmod /kmods/virtio_blk.ko 2>/dev/null || true",
                         f"mkdir -p {qmp}",
                         f"mount -t ext4 -o ro,noload /dev/vd{chr(ord('a') + block_index)} {qmp}"]
         block_index += 1
