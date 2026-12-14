@@ -283,9 +283,12 @@ class KmsIdleQueryAndAbi(unittest.TestCase):
         cls.src = MODESET.read_text()
         cls.hdr = (MODESET.parent / "nv_rs_kms_abi.h").read_text()
 
-    def test_unsupported_channel_state_query_is_not_busy(self):
+    def test_channel_state_query_failure_is_not_idle_like_stock(self):
+        # Stock 580 nvEvoIsChannelIdleC3: GET_CHANNEL_INFO failure -> not idle.
         idle = func(self.src, "kms_wait_core_idle_gsp")
-        self.assertRegex(idle, r"return st == 0x56U \|\| st == 0x22U;")
+        self.assertRegex(idle, r"if \(st != 0\)\s*return false;")
+        self.assertNotIn("0x56U", idle)
+        self.assertIn("p.channel_state == NVC370_CHANNEL_STATE_IDLE", idle)
 
     def test_hdmi_packet_resends_are_bounded(self):
         self.assertIn("hs->hw_hdmi_pkt_tries < 3U", self.src)
@@ -313,6 +316,15 @@ class KmsCommitCacheContract(unittest.TestCase):
         self.assertIn("hs->hw_cursor_handle_id = ~0ULL", fail)
         self.assertIn("hs->hw_cursor_w = ~0U", fail)
         self.assertIn("return -EBUSY", fail)
+
+    def test_c37e_composition_matches_stock_opaque_layer0(self):
+        # Stock 580 UpdateCompositionC3, OPAQUE/OPAQUE, key disabled, depth 8 - layer 0.
+        c = func(MODESET.read_text(), "kms_hw_commit_head")
+        arm = c[c.index("window_channel_class >= 0xc57eU"):]
+        arm = arm[arm.index("} else {"):arm.index("window_channel_class >= 0xc57eU", 1)]
+        vals = re.findall(r"NVDISP_WIN_SET_COMP_(CTRL|ALPHA|FACTOR), (0x[0-9a-f]+)U", arm)
+        self.assertEqual(vals, [("CTRL", "0x00000080"), ("ALPHA", "0x00000000"),
+                                ("FACTOR", "0x00000011")])
 
 
 if __name__ == "__main__":

@@ -3811,14 +3811,10 @@ static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *dev)
 		p.channel_instance = 0;
 		st = kms_rm_control(dev->h_client, NV_KMS_H_NVDISPLAY,
 				    NVC370_CMD_GET_CHANNEL_INFO, &p, sizeof(p));
-		if (st != 0) {
-			/* NV_ERR_NOT_SUPPORTED (0x56) / NV_ERR_INVALID_CLASS (0x22): this
-			 * firmware or class has no channel-state query. The caller has already
-			 * seen GET == PUT, so that stands as the idle signal instead of
-			 * failing every commit into the retry loop. Any other status
-			 * (transport failure, 0xffff) is still not a confirmation. */
-			return st == 0x56U || st == 0x22U;
-		}
+		/* Stock 580 GetChannelState/nvEvoIsChannelIdleC3 (nvkms-evo3.c): any RM
+		 * failure is "not confirmed idle"; only STATE_IDLE (BIT(0)) is idle. */
+		if (st != 0)
+			return false;
 		if (p.channel_state == NVC370_CHANNEL_STATE_IDLE)
 			return true;
 		usleep_range(1000, 2000);
@@ -6196,12 +6192,18 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_COMP_CTRL, 0x00010000U);
 		} else {
+			/* Stock 580 UpdateCompositionC3 with zeroed composition params (both
+			 * blendingMode OPAQUE, key disabled), as nvkms-console-restore.c and a
+			 * plane without blend properties request: COMP_CTRL DEPTH = 8 - layer
+			 * (11:4) = 0x80, CONSTANT_ALPHA K1 = 0, FACTOR = match/no-match SRC ONE,
+			 * DST ZERO = 0x11. The C57E+ arm above is the same request's
+			 * EvoBypassCompositionC5 (bypassComposition TRUE). */
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-					NVDISP_WIN_SET_COMP_CTRL, 0x00000ff0U);
+					NVDISP_WIN_SET_COMP_CTRL, 0x00000080U);
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-					NVDISP_WIN_SET_COMP_ALPHA, 0x000000ffU);
+					NVDISP_WIN_SET_COMP_ALPHA, 0x00000000U);
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-					NVDISP_WIN_SET_COMP_FACTOR, 0x00000022U);
+					NVDISP_WIN_SET_COMP_FACTOR, 0x00000011U);
 		}
 		if (dev->caps.window_channel_class >= 0xc57eU) {
 			u32 fi;
