@@ -1735,6 +1735,7 @@ impl Ga10xGpu {
     fn class_list_580_boot(&mut self, pci: &PciInfo) -> Result<(), i32> {
         self.class_list_580 = false;
         self.gsp_lists_pmu_class = false;
+        self.mem.sec2_class = false;
         let id = self.boot_id();
         if self.gmc() || id.architecture != 0x190 || id.implementation != 6 || self.display_fused_off() {
             return Ok(());
@@ -1759,6 +1760,10 @@ impl Ga10xGpu {
         if let Some(found) = self.gsp_lists_pmu_class()? {
             self.gsp_lists_pmu_class = found;
             self.class_list_580 = true;
+            // SEC2 is an exposed engine where the 580 class database has a SEC2 class, under the class list's gate
+            // (AD106, GeForce, not the 615/GMC path: no evidence there)
+            self.mem.sec2_class =
+                nv_rs_core::gpu::class_list_gmc::ad10x_580_has_sec2(id.implementation);
         }
         Ok(())
     }
