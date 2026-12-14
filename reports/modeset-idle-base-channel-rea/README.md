@@ -13,7 +13,8 @@ tag `580.178.04` (an oracle for values, not copied code). Categories: `[D]` stat
 ## Timeout and result [D][S]
 - Poll loop: 2,000,000 us (`0x1e8480`) with `nvkms_yield()`; `0xbebc200` (200 s) when pDevEvo field `0x272` is neither 0 nor 7 (simulation platform in `nvExceedsTimeoutUSec`). After the timeout the function returns TRUE with the last pass's reply.
 - The `IdleBaseChannelAll` doc comment says non-idle heads are forced idle; neither the code [S] nor the callees `_nv003069kms` (RM channel-state query per hw head) / `_nv003044kms` (headSurface flip queue, `nvHsIdleFlipQueue(force=FALSE)`) [D] stop anything. Busy heads are only reported.
-- Heads that are not active (`nvApiHeadIsActive`: empty `activeDpys`) and subdevice bits not requested are skipped [S][D].
+- Heads that are not active (`nvApiHeadIsActive`: empty `activeDpys`, `pDispEvo+apiHead*0x508+0x13f4`) and subdevice bits not requested are skipped [S][D]. Here: committed `active` only (a head the hardware still drives after a failed commit is not polled, as stock), and a head without a window channel is skipped.
+- No `pDispEvo` (`pDevEvo[0x5c] == NULL`): TRUE with the reply zeroed [D]; here a device slot without a KMS device answers the same way.
 
 ## "Busy" definition [S][D]
 - `nvIdleMainLayerChannelCheckIdleOneApiHead` (`nvkms-flip.c:1023`): for each hw head of the api head, `IsChannelMethodPending` on the main-layer channel; an RM failure counts as not pending.

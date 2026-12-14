@@ -31,7 +31,7 @@ static ktime_t ktime_get(void) { return now_us += 700000; } /* each poll "takes"
 #define ktime_add_us(t, us) ((t) + (us))
 #define ktime_after(a, b) ((a) > (b))
 struct nv_rs_kms_head_state { bool active, hw_active; };
-struct nv_rs_kms_device { void *disp_bar0; bool hw_channels_ready; u32 num_heads; struct nv_rs_kms_head_state heads[4]; };
+struct nv_rs_kms_device { void *disp_bar0; bool hw_channels_ready; u32 num_heads; struct nv_rs_kms_head_state heads[4]; bool win_ready[4]; };
 struct nv_rs_kms_device_slot { u32 handle, rm_device_id; };
 struct nv_rs_modeset_file { struct nv_rs_kms_device *dev; bool owner; bool sub_owner; int lock; struct nv_rs_kms_device_slot slot; };
 static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;
@@ -55,7 +55,7 @@ CASES = r'''
 static u32 *ctrl(struct nv_rs_kms_device *d, u32 head) { return (u32 *)((u8 *)d->disp_bar0 + 0x10000U + head * 0x1000U); }
 int main(void) {
     static u8 bar[0x10000 + 4 * 0x1000];
-    struct nv_rs_kms_device dev = { .disp_bar0 = bar, .hw_channels_ready = true, .num_heads = 4 };
+    struct nv_rs_kms_device dev = { .disp_bar0 = bar, .hw_channels_ready = true, .num_heads = 4, .win_ready = { true, true, true, true } };
     struct nv_rs_modeset_file f = { &dev, true };
     u32 args[9];
     struct nv_rs_kms_ioctl_params p = { (uintptr_t)args, sizeof(args) };
@@ -79,10 +79,17 @@ int main(void) {
     ctrl(&dev, 0)[0] = ctrl(&dev, 0)[1] = ~0U;
     now_us = 0; RUN(1, 1, 0); assert(rc == 0 && args[5] == 1);
     ctrl(&dev, 0)[0] = ctrl(&dev, 0)[1] = 0;
-    /* hw_active alone (failed replacement commit) still counts; request bit clear still skips */
+    /* stock keys on committed activeDpys only: hw_active alone is skipped */
     dev.heads[1].hw_active = true; ctrl(&dev, 1)[0] = 0; ctrl(&dev, 1)[1] = 9;
+    now_us = 0; RUN(1, 0, 1); assert(rc == 0 && args[5] == 0 && args[6] == 0);
+    /* committed head: busy reported; request bit clear still skips */
+    dev.heads[1].active = true;
     now_us = 0; RUN(1, 0, 1); assert(rc == 0 && args[5] == 0 && args[6] == 1);
     now_us = 0; RUN(1, 0, 0); assert(rc == 0 && args[6] == 0);
+    /* active head without a window channel: nothing to wait on, skipped */
+    dev.win_ready[1] = false;
+    now_us = 0; RUN(1, 0, 1); assert(rc == 0 && args[6] == 0 && now_us < 2000000LL);
+    dev.win_ready[1] = true; dev.heads[1].active = false;
     /* errors */
     RUN(2, 1, 0); assert(rc == -EPERM); /* stock: unknown device handle returns FALSE -> -EPERM */
     RUN(0, 1, 0); assert(rc == -EPERM); /* stock: handle 0 is never found -> FALSE -> -EPERM */
@@ -92,6 +99,9 @@ int main(void) {
     /* no display hardware to poll: stock succeeds with an empty reply */
     dev.hw_channels_ready = false; closes = 0;
     RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && args[6] == 0 && closes == 1);
+    /* device without display (no kms_dev): stock succeeds with a zeroed reply, nothing to close */
+    f.dev = 0; closes = 0;
+    RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && args[8] == 0 && closes == 0);
     return 0;
 }
 '''

@@ -8044,9 +8044,9 @@ static bool nv_rs_modeset_file_is_owner(struct nv_rs_modeset_file *f, u32 device
 	return owner;
 }
 
-/* [D] stock 580.178.04 IdleBaseChannelAll skips heads that are not active and polls every selected head
- * until all are idle or 2 s passed. hs->active is the committed state; hw_active also covers a head the
- * hardware was brought up on by a commit that then failed, so its channel is still checked. */
+/* [D] stock 580.178.04 (.text+0x1cb0) skips heads whose committed activeDpys is empty and polls every selected
+ * head until all are idle or 2 s passed. hs->active is that committed state. A head without a window channel
+ * (win_ready false) has no main layer to wait on; stock never has an active head in that state, so it is skipped. */
 static bool kms_head_base_idle(struct nv_rs_kms_device *dev, u32 head)
 {
 	void __iomem *ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
@@ -8086,8 +8086,13 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 		return rc;
 	if (!nv_rs_modeset_file_is_owner(f, req[0]))
 		return -EPERM;
-	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) || !kms_dev)
+	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev))
 		return -ENODEV;
+	/* [D] stock returns TRUE with the reply zeroed when the device has no display (no pDispEvo). */
+	if (!kms_dev) {
+		memset(stop, 0, sizeof(stop));
+		goto reply;
+	}
 	deadline = ktime_add_us(ktime_get(), NV_RS_KMS_IDLE_TIMEOUT_US);
 	for (;;) {
 		all_idle = true;
@@ -8099,8 +8104,8 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 			break;
 		}
 		for (head = 0; head < kms_dev->num_heads && head < 4u; head++) {
-			if (!(req[1 + head] & 1u) ||
-			    !(kms_dev->heads[head].active || kms_dev->heads[head].hw_active))
+			if (!(req[1 + head] & 1u) || !kms_dev->heads[head].active ||
+			    !kms_dev->win_ready[head])
 				continue;
 			if (!kms_head_base_idle(kms_dev, head)) {
 				stop[head] = 1u;
@@ -8116,6 +8121,7 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 	kms_close_device(kms_dev);
 	/* shortcut: PUT/GET stands in for the RM channel state; switch to NVC370 GET_CHANNEL_INFO once the
 	 * display RM control object (NVC372_DISPLAY_SW) is allocated by this driver. */
+reply:
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 20u, stop, sizeof(stop)))
 		return -EFAULT;
 	return 0;
