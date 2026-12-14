@@ -339,6 +339,7 @@ bool nv_rs_rmapi_gp104_ce_config(u32, u32 *) { return false; }
 u64 nv_rs_rmapi_os_ctl_fd_owner(int) { return 0; }
 u32 nv_rs_rmapi_os_ns_pid(u32 pid) { return pid; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
+bool nv_rs_rmapi_os_pages_kernel_uc(u64) { return false; }
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
 void nv_rs_uvm_fault_poll_start(void) {}
 void nv_rs_uvm_schedule_deferred_drain(void) {}
