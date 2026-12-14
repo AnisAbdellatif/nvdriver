@@ -1093,7 +1093,7 @@ static int test_vulkan(const char *expect_renderer)
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-    vres = p_vkCreateImage(dev, &ici, NULL, &img);
+    { VkImage t_img = 0; vres = p_vkCreateImage(dev, &ici, NULL, &t_img); if (vres == VK_SUCCESS) img = t_img; } /* publish only on success: a failed create may leave a partial handle */
     if (vres != VK_SUCCESS) {
         fprintf(stderr, "vkCreateImage failed: %d\n", (int)vres);
         goto cleanup;
@@ -1116,7 +1116,7 @@ static int test_vulkan(const char *expect_renderer)
     img_ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     img_ai.allocationSize = img_req.size;
     img_ai.memoryTypeIndex = (uint32_t)img_mem_type;
-    vres = p_vkAllocateMemory(dev, &img_ai, NULL, &img_mem);
+    { VkDeviceMemory t_img_mem = 0; vres = p_vkAllocateMemory(dev, &img_ai, NULL, &t_img_mem); if (vres == VK_SUCCESS) img_mem = t_img_mem; } /* publish only on success: a failed create may leave a partial handle */
     if (vres != VK_SUCCESS) {
         fprintf(stderr, "vkAllocateMemory(image) failed: %d\n", (int)vres);
         goto cleanup;
@@ -1136,7 +1136,7 @@ static int test_vulkan(const char *expect_renderer)
     ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     ivci.subresourceRange.levelCount = 1;
     ivci.subresourceRange.layerCount = 1;
-    vres = p_vkCreateImageView(dev, &ivci, NULL, &img_view);
+    { VkImageView t_img_view = 0; vres = p_vkCreateImageView(dev, &ivci, NULL, &t_img_view); if (vres == VK_SUCCESS) img_view = t_img_view; } /* publish only on success: a failed create may leave a partial handle */
     if (vres != VK_SUCCESS) {
         fprintf(stderr, "vkCreateImageView failed: %d\n", (int)vres);
         goto cleanup;
@@ -1182,7 +1182,7 @@ static int test_vulkan(const char *expect_renderer)
     rpci.pSubpasses = &subpass;
     rpci.dependencyCount = 1;
     rpci.pDependencies = &dep;
-    vres = p_vkCreateRenderPass(dev, &rpci, NULL, &rpass);
+    { VkRenderPass t_rpass = 0; vres = p_vkCreateRenderPass(dev, &rpci, NULL, &t_rpass); if (vres == VK_SUCCESS) rpass = t_rpass; } /* publish only on success: a failed create may leave a partial handle */
     if (vres != VK_SUCCESS) {
         fprintf(stderr, "vkCreateRenderPass failed: %d\n", (int)vres);
         goto cleanup;
@@ -1197,7 +1197,7 @@ static int test_vulkan(const char *expect_renderer)
     fbci.width = 64;
     fbci.height = 64;
     fbci.layers = 1;
-    vres = p_vkCreateFramebuffer(dev, &fbci, NULL, &fb);
+    { VkFramebuffer t_fb = 0; vres = p_vkCreateFramebuffer(dev, &fbci, NULL, &t_fb); if (vres == VK_SUCCESS) fb = t_fb; } /* publish only on success: a failed create may leave a partial handle */
     if (vres != VK_SUCCESS) {
         fprintf(stderr, "vkCreateFramebuffer failed: %d\n", (int)vres);
         goto cleanup;
@@ -1210,7 +1210,7 @@ static int test_vulkan(const char *expect_renderer)
     bci.size = 64 * 64 * 4;
     bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    vres = p_vkCreateBuffer(dev, &bci, NULL, &buf);
+    { VkBuffer t_buf = 0; vres = p_vkCreateBuffer(dev, &bci, NULL, &t_buf); if (vres == VK_SUCCESS) buf = t_buf; } /* publish only on success: a failed create may leave a partial handle */
     if (vres != VK_SUCCESS) {
         fprintf(stderr, "vkCreateBuffer failed: %d\n", (int)vres);
         goto cleanup;
@@ -1233,7 +1233,7 @@ static int test_vulkan(const char *expect_renderer)
     buf_ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     buf_ai.allocationSize = buf_req.size;
     buf_ai.memoryTypeIndex = (uint32_t)buf_mem_type;
-    vres = p_vkAllocateMemory(dev, &buf_ai, NULL, &buf_mem);
+    { VkDeviceMemory t_buf_mem = 0; vres = p_vkAllocateMemory(dev, &buf_ai, NULL, &t_buf_mem); if (vres == VK_SUCCESS) buf_mem = t_buf_mem; } /* publish only on success: a failed create may leave a partial handle */
     if (vres != VK_SUCCESS) {
         fprintf(stderr, "vkAllocateMemory(staging) failed: %d\n", (int)vres);
         goto cleanup;
@@ -1259,7 +1259,7 @@ static int test_vulkan(const char *expect_renderer)
     memset(&cpci, 0, sizeof(cpci));
     cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     cpci.queueFamilyIndex = (uint32_t)gfx_qfam;
-    vres = p_vkCreateCommandPool(dev, &cpci, NULL, &cmd_pool);
+    { VkCommandPool t_cmd_pool = 0; vres = p_vkCreateCommandPool(dev, &cpci, NULL, &t_cmd_pool); if (vres == VK_SUCCESS) cmd_pool = t_cmd_pool; } /* publish only on success: a failed create may leave a partial handle */
     if (vres != VK_SUCCESS) {
         fprintf(stderr, "vkCreateCommandPool failed: %d\n", (int)vres);
         goto cleanup;
@@ -1339,7 +1339,7 @@ static int test_vulkan(const char *expect_renderer)
     VkFenceCreateInfo fci;
     memset(&fci, 0, sizeof(fci));
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    vres = p_vkCreateFence(dev, &fci, NULL, &fence);
+    { VkFence t_fence = 0; vres = p_vkCreateFence(dev, &fci, NULL, &t_fence); if (vres == VK_SUCCESS) fence = t_fence; } /* publish only on success: a failed create may leave a partial handle */
     if (vres != VK_SUCCESS) {
         fprintf(stderr, "vkCreateFence failed: %d\n", (int)vres);
         goto cleanup;
@@ -1362,11 +1362,16 @@ static int test_vulkan(const char *expect_renderer)
     vres = p_vkWaitForFences(dev, 1, &fence, 1, 5000000000ULL);
     if (vres != VK_SUCCESS) {
         fprintf(stderr, "vkWaitForFences failed: %d\n", (int)vres);
+        /* device loss counts as completion for resource lifetime; a timeout does not */
+        if (vres == VK_ERROR_DEVICE_LOST)
+            work_pending = 0;
         goto cleanup;
     }
     vres = p_vkDeviceWaitIdle(dev);
     if (vres != VK_SUCCESS) {
         fprintf(stderr, "vkDeviceWaitIdle failed: %d\n", (int)vres);
+        if (vres == VK_ERROR_DEVICE_LOST)
+            work_pending = 0;
         goto cleanup;
     }
     work_pending = 0;
