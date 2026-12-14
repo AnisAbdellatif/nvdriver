@@ -4916,7 +4916,7 @@ fn exec_mm_op(
             )
             .map_err(|st| st.0)?;
             let result = unmap_dma_ga10x_no_flush(g, &unmap);
-            sync_dma_vas(g, unmap.root)?;
+            sync_dma_vas_downgrade(g, unmap.root)?;
             result.map_err(|_| ST_NO_MEMORY)?;
             Ok(true)
         }

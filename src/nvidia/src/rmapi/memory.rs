@@ -6918,7 +6918,11 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             }
             let flushed = !gpu_cacheable || os.flush_gpu_cache(object.gpu);
             if shared {
-                os.release_shared_pages(pages);
+                // Unflushed: keep this reference so the last holder cannot free pages L2 may
+                // still write back (the reference is leaked, like abandoned pages).
+                if flushed {
+                    os.release_shared_pages(pages);
+                }
             } else if flushed {
                 os.free_pages(object.gpu, pages, object.size / PAGE_4K, contiguous, cache);
             } else {

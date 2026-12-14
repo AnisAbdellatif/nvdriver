@@ -1110,6 +1110,9 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
                 }
                 retired =
                     g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate_downgrade(root).is_ok();
+            } else {
+                // The VAS went first: its PTEs are gone unless its root was quarantined.
+                retired = !g.objs.unretired_vas.as_slice().iter().any(|&(r, _)| r != 0);
             }
         }
         // shortcut: an unretired backing is leaked (the GPU may still walk its stale PTEs), not

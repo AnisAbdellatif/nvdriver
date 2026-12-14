@@ -101,6 +101,7 @@ struct Recorder {
     bytes: BTreeMap<u64, u64>,
     events: Vec<String>,
     flushes: usize,
+    flush_fails: bool,
     context_status: u32,
     lock_status: u32,
 }
@@ -268,7 +269,13 @@ impl OsMemory for Recorder {
     }
     fn flush_gpu_cache(&mut self, _: u32) -> bool {
         self.flushes += 1;
-        true
+        !self.flush_fails
+    }
+    fn release_shared_pages(&mut self, pages: OsToken) {
+        self.events.push(format!("os release-shared {pages:x}"));
+    }
+    fn abandon_pages(&mut self, _: u32, pages: OsToken) {
+        self.events.push(format!("os abandon-pages {pages:x}"));
     }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NO_MEMORY)
@@ -574,6 +581,46 @@ fn original_memory_record() {
 /// (`_nv003171kms`'s `_nv003172kms` call: 0xdcba owner, `size` at +0x40, LOCATION system in
 /// `attr`), then `RM_MAP_MEMORY` it. A kernel client has no device-node file, so the map
 /// must produce a kernel mapping (and its address), never a user mapping plus mmap context.
+#[test]
+fn gpu_cacheable_release_frees_only_after_a_completed_l2_flush() {
+    let object = |shared| super::memory::Object {
+        client: 1,
+        handle: 2,
+        gpu: 0,
+        size: 0x2000,
+        backing: Backing::System {
+            pages: 7,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: true,
+            kernel_mapped: false,
+            shared,
+            pte_kind: 0,
+        },
+        p2p: 0,
+        duped: false,
+    };
+    for (fails, shared, event) in [
+        (false, false, Some("os free-pages 7 2 0 0")),
+        (true, false, Some("os abandon-pages 7")),
+        (false, true, Some("os release-shared 7")),
+        (true, true, None),
+    ] {
+        let mut os = Recorder {
+            flush_fails: fails,
+            ..Recorder::default()
+        };
+        super::memory::release(&object(shared), &mut os);
+        assert_eq!(os.flushes, 1);
+        assert_eq!(
+            os.events.first().map(String::as_str),
+            event,
+            "{fails} {shared}"
+        );
+        assert!(os.events.len() <= 1);
+    }
+}
+
 #[test]
 fn kernel_client_allocates_and_kernel_maps_system_memory() {
     fn run_kernel(
