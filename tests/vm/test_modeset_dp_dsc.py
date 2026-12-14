@@ -2379,6 +2379,7 @@ typedef int64_t s64;
 #define __user
 #define U64_MAX (~0ULL)
 #define pr_warn(...) ((void)0)
+#define READ_ONCE(x) (x)
 #define pr_err(...) ((void)0)
 #define NV_RS_KMS_MAX_HEADS   4U
 #define NV_KMS_H_DEVICE       0x00080001U
@@ -3067,6 +3068,7 @@ typedef int64_t s64;
 #define __user
 #define U64_MAX (~0ULL)
 #define pr_warn(...) ((void)0)
+#define READ_ONCE(x) (x)
 #define pr_err(...) ((void)0)
 #define GFP_KERNEL 0
 #define NV_RS_KMS_MAX_HEADS 4U

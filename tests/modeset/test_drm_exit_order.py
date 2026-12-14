@@ -138,7 +138,7 @@ static void *nv_rs_kms_lock;
 #define mutex_lock(l) ((void)(l), locked++)
 #define mutex_unlock(l) ((void)(l), locked--)
 struct nv_rs_kms_head_state { bool hw_active, hw_detach_pending, hw_scanout_live, hw_dsc_enabled; u32 hw_max_px; };
-struct nv_rs_kms_device { u32 h_client; struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS]; };
+struct nv_rs_kms_device { u32 h_client; bool gpu_removed; struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS]; };
 static u32 detach_ok_mask, detach_calls, win_ok_mask = ~0U, win_calls;
 static bool kms_hw_detach_head_window(struct nv_rs_kms_device *d, u32 h) {
     (void)d; assert(locked == 1); win_calls |= 1U << h; return (win_ok_mask >> h) & 1U;
@@ -171,6 +171,10 @@ int main(void) {
     assert(d.heads[3].hw_scanout_live);
     win_ok_mask = ~0U;
     assert(kms_quiesce_scanout(&d) == 0 && detach_calls == 0x8U && !d.heads[3].hw_scanout_live);
+    /* A removed GPU's BAR is never touched. */
+    d.heads[3].hw_scanout_live = true; d.gpu_removed = true;
+    detach_calls = win_calls = 0;
+    assert(kms_quiesce_scanout(&d) == -19 && !detach_calls && !win_calls && locked == 0);
     return 0;
 }
 """
@@ -207,7 +211,7 @@ class KmsQuiesceScanout(unittest.TestCase):
         self.assertIsNotNone(m)
         body = m.group(0)
         self.assertNotIn("kms_rm_free_status", body)
-        harness = QUIESCE_HARNESS.replace("%s", "#define EBUSY 16\n" + body)
+        harness = QUIESCE_HARNESS.replace("%s", "#define EBUSY 16\n#define ENODEV 19\n" + body)
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "quiesce_probe"
             subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
@@ -273,6 +277,19 @@ class GpuRemovalLeak(unittest.TestCase):
                          r"if \(dev->gpu_removed\) \{\s*mutex_unlock\(&nv_rs_kms_lock\);\s*return -ENODEV;")
         self.assertIn("!live->gpu_removed", self.src)
 
+    def test_close_of_a_removed_gpu_session_touches_no_hardware(self):
+        close = func(self.src, "kms_close_device")
+        arm = close[close.index("if (READ_ONCE(dev->gpu_removed)) {"):]
+        arm = arm[:arm.index("\n\t\treturn;\n\t}") + 1]
+        for gone in ("writel", "nvdisp_pb_", "kms_rm_free", "nv_rs_modeset_vram_free", "nv_rs_modeset_close_gpu",
+                     "kms_dma_release", "kms_dp_retain_pending_cleanups", "kfree(dev)"):
+            self.assertNotIn(gone, arm)
+        self.assertIn("list_del_init(&dev->closing_link);", arm)
+        self.assertIn("wake_up_all(&nv_rs_kms_close_wq);", arm)
+        self.assertIn("mutex_unlock(&nv_rs_kms_open_lock);", arm)
+        # Before any hardware access in close.
+        self.assertLess(close.index("READ_ONCE(dev->gpu_removed)"), close.index("readl("))
+
     def test_leaked_drm_device_detaches_its_bar1_revokers(self):
         retire = func(self.drm, "nv_rs_gem_retire_bar1_revoker")
         order = [retire.index(x) for x in ("mem->bar1_revoked = true;", "g->bar1_revoker.revoke(&g->bar1_revoker);",
@@ -281,6 +298,67 @@ class GpuRemovalLeak(unittest.TestCase):
         for name in ("nv_rs_drm_destroy_device", "nv_rs_drm_cb_gpu_remove"):
             body = func(self.drm, name)
             self.assertLess(body.index("nv_rs_drm_retire_leaked_revokers("), body.index("leaking drm device"), name)
+
+
+DRM_EXEC_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+typedef uint32_t u32;
+#define NV_RS_KMS_MAX_HEADS 4
+static int locked, cancels, schedules, revokes;
+#define mutex_lock(m) (locked++)
+#define mutex_unlock(m) (locked--)
+#define cancel_delayed_work_sync(w) (assert(locked == 0), cancels++)
+#define schedule_delayed_work(w, d) (assert(locked == 0 && (d) == 0), schedules++)
+#define list_del_init(l) ((void)0)
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+struct list_head { struct list_head *next; };
+struct nv_rs_kms_bar1_revoker { struct list_head link; void (*revoke)(struct nv_rs_kms_bar1_revoker *); };
+struct nv_rs_kms_memory { int bar1_lock, bar1_revoke_lock; bool bar1_revoked; };
+struct nv_rs_gem_object { struct nv_rs_kms_memory *kms_mem; struct nv_rs_kms_bar1_revoker bar1_revoker;
+                          bool bar1_revoker_attached; };
+struct drm_framebuffer { int unused; };
+struct nv_rs_drm_fb { struct drm_framebuffer base; struct nv_rs_gem_object *nv_gem; };
+#define to_nv_fb(fb) ((struct nv_rs_drm_fb *)(fb))
+struct nv_rs_drm_crtc { int pending_lock, flip_retry_work; bool has_pending_commit; };
+struct nv_rs_drm_device { u32 num_heads; bool hw_suspended; struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS]; };
+static struct nv_rs_kms_memory mem;
+static void revoke(struct nv_rs_kms_bar1_revoker *r) { (void)r; assert(mem.bar1_revoked && locked == 1); revokes++; }
+%s
+int main(void) {
+    struct nv_rs_drm_device d = { .num_heads = 3 };
+    d.crtcs[1].has_pending_commit = true;
+    nv_rs_drm_set_suspended(&d, true);
+    assert(d.hw_suspended && cancels == 3 && schedules == 0 && locked == 0);
+    nv_rs_drm_set_suspended(&d, false);
+    assert(!d.hw_suspended && cancels == 3 && schedules == 1);
+
+    struct nv_rs_gem_object g = { .kms_mem = &mem, .bar1_revoker = { .revoke = revoke }, .bar1_revoker_attached = true };
+    struct nv_rs_drm_fb fb = { .nv_gem = &g };
+    nv_rs_gem_retire_bar1_revoker(&fb.base);
+    assert(revokes == 1 && !g.bar1_revoker_attached && mem.bar1_revoked && locked == 0);
+    nv_rs_gem_retire_bar1_revoker(&fb.base);
+    nv_rs_gem_retire_bar1_revoker(NULL);
+    assert(revokes == 1);
+    return 0;
+}
+"""
+
+
+class DrmExecutedLifecycleHelpers(unittest.TestCase):
+    def test_suspend_flag_and_revoker_retirement_run(self):
+        import subprocess
+        import tempfile
+
+        drm = SRC.read_text()
+        body = func(drm, "nv_rs_drm_set_suspended") + "\n" + func(drm, "nv_rs_gem_retire_bar1_revoker")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "drm_helpers"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                           input=DRM_EXEC_HARNESS.replace("%s", body), text=True, check=True)
+            subprocess.run([str(exe)], check=True)
 
 
 class DrmSuspendStopsDeferredFlips(unittest.TestCase):

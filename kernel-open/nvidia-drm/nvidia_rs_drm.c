@@ -2786,15 +2786,23 @@ typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 #endif
 #endif
 
-static bool nv_rs_fb_has_scanout_source(const struct nv_rs_drm_fb *nv_fb)
+/* Mirrors what kms_hw_commit_head can program: C97E+ Windows take a surface address (VRAM or
+ * one contiguous imported segment), earlier Windows only a ContextDMA, which imports and
+ * sysmem pages never get.  Refusing here lets userspace fall back instead of the commit
+ * failing after the atomic ioctl reported success. */
+static bool nv_rs_fb_has_scanout_source(const struct nv_rs_drm_device *nv_dev,
+					const struct nv_rs_drm_fb *nv_fb)
 {
 	const struct nv_rs_gem_object *g = nv_fb->nv_gem;
+	bool by_address = nv_dev && nv_dev->caps.window_channel_class >= 0xc97eU;
 
 	if (!g)
 		return false;
 	if (g->kind == NV_RS_GEM_DMABUF)
-		return g->import_sgt && g->import_sgt->nents == 1 && g->import_sgt->sgl;
-	return g->kms_mem != NULL;
+		return by_address && g->import_sgt && g->import_sgt->nents == 1 && g->import_sgt->sgl;
+	if (!g->kms_mem)
+		return false;
+	return by_address || g->kms_mem->rm_ctxdma_handle != 0U;
 }
 
 static int nv_rs_plane_atomic_check(struct drm_plane *plane,
@@ -2811,7 +2819,7 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	 * skip Window programming and return 0 while DRM swapped the active fb
 	 * and released the pins on the surface still being scanned. */
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY &&
-	    !nv_rs_fb_has_scanout_source(to_nv_fb(new_state->fb)))
+	    !nv_rs_fb_has_scanout_source(to_nv_drm_dev(plane->dev), to_nv_fb(new_state->fb)))
 		return -EINVAL;
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))

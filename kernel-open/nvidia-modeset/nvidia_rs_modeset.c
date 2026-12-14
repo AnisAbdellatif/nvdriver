@@ -2412,6 +2412,34 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
 	kms_cancel_vblank_waiters(dev, NULL, 0, true);
 
+	/* Removed GPU (gpu_removed is set under nv_rs_kms_lock and never cleared): its BAR, RM
+	 * client, VRAM and open reference belong to a dead instance, while a re-probed GPU may
+	 * already reuse the gpu_id and the BAR address.  Touch none of it: unmap the CPU views and
+	 * leak the session (DMA buffers, VRAM tokens, memory entries a leaked DRM device may still
+	 * reference, and the device struct itself). */
+	if (READ_ONCE(dev->gpu_removed)) {
+		pr_warn("nvidia_rs_modeset: leaking the display session of removed gpu_id=0x%x\n",
+			dev->gpu_id);
+		if (dev->disp_bar0) {
+			iounmap(dev->disp_bar0);
+			dev->disp_bar0 = NULL;
+		}
+		if (dev->disp_fe) {
+			iounmap(dev->disp_fe);
+			dev->disp_fe = NULL;
+		}
+		{
+			unsigned long flags;
+
+			spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+			list_del_init(&dev->closing_link);
+			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
+		}
+		wake_up_all(&nv_rs_kms_close_wq);
+		mutex_unlock(&nv_rs_kms_open_lock);
+		return;
+	}
+
 	/* Quiesce the display engine before the DMA-backed push buffers are
 	 * freed.  A ring left with in-flight methods keeps the display PBDMA
 	 * reading memory that we are about to hand back to the allocator; the
@@ -6351,6 +6379,11 @@ static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 	if (!dev)
 		return 0;
 	mutex_lock(&nv_rs_kms_lock);
+	if (dev->gpu_removed) {
+		/* Nothing to quiesce through a removed GPU's BAR; the session is leaked on close. */
+		mutex_unlock(&nv_rs_kms_lock);
+		return -ENODEV;
+	}
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		struct nv_rs_kms_head_state *hs = &dev->heads[i];
 

@@ -34,13 +34,13 @@ struct drm_gem_object { u64 size; int refs; };
 struct drm_framebuffer { struct drm_gem_object *obj[4]; };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
-struct nv_rs_kms_memory { int unused; };
+struct nv_rs_kms_memory { u32 rm_ctxdma_handle; };
 struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct sg_table *import_sgt;
                           struct nv_rs_kms_memory *kms_mem; };
-struct nv_rs_drm_device { u64 modifiers[8]; };
+struct nv_rs_drm_device { u64 modifiers[8]; struct { u32 window_channel_class; } caps; };
 struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
-struct drm_plane { int type; };
+struct drm_plane { int type; struct drm_device *dev; };
 struct drm_crtc_state { int unused; };
 struct drm_plane_state { void *crtc; struct drm_framebuffer *fb; unsigned int crtc_w, crtc_h; };
 typedef struct { struct drm_plane_state plane; struct drm_crtc_state crtc; } nv_rs_drm_atomic_state_t;
@@ -65,7 +65,7 @@ static void drm_gem_object_put(struct drm_gem_object *obj) { assert(obj->refs > 
 CASES = r'''
 static void check(unsigned int planes, unsigned int segments, u64 first_len, u64 size,
                   bool imported, int register_error, int scanout_error) {
-    struct drm_device dev = { .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID} };
+    struct drm_device dev = { .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID}, .nv.caps = {0xc97e} };
     struct drm_format_info format = { .num_planes = planes, .hsub = 1, .vsub = 1 };
     struct scatterlist sg = {.len = first_len};
     struct sg_table sgt = {.nents = segments, .sgl = &sg};
@@ -83,7 +83,7 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
     } else {
         assert((intptr_t)fb > 0);
         nv_rs_drm_atomic_state_t state = { .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 64, .crtc_h = 32} };
-        struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY};
+        struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev};
         assert(nv_rs_plane_atomic_check(&plane, &state) == scanout_error);
         plane.type = DRM_PLANE_TYPE_CURSOR;
         assert(nv_rs_plane_atomic_check(&plane, &state) == scanout_error);
@@ -106,14 +106,41 @@ static void check_no_scanout_source(void) {
     struct drm_framebuffer *fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
     assert((intptr_t)fb > 0);
     nv_rs_drm_atomic_state_t state = { .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 64, .crtc_h = 32} };
-    struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY};
+    struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev};
     assert(nv_rs_plane_atomic_check(&plane, &state) == -EINVAL);
     plane.type = DRM_PLANE_TYPE_CURSOR;
     assert(nv_rs_plane_atomic_check(&plane, &state) == 0);
     drm_gem_object_put(fb->obj[0]);
     free(fb);
 }
+/* Before C97E a primary needs a ContextDMA: imports and native buffers without one are refused
+ * at check time, a native buffer with one is accepted; the cursor plane is not affected. */
+static void check_pre_c97e(bool imported, u32 ctxdma, int primary_error) {
+    struct drm_device dev = { .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID}, .nv.caps = {0xc67e} };
+    struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
+    struct scatterlist sg = {.len = 8192};
+    struct sg_table sgt = {.nents = 1, .sgl = &sg};
+    struct nv_rs_kms_memory mem = {ctxdma};
+    struct nv_rs_gem_object native = {.base.size = 8192};
+    struct nv_rs_gem_object buf = {.base.size = 8192, .kind = imported ? NV_RS_GEM_DMABUF : 0, .import_sgt = &sgt,
+                                   .kms_mem = imported ? NULL : &mem};
+    struct drm_file file = { .objects = {&native, &buf} };
+    struct drm_mode_fb_cmd2 cmd = {.width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
+                                   .handles = {2}, .pitches = {256}};
+    struct drm_framebuffer *fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+    assert((intptr_t)fb > 0);
+    nv_rs_drm_atomic_state_t state = { .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 64, .crtc_h = 32} };
+    struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev};
+    assert(nv_rs_plane_atomic_check(&plane, &state) == primary_error);
+    plane.type = DRM_PLANE_TYPE_CURSOR;
+    assert(nv_rs_plane_atomic_check(&plane, &state) == 0);
+    drm_gem_object_put(fb->obj[0]);
+    free(fb);
+}
 int main(void) {
+    check_pre_c97e(true, 0, -EINVAL);
+    check_pre_c97e(false, 0, -EINVAL);
+    check_pre_c97e(false, 0x1234, 0);
     check_no_scanout_source();
     check(1, 2, 4096, 8192, true, 0, -EINVAL);
     check(2, 2, 4096, 8192, true, 0, -EINVAL);
