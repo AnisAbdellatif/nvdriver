@@ -871,15 +871,7 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
         destroyed: Vec::new(),
     };
     let mine = client_for(&mut node.server, &mut objects, &CALLER);
-    for host_cmd in [
-        0x0080_1401,
-        0x0080_1402,
-        0x0080_180d,
-        0x2080_8165,
-        0x2080_183c,
-        0x2080_0195,
-        0x2080_01a3,
-    ] {
+    for host_cmd in GSP_HOST_SIDE_CONTROLS {
         let top = escape_top(&[mine, 0xcaf0_0001, host_cmd, 0, 0, 0, 0, 0]);
         assert!(
             !node.gsp_forward_allowed(&CALLER, 0x2a, &top),

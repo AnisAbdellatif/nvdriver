@@ -24842,7 +24842,7 @@ fn host_side_control_resolves_a_classes_only_device_and_subdevice() {
             .unwrap();
     }
     let mut run = |object: u32, cmd: u32, size: usize| {
-        let mut p = [0u8; 12];
+        let mut p = [0u8; 4096];
         p[0..4].copy_from_slice(&8u32.to_le_bytes());
         let mut top = [0u8; 32];
         top[0..4].copy_from_slice(&client.to_le_bytes());
@@ -24869,7 +24869,33 @@ fn host_side_control_resolves_a_classes_only_device_and_subdevice() {
     };
     let (st, p) = run(dev, 0x0080_180d, 12);
     assert_eq!((st, p[4]), (status::OK.0, 0x19));
-    // the others: only the target lookup is under test
-    assert_ne!(run(dev, 0x0080_1402, 3).0, status::OBJECT_NOT_FOUND.0);
-    assert_ne!(run(sub, 0x2080_8165, 1).0, status::OBJECT_NOT_FOUND.0);
+    // the others: only the target lookup is under test, on every host-side control
+    for cmd in crate::rmapi::server::GSP_HOST_SIDE_CONTROLS {
+        let size = crate::rmapi::server::control_info(cmd).unwrap().param_size as usize;
+        let target = if cmd >> 16 == 0x2080 { sub } else { dev };
+        assert_ne!(
+            run(target, cmd, size).0,
+            status::OBJECT_NOT_FOUND.0,
+            "{cmd:#x}"
+        );
+    }
+}
+
+/// `_nv005860rm`'s Turing+ ChipHal indexes (and the open RM's `bDmaEnforce32BitPointer` set, 580 and 615) all
+/// answer 0x19, so the default chip index the GSP path uses is the same answer for every one of them.
+#[test]
+fn dma_get_caps_is_0x19_for_every_turing_plus_chip_index() {
+    use crate::rmapi::ctrl_ext;
+    for idx in (37..=47)
+        .chain(52..=56)
+        .chain(60..=63)
+        .chain(65..=66)
+        .chain(69..=75)
+    {
+        assert_eq!(ctrl_ext::dma_caps(idx), 0x19, "{idx}");
+    }
+    assert_eq!(
+        ctrl_ext::dma_caps(ctrl_ext::DMA_CAPS_DEFAULT_CHIP_INDEX),
+        0x19
+    );
 }

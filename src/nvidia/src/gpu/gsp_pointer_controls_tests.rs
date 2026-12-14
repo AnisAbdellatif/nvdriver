@@ -172,14 +172,7 @@ fn forward_escape_refuses_a_pointer_control() {
 #[test]
 fn host_side_controls_are_never_forwarded_by_the_session_forwarder() {
     for abi in ABIS {
-        for cmd in [
-            0x0080_1401,
-            0x0080_1402,
-            0x0080_180d,
-            0x2080_8165,
-            0x2080_183c,
-            0x2080_0195,
-        ] {
+        for cmd in crate::rmapi::server::GSP_HOST_SIDE_CONTROLS {
             assert!(
                 !escape_forwards_flat(abi, escape::RM_CONTROL, &control_top(cmd)),
                 "{abi:?} {cmd:#x}"
@@ -191,6 +184,27 @@ fn host_side_controls_are_never_forwarded_by_the_session_forwarder() {
                 &control_top(cmd)
             ));
         }
+    }
+}
+
+/// Under 615 a GSS-legacy host-side command (0x20808165) is GSP-RM's: both forwarder checks agree that it forwards,
+/// and that the other host-side commands stay host-side.
+#[test]
+fn both_forwarder_checks_agree_under_615() {
+    use crate::rmapi::abi::{self, Abi};
+    abi::set_thread_override(Some(Abi::Gmc));
+    let got: std::vec::Vec<(u32, bool)> = crate::rmapi::server::GSP_HOST_SIDE_CONTROLS
+        .iter()
+        .map(|&cmd| {
+            (
+                cmd,
+                escape_forwards_flat(R580, escape::RM_CONTROL, &control_top(cmd)),
+            )
+        })
+        .collect();
+    abi::set_thread_override(None);
+    for (cmd, forwards) in got {
+        assert_eq!(forwards, abi::gss_legacy(Abi::Gmc, cmd), "{cmd:#x}");
     }
 }
 
