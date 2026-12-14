@@ -2786,15 +2786,28 @@ typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 #endif
 #endif
 
+/* KMS exposes virtual connectors only on a device without physical ones, and kms_hw_commit_head
+ * programs no Window there, so only a non-virtual connector means the fb is really scanned out. */
+static bool nv_rs_drm_has_physical_connector(const struct nv_rs_drm_device *nv_dev)
+{
+	u32 ci;
+
+	for (ci = 0; ci < nv_dev->num_connectors; ci++)
+		if (nv_dev->connectors[ci].info.type != NV_RS_KMS_CONN_VIRTUAL)
+			return true;
+	return false;
+}
+
 /* Mirrors what kms_hw_commit_head can program: C97E+ Windows take a surface address (VRAM or
  * one contiguous imported segment), earlier Windows only a ContextDMA, which imports and
  * sysmem pages never get.  Refusing here lets userspace fall back instead of the commit
- * failing after the atomic ioctl reported success. */
+ * failing after the atomic ioctl reported success.  Virtual-only devices program no Window. */
 static bool nv_rs_fb_has_scanout_source(const struct nv_rs_drm_device *nv_dev,
 					const struct nv_rs_drm_fb *nv_fb)
 {
 	const struct nv_rs_gem_object *g = nv_fb->nv_gem;
-	bool by_address = nv_dev && nv_dev->caps.window_channel_class >= 0xc97eU;
+	bool by_address = nv_dev && (nv_dev->caps.window_channel_class >= 0xc97eU ||
+				     !nv_rs_drm_has_physical_connector(nv_dev));
 
 	if (!g)
 		return false;

@@ -2746,6 +2746,27 @@ int main(void) {{
     assert(nv_rs_retained_dsc_cleanups[0].active &&
            nv_rs_retained_dsc_cleanups[0].sink_mask == 0U &&
            nv_rs_retained_dsc_cleanups[0].power_off_mask == 0x4000U);
+
+    /* Case 6: the GPU was removed.  Close only unmaps the CPU view and unlinks the session:
+     * no Core detach, no RM free, no DSC teardown or power-off, no DMA free, nothing retained. */
+    ev_n = 0;
+    dma_free_calls = 0U;
+    pwr_off_calls = 0U;
+    mock_idle_ok = true;
+    mock_teardown_ok = true;
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+    struct nv_rs_kms_device *d6 = make_dev(bar0, &pb);
+    d6->gpu_removed = true;
+    d6->core_pb.os_handle = (void *)0xdead0002ULL;
+    d6->heads[0].hw_active = true;
+    d6->heads[0].hw_dsc_enabled = true;
+    d6->heads[0].hw_dpy_id = 0x2000U;
+    d6->dsc_teardown_sink_mask = 0x0800U;
+    d6->dsc_pending_power_off_mask = 0x0800U;
+    kms_close_device(d6);
+    assert(ev_n == 1U && ev_log[0] == EV_IOUNMAP);
+    assert(d6->disp_bar0 == NULL && list_empty(&d6->closing_link));
+    assert(dma_free_calls == 0U && pwr_off_calls == 0U && !nv_rs_retained_dsc_cleanups[0].active);
     return 0;
 }}
 """

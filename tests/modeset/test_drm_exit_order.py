@@ -231,12 +231,15 @@ REMOVE_HARNESS = r"""
 typedef uint32_t u32;
 #define down_read(x) ((void)0)
 #define up_read(x) ((void)0)
-#define mutex_lock(x) (locked++)
+#define mutex_lock(x) (lock_log[lock_n++] = (x), locked++)
 #define mutex_unlock(x) (locked--)
-#define list_for_each_entry(pos, head, member) for (u32 _i = 0; _i < 3U && ((pos) = &devs[_i], 1); _i++)
+/* Sessions are marked holding nv_rs_kms_open_lock (outer, spans a close) and nv_rs_kms_lock. */
+#define list_for_each_entry(pos, head, member) \
+    for (u32 _i = 0; _i < 3U && ((pos) = &devs[_i], assert(locked == 2), 1); _i++)
 struct nv_rs_kms_device { u32 gpu_id; bool gpu_removed; };
 static struct nv_rs_kms_device devs[3] = {{1, false}, {2, false}, {1, false}};
-static int locked, nv_rs_kms_lock, nv_rs_kms_devices, nv_rs_drm_lifecycle_rwsem, drm_removed;
+static int locked, lock_n, nv_rs_kms_lock, nv_rs_kms_open_lock, nv_rs_kms_devices, nv_rs_drm_lifecycle_rwsem, drm_removed;
+static int *lock_log[4];
 static struct { void (*gpu_remove)(u32); } nv_rs_drm_cbs;
 static bool nv_rs_drm_cbs_set = true;
 static void drm_remove(u32 id) { (void)id; assert(!devs[0].gpu_removed); drm_removed++; }
@@ -245,6 +248,7 @@ int main(void) {
     nv_rs_drm_cbs.gpu_remove = drm_remove;
     nv_rs_ms_cb_remove(1);
     assert(drm_removed == 1 && locked == 0);
+    assert(lock_n == 2 && lock_log[0] == &nv_rs_kms_open_lock && lock_log[1] == &nv_rs_kms_lock);
     assert(devs[0].gpu_removed && !devs[1].gpu_removed && devs[2].gpu_removed);
     return 0;
 }

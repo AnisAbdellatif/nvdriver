@@ -1199,13 +1199,19 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 		nv_rs_drm_cbs.gpu_remove(gpu_id);
 	up_read(&nv_rs_drm_lifecycle_rwsem);
 	/* A session DRM had to leak (scanout not quiesced), or one an NVKMS client still holds,
-	 * keeps the removed GPU's BAR and RM state: a re-probe of the same gpu_id must not get it. */
+	 * keeps the removed GPU's BAR and RM state: a re-probe of the same gpu_id must not get it.
+	 * kms_close_device holds nv_rs_kms_open_lock from unlinking a device to the end of its
+	 * teardown, so taking it here lets a close already off the list finish while the GPU (and
+	 * RM, torn down only after this callback) is still present, and every later close sees the
+	 * flag.  No lock is held by the caller (nv_rs_modeset_unregister_gpu drops its guard). */
+	mutex_lock(&nv_rs_kms_open_lock);
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
 		if (dev->gpu_id == gpu_id)
 			dev->gpu_removed = true;
 	}
 	mutex_unlock(&nv_rs_kms_lock);
+	mutex_unlock(&nv_rs_kms_open_lock);
 }
 
 static void nv_rs_ms_cb_suspend(u32 gpu_id)

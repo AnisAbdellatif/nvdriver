@@ -37,7 +37,10 @@ struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 struct nv_rs_kms_memory { u32 rm_ctxdma_handle; };
 struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct sg_table *import_sgt;
                           struct nv_rs_kms_memory *kms_mem; };
-struct nv_rs_drm_device { u64 modifiers[8]; struct { u32 window_channel_class; } caps; };
+#define NV_RS_KMS_CONN_HDMI 2
+#define NV_RS_KMS_CONN_VIRTUAL 6
+struct nv_rs_drm_device { u64 modifiers[8]; struct { u32 window_channel_class; } caps; u32 num_connectors;
+                          struct { struct { u32 type; } info; } connectors[2]; };
 struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
 struct drm_plane { int type; struct drm_device *dev; };
@@ -114,9 +117,11 @@ static void check_no_scanout_source(void) {
     free(fb);
 }
 /* Before C97E a primary needs a ContextDMA: imports and native buffers without one are refused
- * at check time, a native buffer with one is accepted; the cursor plane is not affected. */
-static void check_pre_c97e(bool imported, u32 ctxdma, int primary_error) {
-    struct drm_device dev = { .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID}, .nv.caps = {0xc67e} };
+ * at check time, a native buffer with one is accepted; the cursor plane is not affected.  A
+ * device with only virtual connectors (no Window class, KMS programs no Window) accepts both. */
+static void check_pre_c97e(u32 window_class, u32 conn_type, bool imported, u32 ctxdma, int primary_error) {
+    struct drm_device dev = { .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID}, .nv.caps = {window_class},
+                              .nv.num_connectors = 1, .nv.connectors = {{{conn_type}}} };
     struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
     struct scatterlist sg = {.len = 8192};
     struct sg_table sgt = {.nents = 1, .sgl = &sg};
@@ -138,9 +143,12 @@ static void check_pre_c97e(bool imported, u32 ctxdma, int primary_error) {
     free(fb);
 }
 int main(void) {
-    check_pre_c97e(true, 0, -EINVAL);
-    check_pre_c97e(false, 0, -EINVAL);
-    check_pre_c97e(false, 0x1234, 0);
+    check_pre_c97e(0xc67e, NV_RS_KMS_CONN_HDMI, true, 0, -EINVAL);
+    check_pre_c97e(0xc67e, NV_RS_KMS_CONN_HDMI, false, 0, -EINVAL);
+    check_pre_c97e(0xc67e, NV_RS_KMS_CONN_HDMI, false, 0x1234, 0);
+    check_pre_c97e(0, NV_RS_KMS_CONN_VIRTUAL, true, 0, 0);
+    check_pre_c97e(0, NV_RS_KMS_CONN_VIRTUAL, false, 0, 0);
+    check_pre_c97e(0xc67e, NV_RS_KMS_CONN_VIRTUAL, true, 0, 0);
     check_no_scanout_source();
     check(1, 2, 4096, 8192, true, 0, -EINVAL);
     check(2, 2, 4096, 8192, true, 0, -EINVAL);
@@ -163,6 +171,7 @@ class ImportedFramebufferTest(unittest.TestCase):
         source = DRIVER.read_text()
         callbacks = [definition(source, "struct nv_rs_drm_fb {", "\n};"),
                      definition(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
+                     definition(source, "static bool nv_rs_drm_has_physical_connector(", "\n}"),
                      definition(source, "static bool nv_rs_fb_has_scanout_source(", "\n}"),
                      definition(source, "static int nv_rs_plane_atomic_check(", "\n}")]
         with tempfile.TemporaryDirectory() as directory:
