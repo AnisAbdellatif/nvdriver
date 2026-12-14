@@ -917,6 +917,7 @@ struct nv_rs_kms_device {
 	/* Stock-layout identity LUT surface (base ILUT + output OLUT) in VRAM.  The token is kept
 	 * from the RM registration on, and freed only once the client free is confirmed. */
 	u64 identity_lut_vram_token;
+	u64 identity_lut_vram_offset;
 	bool identity_lut_ready;
 	u32 num_heads;
 	u32 boot_display_mask;
@@ -1303,8 +1304,27 @@ static void nv_rs_ms_cb_suspend(u32 gpu_id)
 	up_read(&nv_rs_drm_lifecycle_rwsem);
 }
 
+static int kms_upload_identity_lut(u32 gpu_id, u64 vram_offset);
+
 static void nv_rs_ms_cb_resume(u32 gpu_id)
 {
+	struct nv_rs_kms_device *dev;
+
+	/* Stock nvResumeDevEvo -> nvInvalidateDefaultLut refills the default LUT: VRAM contents
+	 * are not assumed to survive suspend.  Done before DRM resumes so no flip reads it stale.
+	 * Under nv_rs_kms_lock a published device with refcount > 0 cannot be closed. */
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+		if (dev->gpu_id != gpu_id || dev->refcount == 0U || !dev->identity_lut_ready)
+			continue;
+		if (kms_upload_identity_lut(gpu_id, dev->identity_lut_vram_offset) != 0) {
+			/* Later flips fall back to the BYPASS/no-OLUT path. */
+			dev->identity_lut_ready = false;
+			pr_warn("nvidia_rs_modeset: default LUT refill on resume failed, gpu_id=%u\n",
+				gpu_id);
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_resume)
 		nv_rs_drm_cbs.gpu_resume(gpu_id);
@@ -1462,16 +1482,41 @@ static void nvdisp_fill_identity_lut(u16 *lut)
 	}
 }
 
-/* Allocates the default LUT surface like stock AllocLutSurfaceEvoInVidmem (VRAM, ISO, 4 KiB
- * aligned), fills it, and binds its ContextDMA to the Core and every Window channel.  From the
- * RM registration on, the VRAM stays owned by the device and is freed with the client
- * (kms_close_device), so no failure arm frees memory an RM object may still describe. */
-static void kms_alloc_identity_lut(struct nv_rs_kms_device *dev, u32 h_client, u32 head_count)
+/* Writes the default LUT contents into the surface at vram_offset through BAR1. */
+static int kms_upload_identity_lut(u32 gpu_id, u64 vram_offset)
 {
-	struct nv_rs_modeset_vram_alloc va;
 	u64 bar1 = 0;
 	void __iomem *map;
 	u16 *tmp;
+
+	if (nv_rs_modeset_vram_bar1_info(gpu_id, vram_offset, NVDISP_LUT_BYTES, &bar1) != 0 ||
+	    bar1 == 0ULL)
+		return -EIO;
+	tmp = kmalloc(NVDISP_LUT_BYTES, GFP_KERNEL);
+	if (!tmp)
+		return -ENOMEM;
+	map = ioremap_wc(bar1, NVDISP_LUT_BYTES);
+	if (!map) {
+		kfree(tmp);
+		return -ENOMEM;
+	}
+	nvdisp_fill_identity_lut(tmp);
+	memcpy_toio(map, tmp, NVDISP_LUT_BYTES);
+	wmb();
+	iounmap(map);
+	kfree(tmp);
+	return 0;
+}
+
+/* Allocates the default LUT surface in VRAM, 4 KiB aligned, with stock's size and layout
+ * (AllocLutSurfaceEvoInVidmem; this driver's allocator does not pass stock's ISO/IMAGE
+ * attributes and has no sysmem fallback), fills it, and binds its ContextDMA to the Core and
+ * every Window channel.  From the RM registration on, the VRAM stays owned by the device and is
+ * freed with the client (kms_close_device), so no failure arm frees memory an RM object may
+ * still describe. */
+static void kms_alloc_identity_lut(struct nv_rs_kms_device *dev, u32 h_client, u32 head_count)
+{
+	struct nv_rs_modeset_vram_alloc va;
 	u32 h;
 
 	if (dev->caps.core_channel_class < 0xc57dU || nvdisp_core_is_c9_plus(dev))
@@ -1479,28 +1524,14 @@ static void kms_alloc_identity_lut(struct nv_rs_kms_device *dev, u32 h_client, u
 	memset(&va, 0, sizeof(va));
 	if (nv_rs_modeset_vram_alloc(dev->gpu_id, NVDISP_LUT_BYTES, 4096ULL, 1U, &va) != 0)
 		return;
-	if (va.size < NVDISP_LUT_BYTES ||
-	    nv_rs_modeset_vram_bar1_info(dev->gpu_id, va.vram_offset, va.size, &bar1) != 0 ||
-	    bar1 == 0ULL)
+	if (va.size < NVDISP_LUT_BYTES || kms_upload_identity_lut(dev->gpu_id, va.vram_offset) != 0)
 		goto free_vram;
-	tmp = kmalloc(NVDISP_LUT_BYTES, GFP_KERNEL);
-	if (!tmp)
-		goto free_vram;
-	map = ioremap_wc(bar1, NVDISP_LUT_BYTES);
-	if (!map) {
-		kfree(tmp);
-		goto free_vram;
-	}
-	nvdisp_fill_identity_lut(tmp);
-	memcpy_toio(map, tmp, NVDISP_LUT_BYTES);
-	wmb();
-	iounmap(map);
-	kfree(tmp);
 	if (nv_rs_modeset_gsp_register_mem(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
 					   NV_KMS_H_LUT_MEM, 0x0040U, va.vram_offset,
 					   va.size, 0, 0) != 0)
 		goto free_vram;
 	dev->identity_lut_vram_token = va.token;
+	dev->identity_lut_vram_offset = va.vram_offset;
 	if (nv_rs_modeset_gsp_alloc_ctxdma(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
 					   NV_KMS_H_SUBDEVICE, NV_KMS_H_LUT_CTX,
 					   NV_KMS_H_LUT_MEM, 0, 0, va.size - 1) != 0 ||
