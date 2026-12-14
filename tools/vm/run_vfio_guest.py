@@ -1670,6 +1670,11 @@ def main() -> int:
     if args.self_check:
         return run_self_check()
     bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
+    if args.acpi_pr3 and len(bdfs) > 1:
+        ap.error("--acpi-pr3 supports a single --bdf (the SSDT powers only the first root port)")
+    # Fail before ensure_all_vfio_bound() unbinds anything from the host.
+    if args.stock_kmods_dir and resolve_host_kmod(Path(args.stock_kmods_dir), "nvidia.ko") is None:
+        ap.error(f"--stock-kmods-dir {args.stock_kmods_dir} does not contain nvidia.ko (or .ko.zst/.xz/.gz)")
 
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
     if taint & 128:
