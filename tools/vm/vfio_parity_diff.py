@@ -243,7 +243,7 @@ def diff_nested(
     elif isinstance(stock, list) and isinstance(rust, list):
         if len(stock) != len(rust):
             strict.append({"field": f"{prefix}.length", "stock": len(stock), "rust": len(rust)})
-        for idx, (s_item, r_item) in enumerate(zip(stock, rust, strict=True)):
+        for idx, (s_item, r_item) in enumerate(zip(stock, rust, strict=False)):  # length mismatch already recorded above
             s_sub, v_sub = diff_nested(s_item, r_item, prefix=f"{prefix}[{idx}]", volatile_fields=volatile)
             strict.extend(s_sub)
             vol_deltas.extend(v_sub)
@@ -497,6 +497,9 @@ def main(argv: list[str] | None = None) -> int:
         tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
         out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        inputs = {p.resolve() for p in (Path(args.stock_report), Path(args.rust_report), s_log_path, r_log_path)}
+        if out_path.resolve() in inputs:
+            ap.error(f"-o {out_path} would overwrite an input report/log")
     else:
         # An explicit override that does not exist must not silently fall back to a default baseline.
         if args.romfile and not Path(args.romfile).is_file():
@@ -508,10 +511,10 @@ def main(argv: list[str] | None = None) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         workload_cmd = args.cmd or resolve_default_workload_cmd()
         probe_cmd = build_guest_probe_command(workload_cmd)
-        s_rep_path = ROOT / f"reports/vfio-guest-{tag}-stock.json"
-        s_log_path = ROOT / f"reports/vfio-guest-{tag}-stock.log"
-        r_rep_path = ROOT / f"reports/vfio-guest-{tag}-rust.json"
-        r_log_path = ROOT / f"reports/vfio-guest-{tag}-rust.log"
+        s_rep_path = ROOT / f"reports/vfio-parity-run-{tag}-stock.json"
+        s_log_path = ROOT / f"reports/vfio-parity-run-{tag}-stock.log"
+        r_rep_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.json"
+        r_log_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.log"
         s_rep, s_log = run_vfio_arm(
             "stock",
             bdfs,

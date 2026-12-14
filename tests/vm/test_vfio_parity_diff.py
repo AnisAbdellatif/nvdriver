@@ -222,6 +222,21 @@ class VfioParityDiffTests(unittest.TestCase):
                     vdiff.main([flag, str(Path(td) / "gone")])
                 arm.assert_not_called()
 
+    def test_diff_nested_unequal_lists_do_not_crash(self) -> None:
+        strict, _ = vdiff.diff_nested({"a": [1, 2, 3]}, {"a": [1, 2]})
+        self.assertIn("a.length", [d["field"] for d in strict])
+
+    def test_compare_only_refuses_output_aliasing_input(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            log = p / "r.log"
+            log.write_text("x")
+            rep = p / "r.json"
+            rep.write_text(json.dumps({"passed": True, "log": str(log)}))
+            with self.assertRaises(SystemExit):
+                vdiff.main(["--compare-only", "--stock-report", str(rep), "--rust-report", str(rep), "-o", str(rep)])
+            self.assertIn("passed", rep.read_text())
+
     def test_run_vfio_arm_ignores_stale_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rep = Path(td) / "r.json"
