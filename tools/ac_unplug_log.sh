@@ -10,6 +10,10 @@ set -u
 DUR=90 INT=0.5
 while getopts d:i: o; do case $o in d) DUR=$OPTARG;; i) INT=$OPTARG;; *) exit 2;; esac; done
 shift $((OPTIND - 1)); [ "${1:-}" = -- ] && shift
+case $DUR in ''|*[!0-9]*) echo "-d needs integer seconds"; exit 2;; esac
+case $INT in ''|*[!0-9.]*|*.*.*|.) echo "-i needs a positive number"; exit 2;; esac
+# nvidia-smi numbers GPUs in PCI order; make CUDA (the load) agree.
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
 cd "$(dirname "$0")/.." || exit 1
 # Health gate from AGENTS.md section 2: nothing opens /dev/nvidia* on a sick driver.
@@ -28,6 +32,7 @@ OUT=reports/ac-unplug-stock/$(date +%Y%m%d-%H%M%S); mkdir -p "$OUT"
 B() { timeout 10 "$@"; }
 GPU_IDX=${CUDA_VISIBLE_DEVICES:-0}
 GPU_IDX=${GPU_IDX%%,*}
+case $GPU_IDX in ''|*[!0-9]*) echo "CUDA_VISIBLE_DEVICES must start with a numeric index"; exit 2;; esac
 {
   date -Is; uname -r; cat /proc/sys/kernel/tainted; cat /proc/driver/nvidia/version
   cat /sys/class/dmi/id/{sys_vendor,product_name,bios_version} 2>/dev/null
@@ -75,6 +80,9 @@ while [ "$(date +%s)" -lt "$END" ]; do
       sync; exit 1
     fi
   fi
+  # health gate again: the unplug itself may oops the stock driver
+  taint=$(cat /proc/sys/kernel/tainted) && [ $((taint & 128)) -eq 0 ] || { echo "kernel oops taint or unreadable: stop" >&2; sync; exit 1; }
+  if ps -eo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then echo "D-state nvidia task: stop" >&2; sync; exit 1; fi
   ts=$(date +%s.%N)
   ac=$(cat "$AC/online"); st=$(cat "$BAT/status")
   uw=$(( $(cat "$BAT/power_now" 2>/dev/null || echo 0) / 1000000 ))
@@ -82,7 +90,7 @@ while [ "$(date +%s)" -lt "$END" ]; do
     echo "nvidia-smi sample query failed: $raw" >&2
     sync; exit 1
   fi
-  g=$(printf '%s\n' "$raw" | head -1 | tr -d ' ')
+  g=$(printf '%s\n' "$raw" | head -1 | sed 's/, /,/g')
   echo "$ts,$ac,$st,$uw,$g" >> "$OUT/samples.csv"
   [ "$ac" != "$prev" ] && { echo "AC $prev -> $ac at $(date +%T.%N)" | tee -a "$OUT/events.txt"; prev=$ac; }
   sync "$OUT/samples.csv" 2>/dev/null || sync

@@ -23,10 +23,10 @@ for stat_path in glob.glob("/proc/[0-9]*/stat"):
     except OSError:
         pass
 
-# shortcut: sm_50 PTX is JIT-compiled for every later arch (only fma/mad/cvt used); raise if a newer instruction is added.
+# shortcut: sm_75 PTX (oldest arch CUDA 13 supports) is JIT-compiled for every later arch (only fma/mad/cvt used); raise if a newer instruction is added.
 PTX = b"""
 .version 8.0
-.target sm_50
+.target sm_75
 .address_size 64
 .visible .entry spin(.param .u64 out, .param .u32 iters)
 {
