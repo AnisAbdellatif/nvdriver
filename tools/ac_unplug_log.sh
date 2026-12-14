@@ -5,21 +5,29 @@
 # usage: bash tools/ac_unplug_log.sh [-d SECONDS] [-i INTERVAL] [-- LOAD_CMD ARGS...]
 #   e.g. bash tools/ac_unplug_log.sh -d 120 -- python3 tools/gpu_load.py 110
 # Start it on AC, wait for "UNPLUG NOW", pull the adapter, wait for the end, replug.
-# Output: reports/ac-unplug-stock/<timestamp>/ (synced to disk every sample, survives a power-off).
+# Output: reports/ac-unplug-stock/<timestamp>.XXXXXX/ (synced to disk every sample, survives a power-off).
 set -u
 DUR=90 INT=0.5
 while getopts d:i: o; do case $o in d) DUR=$OPTARG;; i) INT=$OPTARG;; *) exit 2;; esac; done
 shift $((OPTIND - 1)); [ "${1:-}" = -- ] && shift
+# decimal only (a leading 0 would be read as octal by bash arithmetic), 1..86400 s
 case $DUR in ''|*[!0-9]*) echo "-d needs integer seconds"; exit 2;; esac
+DUR=$((10#$DUR))
+[ "$DUR" -ge 1 ] && [ "$DUR" -le 86400 ] || { echo "-d must be 1..86400"; exit 2; }
 case $INT in ''|*[!0-9.]*|*.*.*|.) echo "-i needs a positive number"; exit 2;; esac
+awk -v i="$INT" 'BEGIN { exit !(i >= 0.1 && i <= 3600) }' || { echo "-i must be 0.1..3600"; exit 2; }
 # nvidia-smi numbers GPUs in PCI order; make CUDA (the load) agree.
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
 cd "$(dirname "$0")/.." || exit 1
-# Health gate from AGENTS.md section 2: nothing opens /dev/nvidia* on a sick driver.
-taint=$(cat /proc/sys/kernel/tainted 2>/dev/null) || { echo "failed to read /proc/sys/kernel/tainted: stop"; exit 1; }
-if [ $((taint & 128)) -ne 0 ]; then echo "kernel oops taint ($taint): stop"; exit 1; fi
-if ps -eo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then echo "D-state nvidia task: stop"; exit 1; fi
+# Health gate from AGENTS.md section 2: nothing opens /dev/nvidia* on a sick driver. Called before every GPU access.
+health_gate() {
+  local taint
+  taint=$(cat /proc/sys/kernel/tainted 2>/dev/null) || { echo "failed to read /proc/sys/kernel/tainted: stop" >&2; return 1; }
+  if [ $((taint & 128)) -ne 0 ]; then echo "kernel oops taint ($taint): stop" >&2; return 1; fi
+  if ps -eo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then echo "D-state nvidia task: stop" >&2; return 1; fi
+}
+health_gate || exit 1
 command -v nvidia-smi >/dev/null || { echo "no nvidia-smi"; exit 1; }
 lsmod | grep -q '^nvidia ' || { echo "stock nvidia not loaded; this logs the stock baseline only"; exit 1; }
 
@@ -28,15 +36,18 @@ AC=$(ls -d $PS/A* 2>/dev/null | head -1); BAT=$(ls -d $PS/BAT* 2>/dev/null | hea
 [ -n "$AC" ] && [ -n "$BAT" ] || { echo "no AC/battery supply found"; exit 1; }
 [ "$(cat "$AC/online")" = 1 ] || { echo "start on AC"; exit 1; }
 
-OUT=reports/ac-unplug-stock/$(date +%Y%m%d-%H%M%S); mkdir -p "$OUT"
-B() { timeout 10 "$@"; }
+# unique per run: two runs in the same second must not share (and truncate) a directory
+mkdir -p reports/ac-unplug-stock || exit 1
+OUT=$(mktemp -d "reports/ac-unplug-stock/$(date +%Y%m%d-%H%M%S).XXXXXX") || { echo "cannot create output dir"; exit 1; }
+# -k: escalate to KILL, a TERM-ignoring nvidia-smi must not stall the failure handlers
+B() { timeout -k 2 10 "$@"; }
 GPU_IDX=${CUDA_VISIBLE_DEVICES:-0}
 GPU_IDX=${GPU_IDX%%,*}
 case $GPU_IDX in ''|*[!0-9]*) echo "CUDA_VISIBLE_DEVICES must start with a numeric index"; exit 2;; esac
 {
   date -Is; uname -r; cat /proc/sys/kernel/tainted; cat /proc/driver/nvidia/version
   cat /sys/class/dmi/id/{sys_vendor,product_name,bios_version} 2>/dev/null
-} > "$OUT/before.txt" 2>&1
+} > "$OUT/before.txt" 2>&1 || { echo "cannot write $OUT/before.txt" >&2; exit 1; }
 if ! B nvidia-smi -i "$GPU_IDX" -q -d POWER,CLOCK,PERFORMANCE >> "$OUT/before.txt" 2>&1; then
   echo "baseline nvidia-smi query failed" >&2
   sync; exit 1
@@ -45,15 +56,23 @@ sync
 
 PIDS=()
 LOAD_PID=""
+# TERM, short grace, then KILL, then reap: a workload ignoring TERM must not hang cleanup
+stop_group() {
+  local pid=$1 i
+  kill -TERM -- -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || return 0
+  for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+  if kill -0 "$pid" 2>/dev/null; then kill -KILL -- -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; fi
+  wait "$pid" 2>/dev/null || true
+}
 cleanup() {
-  if [ -n "$LOAD_PID" ]; then
-    kill -- -"$LOAD_PID" 2>/dev/null || kill "$LOAD_PID" 2>/dev/null || true
-    wait "$LOAD_PID" 2>/dev/null || true
-  fi
-  if [ ${#PIDS[@]} -gt 0 ]; then
-    kill "${PIDS[@]}" 2>/dev/null || true
-    wait "${PIDS[@]}" 2>/dev/null || true
-  fi
+  local p
+  if [ -n "$LOAD_PID" ]; then stop_group "$LOAD_PID"; LOAD_PID=""; fi
+  for p in "${PIDS[@]}"; do
+    kill -TERM "$p" 2>/dev/null || continue
+    sleep 0.1
+    kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null
+    wait "$p" 2>/dev/null || true
+  done
 }
 trap cleanup EXIT
 
@@ -67,16 +86,16 @@ helpers_alive() {
 sleep 1
 helpers_alive || { echo "a logger helper (acpi_listen/udevadm/journalctl) exited at start; see $OUT/*.log" >&2; sync; exit 1; }
 if [ $# -gt 0 ]; then
+  health_gate || { sync; exit 1; }  # the baseline and the delay above come first; re-check before the workload opens the GPU
   setsid "$@" > "$OUT/load.log" 2>&1 &
   LOAD_PID=$!
   echo "load pid $LOAD_PID: $*"
 fi
 
 Q=timestamp,power.draw,power.limit,power.max_limit,clocks.sm,clocks.mem,pstate,temperature.gpu,utilization.gpu,clocks_throttle_reasons.active
-echo "t_epoch,ac,bat_status,bat_w,$Q" > "$OUT/samples.csv"
+echo "t_epoch,ac,bat_status,bat_w,$Q" > "$OUT/samples.csv" || { echo "cannot write samples.csv" >&2; exit 1; }
 echo "logging to $OUT for ${DUR}s -- UNPLUG NOW (after the load ramps up), replug at the end"
-END=$(( $(date +%s) + DUR )); prev=1
-while [ "$(date +%s)" -lt "$END" ]; do
+check_load() {
   if [ -n "$LOAD_PID" ] && ! kill -0 "$LOAD_PID" 2>/dev/null; then
     wait "$LOAD_PID"
     load_rc=$?
@@ -86,12 +105,15 @@ while [ "$(date +%s)" -lt "$END" ]; do
       sync; exit 1
     fi
   fi
+}
+END=$(( $(date +%s) + DUR )); prev=1
+while [ "$(date +%s)" -lt "$END" ]; do
+  check_load
   # health gate again: the unplug itself may oops the stock driver
-  taint=$(cat /proc/sys/kernel/tainted) && [ $((taint & 128)) -eq 0 ] || { echo "kernel oops taint or unreadable: stop" >&2; sync; exit 1; }
-  if ps -eo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then echo "D-state nvidia task: stop" >&2; sync; exit 1; fi
+  health_gate || { sync; exit 1; }
+  helpers_alive || { echo "a logger helper exited mid-run; capture incomplete" >&2; sync; exit 1; }
   ts=$(date +%s.%N)
   ac=$(cat "$AC/online"); st=$(cat "$BAT/status")
-  helpers_alive || { echo "a logger helper exited mid-run; capture incomplete" >&2; sync; exit 1; }
   # watts with 3 decimals; NA when the battery exposes neither power_now nor current_now*voltage_now
   uw=$(awk -v d="$BAT" 'function rd(f,  v){ if ((getline v < (d "/" f)) <= 0) return ""; return v }
     BEGIN { p = rd("power_now"); if (p == "") { i = rd("current_now"); v = rd("voltage_now"); if (i != "" && v != "") p = i * v / 1000000 }
@@ -101,19 +123,15 @@ while [ "$(date +%s)" -lt "$END" ]; do
     sync; exit 1
   fi
   g=$(printf '%s\n' "$raw" | head -1 | sed 's/, /,/g')
-  echo "$ts,$ac,$st,$uw,$g" >> "$OUT/samples.csv"
-  [ "$ac" != "$prev" ] && { echo "AC $prev -> $ac at $(date +%T.%N)" | tee -a "$OUT/events.txt"; prev=$ac; }
+  echo "$ts,$ac,$st,$uw,$g" >> "$OUT/samples.csv" || { echo "cannot append to samples.csv" >&2; exit 1; }
+  if [ "$ac" != "$prev" ]; then
+    echo "AC $prev -> $ac at $(date +%T.%N)" | tee -a "$OUT/events.txt" || { echo "cannot write events.txt" >&2; exit 1; }
+    prev=$ac
+  fi
   sync "$OUT/samples.csv" 2>/dev/null || sync
   sleep "$INT"
 done
-if [ -n "$LOAD_PID" ] && ! kill -0 "$LOAD_PID" 2>/dev/null; then
-  wait "$LOAD_PID"
-  load_rc=$?
-  LOAD_PID=""
-  if [ "$load_rc" -ne 0 ]; then
-    echo "load exited with status $load_rc" >&2
-    sync; exit 1
-  fi
-fi
-{ date -Is; B nvidia-smi -i "$GPU_IDX" -q -d POWER,CLOCK,PERFORMANCE; } > "$OUT/after.txt" 2>&1 || true
+check_load
+health_gate || { sync; exit 1; }
+{ date -Is; B nvidia-smi -i "$GPU_IDX" -q -d POWER,CLOCK,PERFORMANCE; } > "$OUT/after.txt" 2>&1 || echo "warning: final nvidia-smi report incomplete (see $OUT/after.txt)" >&2
 sync; echo "done: $OUT"

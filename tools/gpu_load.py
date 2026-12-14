@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Pure-FMA CUDA load via libcuda + JIT'd PTX (no nvcc/torch needed). usage: gpu_load.py SECONDS"""
-import ctypes as C, glob, os, sys, time
+import ctypes as C, glob, math, os, sys, time
 
 try:
     DURATION = float(sys.argv[1])
 except (IndexError, ValueError):
     sys.exit("usage: gpu_load.py SECONDS")
+if not math.isfinite(DURATION) or DURATION <= 0:  # nan/inf/zero/negative would run no load or never stop
+    sys.exit("SECONDS must be a finite number > 0")
 
 # Health gate from AGENTS.md section 2: never open /dev/nvidia* on a sick driver.
 try:
@@ -60,8 +62,8 @@ ck(cu.cuModuleGetFunction(C.byref(fn), mod, b"spin"), "cuModuleGetFunction")
 ck(cu.cuMemAlloc_v2(C.byref(buf), BLOCKS * THREADS * 4), "cuMemAlloc")
 iters = C.c_uint32(200000)
 args = (C.c_void_p * 2)(C.cast(C.pointer(buf), C.c_void_p), C.cast(C.pointer(iters), C.c_void_p))
-end = time.time() + DURATION; n = 0
-while time.time() < end:
+end = time.monotonic() + DURATION; n = 0
+while time.monotonic() < end:
     ck(cu.cuLaunchKernel(fn, BLOCKS, 1, 1, THREADS, 1, 1, 0, None, args, None), "launch")
     ck(cu.cuCtxSynchronize(), "sync"); n += 1
 print(f"done: {n} launches")
