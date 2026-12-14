@@ -737,6 +737,10 @@ pub struct ModesetRegistry {
     open_refs: [u32; NV_MAX_GPUS],
     count: usize,
     callbacks: Option<NvModesetCallbacks>,
+    /// `(gpu_id, opens)` still held on an unregistered GPU. Stock `nv_pci_remove` waits for the
+    /// usage count to drain; removal here does not, so those late closes are consumed here and
+    /// never reach a replacement GPU registered under the same id.
+    stale: [(u32, u32); NV_MAX_GPUS],
 }
 
 impl ModesetRegistry {
@@ -746,6 +750,7 @@ impl ModesetRegistry {
             open_refs: [0; NV_MAX_GPUS],
             count: 0,
             callbacks: None,
+            stale: [(0, 0); NV_MAX_GPUS],
         }
     }
 
@@ -773,6 +778,7 @@ impl ModesetRegistry {
         let mut i = 0;
         while i < self.count {
             if self.gpus[i].gpu_id == gpu_id {
+                self.add_stale(gpu_id, self.open_refs[i]);
                 let last = self.count - 1;
                 self.gpus[i] = self.gpus[last];
                 self.open_refs[i] = self.open_refs[last];
@@ -824,7 +830,16 @@ impl ModesetRegistry {
         Err(-19) // -ENODEV
     }
 
+    /// `Err(-ENODEV)` for a close of an open taken before the GPU was unregistered: the caller
+    /// must not release anything on the (possibly replacement) GPU now holding `gpu_id`.
     pub fn close_gpu(&mut self, gpu_id: u32) -> Result<u32, i32> {
+        if let Some(s) = self.stale.iter_mut().find(|s| s.0 == gpu_id && s.1 != 0) {
+            s.1 -= 1;
+            if s.1 == 0 {
+                s.0 = 0;
+            }
+            return Err(-19);
+        }
         let mut i = 0;
         while i < self.count {
             if self.gpus[i].gpu_id == gpu_id {
@@ -834,6 +849,19 @@ impl ModesetRegistry {
             i += 1;
         }
         Err(-19) // -ENODEV
+    }
+
+    fn add_stale(&mut self, gpu_id: u32, opens: u32) {
+        if opens == 0 {
+            return;
+        }
+        if let Some(s) = self.stale.iter_mut().find(|s| s.0 == gpu_id && s.1 != 0) {
+            s.1 = s.1.saturating_add(opens);
+        } else if let Some(s) = self.stale.iter_mut().find(|s| s.1 == 0) {
+            *s = (gpu_id, opens);
+        }
+        // shortcut: with every slot taken the late closes fall through to the live entry (the
+        // pre-fix behaviour); NV_MAX_GPUS slots only fill with that many removed-while-open GPUs.
     }
 
     pub fn set_callbacks(&mut self, cb: Option<NvModesetCallbacks>) -> i32 {
@@ -1032,6 +1060,14 @@ mod tests {
         assert_eq!(reg.open_gpus(&mut opens), 1);
         assert_eq!(opens[0], 0x0000_b300);
         assert_eq!(reg.close_gpu(0x0000_b300), Ok(1));
+        // removed while one open remains; a replacement at the same id is opened once: the late
+        // close of the old open must not drop the replacement's reference
+        assert!(reg.unregister_gpu(0x0000_b300));
+        assert!(reg.register_gpu(gpu));
+        assert_eq!(reg.open_gpu(0x0000_b300), Ok(1));
+        assert_eq!(reg.close_gpu(0x0000_b300), Err(-19));
+        assert_eq!(reg.open_gpus(&mut opens), 1);
+        assert_eq!(reg.close_gpu(0x0000_b300), Ok(0));
         assert_eq!(reg.open_gpu(0xdead_beef), Err(-19));
         assert_eq!(reg.set_callbacks(None), -22);
         assert_eq!(reg.set_callbacks(Some(NvModesetCallbacks::default())), 0);
