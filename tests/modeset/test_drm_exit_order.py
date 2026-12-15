@@ -779,30 +779,31 @@ TEARDOWN_COMMIT_HARNESS = r"""
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
-#define READ_ONCE(x) (x)
 #define ENODEV 19
-struct task_struct { int id; };
-static struct task_struct me, other, *current = &me;
+struct drm_framebuffer { int unused; };
+struct drm_plane { int unused; };
+struct drm_plane_state { struct drm_framebuffer *fb; };
 struct drm_device { bool unplugged; int entered; };
-typedef struct { int unused; } nv_rs_drm_atomic_state_t;
-struct nv_rs_drm_device { struct drm_device ddev; struct task_struct *shutdown_task; };
-static struct nv_rs_drm_device nvd;
-#define to_nv_drm_dev(d) (&nvd)
+typedef struct { int n; struct drm_plane *p[2]; struct drm_plane_state *s[2]; } nv_rs_drm_atomic_state_t;
+#define for_each_new_plane_in_state(st, plane, ps, i) \
+    for ((i) = 0; (i) < (st)->n && ((plane) = (st)->p[i], (void)(plane), (ps) = (st)->s[i], 1); (i)++)
 static int commits;
 static bool drm_dev_enter(struct drm_device *d, int *idx) { *idx = 0; if (d->unplugged) return false; d->entered++; return true; }
-static void drm_dev_exit(int idx) { (void)idx; nvd.ddev.entered--; }
+static void drm_dev_exit(int idx) { (void)idx; }
 static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb)
-{ (void)s; (void)nb; assert(d->entered == 1 || nvd.shutdown_task == current); commits++; return 0; }
+{ (void)d; (void)s; (void)nb; commits++; return 0; }
 %s
 int main(void) {
-    nv_rs_drm_atomic_state_t st;
-    assert(nv_rs_atomic_commit(&nvd.ddev, &st, false) == 0 && commits == 1 && nvd.ddev.entered == 0);
-    nvd.ddev.unplugged = true;
-    assert(nv_rs_atomic_commit(&nvd.ddev, &st, true) == -ENODEV && commits == 1);
-    nvd.shutdown_task = &other;
-    assert(nv_rs_atomic_commit(&nvd.ddev, &st, false) == -ENODEV && commits == 1);
-    nvd.shutdown_task = &me;
-    assert(nv_rs_atomic_commit(&nvd.ddev, &st, false) == 0 && commits == 2);
+    struct drm_device d = { 0 };
+    struct drm_framebuffer fb;
+    struct drm_plane p0, p1;
+    struct drm_plane_state off = { NULL }, on = { &fb };
+    nv_rs_drm_atomic_state_t attach = { 2, { &p0, &p1 }, { &off, &on } }, detach = { 2, { &p0, &p1 }, { &off, &off } };
+    assert(nv_rs_atomic_commit(&d, &attach, false) == 0 && commits == 1 && d.entered == 1);
+    d.unplugged = true;
+    /* Post-unplug: attaching an fb is refused; disable-only commits (shutdown, rmfb, fd close) pass. */
+    assert(nv_rs_atomic_commit(&d, &attach, true) == -ENODEV && commits == 1);
+    assert(nv_rs_atomic_commit(&d, &detach, false) == 0 && commits == 2);
     return 0;
 }
 """
@@ -848,7 +849,7 @@ int main(void) {
 
 
 class DrmTeardownBlocksLateCommits(unittest.TestCase):
-    """No commit may swap plane state after the leaked-device revoker walk (CodeRabbit EJ8Hr)."""
+    """No commit may attach a framebuffer after the leaked-device revoker walk (CodeRabbit EJ8Hr)."""
 
     def _run(self, harness, body):
         import subprocess
@@ -859,31 +860,20 @@ class DrmTeardownBlocksLateCommits(unittest.TestCase):
                            input=harness.replace("%s", body), text=True, check=True)
             subprocess.run([str(exe)], check=True)
 
-    def test_commit_wrapper_refuses_after_unplug_except_teardown_shutdown(self):
+    def test_commit_wrapper_refuses_fb_attach_after_unplug(self):
         self._run(TEARDOWN_COMMIT_HARNESS, func(SRC.read_text(), "nv_rs_atomic_commit"))
 
-    def test_wired_and_every_post_unplug_shutdown_is_marked(self):
+    def test_wired_and_walk_locked(self):
         drm = SRC.read_text()
         self.assertIn(".atomic_commit = nv_rs_atomic_commit,", drm)
         self.assertNotIn(".atomic_commit = drm_atomic_helper_commit", drm)
         for name in ("nv_rs_drm_destroy_device", "nv_rs_drm_cb_gpu_remove"):
             body = func(drm, name)
-            self.assertNotIn("drm_atomic_helper_shutdown(", body, name)
-            self.assertLess(body.index("drm_dev_unplug("), body.index("nv_rs_drm_teardown_shutdown("), name)
-            self.assertLess(body.index("nv_rs_drm_teardown_shutdown("),
-                            body.index("nv_rs_drm_retire_leaked_revokers("), name)
-        shut = func(drm, "nv_rs_drm_teardown_shutdown")
-        self.assertRegex(shut, r"WRITE_ONCE\(nv_dev->shutdown_task, current\);\s*drm_atomic_helper_shutdown\("
-                               r"nv_dev->dev\);\s*WRITE_ONCE\(nv_dev->shutdown_task, NULL\);")
+            self.assertLess(body.index("drm_dev_unplug("), body.index("nv_rs_drm_retire_leaked_revokers("), name)
         walk = func(drm, "nv_rs_drm_retire_leaked_revokers")
         self.assertRegex(walk, r"drm_for_each_plane\(plane, nv_dev->dev\) \{\s*\(void\)drm_modeset_lock\("
                                r"&plane->mutex, NULL\);\s*if \(plane->state\)")
         self.assertNotIn("drm_modeset_lock_all", walk)
-        # Module exit's pre-unplug shutdown runs inside drm_dev_enter(): an unplugged device is
-        # left to the remover's teardown shutdown instead of failing with -ENODEV (r9-F1).
-        ex = function_body(drm, "nv_rs_drm_exit")
-        self.assertRegex(ex, r"if \(drm_dev_enter\(devs\[i\], &idx\)\) \{\s*drm_atomic_helper_shutdown\("
-                             r"devs\[i\]\);\s*drm_dev_exit\(idx\);")
 
     def test_cancelled_event_sent_now_not_armed(self):
         # CodeRabbit EKBi8: a cancelled flip must not wait for a vblank that may never come.
