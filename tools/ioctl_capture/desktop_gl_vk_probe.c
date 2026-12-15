@@ -10,6 +10,8 @@
  * Usage:
  *   desktop-gl-vk-probe [drm_render_node] [--egl-device] [--only-gles|--only-vk|--with-vk]
  *                       [--expect-renderer "<substring>"] [--dry-run]
+ * Without --expect-renderer the probe only claims that some device rendered the expected pixels (any GPU, AMD or llvmpipe
+ * included); pass the NVIDIA name to prove which one.
  * A bare invocation (or a render node alone) is GBM GLES only. Vulkan selects its own device, so it
  * runs only when asked: --only-vk, or --with-vk for GLES followed by Vulkan (neither takes a render node).
  * --dry-run validates the arguments, prints the plan and exits without opening any device.
@@ -777,6 +779,10 @@ static int test_gbm_egl_gles(const char *drm_path, const char *expect_renderer)
     if (bo) p_gbm_bo_destroy(bo);
     p_gbm_device_destroy(gbm);
     close(fd);
+    if (rc == 0 && (!bo || bo_fd < 0)) { /* a PASS line must not hide a failed GBM buffer or dma-buf export */
+        fprintf(stderr, "GBM buffer or dma-buf export failed\n");
+        rc = 10;
+    }
     printf("gles_result=%s renderer=%s\n", (rc == 0) ? "PASS" : "FAIL", renderer_str);
     return rc;
 }

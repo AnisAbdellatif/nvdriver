@@ -1,27 +1,36 @@
 #!/usr/bin/env python3
-"""Argument refusals of tools/desktop_drm_smoke.c. Every case below must exit 2 before any device node is opened."""
+"""Argument parsing of tools/desktop_drm_smoke.c. Built with -DSMOKE_PARSE_ONLY: it prints what it parsed and exits
+before opening anything, so no case can reach a device node (every path below is nonexistent anyway)."""
 import os
 import subprocess
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+NO = "/nonexistent"
 
 
 def main():
     with tempfile.TemporaryDirectory() as d:
         exe = os.path.join(d, "smoke")
-        subprocess.run(["gcc", "-O0", "-Wall", "-Wextra", "-Werror", "-o", exe,
+        subprocess.run(["gcc", "-O0", "-Wall", "-Wextra", "-Werror", "-DSMOKE_PARSE_ONLY", "-o", exe,
                         os.path.join(ROOT, "tools/desktop_drm_smoke.c")], check=True)
-        # a positional path before --card would be silently replaced by the card, or replace it: refuse
-        for args in (["/dev/nvidia-modeset", "--card", "/dev/dri/card1"],
-                     ["/dev/nvidia-modeset", "--card=/dev/dri/card1"],
-                     ["/dev/dri/card1", "--card", "/dev/dri/card2"]):
-            cp = subprocess.run([exe, *args], capture_output=True, text=True, timeout=10)
-            assert cp.returncode == 2, (args, cp.returncode, cp.stdout, cp.stderr)
-            assert "--card must come before positional arguments" in cp.stderr, (args, cp.stderr)
+
+        def run(*args):
+            return subprocess.run([exe, *args], capture_output=True, text=True, timeout=10)
+
+        # a positional path before --card would be replaced by the card, or replace it: refused at parsing
+        for args in ([f"{NO}/modeset", "--card", f"{NO}/card1"], [f"{NO}/modeset", f"--card={NO}/card1"],
+                     [f"{NO}/card1", "--card", f"{NO}/card2"]):
+            cp = run(*args)
+            assert cp.returncode == 2 and "--card must come before positional arguments" in cp.stderr, (args, cp)
         for args in (["--card"], ["--card="], ["--connector"], ["--bogus"], ["a", "b", "c"]):
-            cp = subprocess.run([exe, *args], capture_output=True, text=True, timeout=10)
-            assert cp.returncode == 2, (args, cp.returncode, cp.stderr)
+            cp = run(*args)
+            assert cp.returncode == 2 and cp.stdout == "", (args, cp)
+        # accepted forms parse to the node and connector that were named
+        cp = run("--card", f"{NO}/card1", "--connector", "DP-2", f"{NO}/modeset")
+        assert cp.returncode == 0 and cp.stdout == f"card={NO}/card1 connector=DP-2 modeset={NO}/modeset\n", cp
+        cp = run(f"{NO}/card1", f"{NO}/modeset")
+        assert cp.stdout == f"card={NO}/card1 connector= modeset={NO}/modeset\n", cp
     print("desktop smoke args: ok")
 
 

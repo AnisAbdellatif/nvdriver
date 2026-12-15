@@ -10,13 +10,14 @@ FIXTURE = r'''
 #include <assert.h>
 #include <stdarg.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 static int mock_ioctl(int fd, unsigned long op, ...);
 #define ioctl mock_ioctl
 #define main desktop_smoke_main
 #include "tools/desktop_drm_smoke.c"
 #undef main
 
-static int all_disconnected, active_encoder, grow_modes = 1, both_connected;
+static int all_disconnected, active_encoder, grow_modes = 1, both_connected, dev_info_fail, nvkms_cmd4_seen;
 static uint32_t atomic_plane;
 static int mock_ioctl(int fd, unsigned long op, ...) {
     va_list ap;
@@ -73,14 +74,29 @@ static int mock_ioctl(int fd, unsigned long op, ...) {
         struct drm_mode_get_property *q = arg;
         strcpy(q->name, "type");
         atomic_plane = q->prop_id - 100;
+    } else if (op == DRM_IOCTL_NVIDIA_GET_DEV_INFO) {
+        struct drm_nvidia_get_dev_info_params *q = arg;
+        if (dev_info_fail) return -1;
+        q->gpu_id = 7; q->supports_alloc = q->supports_sync_fd = q->supports_semsurf = 1;
     } else if (op == NVKMS_IOCTL_IOWR) {
         struct nv_rs_nvkms_ioctl_params *q = arg;
         uint8_t *b = (uint8_t *)(uintptr_t)q->address;
         uint32_t h;
         memcpy(&h, b + 8, 4);          /* connector handle (cmd 3) or display ID (cmd 6) */
-        if (q->cmd == 3) { uint32_t dpy = 0x100 + h; memcpy(b + 12, &dpy, 4); }
+        if (q->cmd == 0) {             /* ALLOC_DEVICE: status 0, device 1, 1 head, 1 disp, disp handle 1 */
+            uint32_t v[5] = {0, 1, 1, 1, 1};
+            memcpy(b + 624, &v[0], 4); memcpy(b + 628, &v[1], 4); memcpy(b + 636, &v[2], 4);
+            memcpy(b + 640, &v[3], 4); memcpy(b + 644, &v[4], 4);
+        } else if (q->cmd == 1) {      /* FREE_DEVICE */
+        } else if (q->cmd == 2) {      /* QUERY_DISP: displays 0x100..0x3ff valid, 3 connectors, first handle 1 */
+            uint32_t valid = 0x3ff, n = 3, c = 1;
+            memcpy(b + 8, &valid, 4); memcpy(b + 24, &n, 4); memcpy(b + 28, &c, 4);
+        } else if (q->cmd == 3) {      /* a DP connector: isDP=1, type DP (0), signal format DP (3) */
+            uint32_t dpy = 0x100 + h, sf = 3; memcpy(b + 12, &dpy, 4); b[16] = 1; memcpy(b + 32, &sf, 4);
+        }
+        else if (q->cmd == 4) { b[12] = 1; nvkms_cmd4_seen = 1; }
         else if (q->cmd == 6) b[0x818 + 0x084] = (h == 0x101 || h == 0x103);   /* handles 1 and 3 are connected */
-        else abort();
+        else return -1;                /* the sequence past the display-ID check is not simulated */
     } else {
         abort();
     }
@@ -127,6 +143,59 @@ int main(void) {
     assert(nvkms_first_connected_conn(3, 1, 1, 3, 0x103) == 3);
     assert(nvkms_first_connected_conn(3, 1, 1, 3, 0x102) == 0);   /* that display is not connected */
     assert(nvkms_first_connected_conn(3, 1, 1, 3, 0x999) == 0);   /* no such display: never another connector */
+    /* the live NVKMS gate and the display ID it must be given */
+    {
+        struct smoke_result g = {0};
+        char tmpl[] = "./ms-XXXXXX", root[] = "./drm-XXXXXX", p[256];
+        int mfd = mkstemp(tmpl);
+        assert(mfd >= 0); close(mfd);
+        /* GET_DEV_INFO failing leaves the GPU ID unknown: a --connector run is refused */
+        dev_info_fail = 1;
+        assert(!check_dev_info(-1, &g) && !g.gpu_id_known);
+        g.modeset_dpy = 0x103;
+        assert(live_nvkms_refusal(&g, "DP-2", 1) != NULL);
+        assert(live_nvkms_refusal(&g, NULL, 1) == NULL);       /* the unfiltered run keeps working */
+        dev_info_fail = 0;
+        assert(check_dev_info(-1, &g) && g.gpu_id_known && g.gpu_id == 7);
+        assert(live_nvkms_refusal(&g, "DP-2", 1) == NULL);     /* the good case */
+        assert(live_nvkms_refusal(&g, "DP-2", 2) != NULL);     /* another GPU could be the NVKMS device */
+        assert(live_nvkms_refusal(&g, NULL, 2) != NULL);
+        g.modeset_dpy = 0;
+        assert(live_nvkms_refusal(&g, "DP-2", 1) != NULL);     /* no verified display ID */
+        /* NVIDIA cards are counted, connectors and other vendors are not */
+        assert(mkdtemp(root));
+        {
+            const char *cards[][2] = {{"card0", "0x1002"}, {"card1", "0x10de"}, {"card2", "0x10de"}, {"card1-DP-1", "0x10de"}};
+            for (int k = 0; k < 4; k++) {
+                FILE *f;
+                snprintf(p, sizeof(p), "%s/%s", root, cards[k][0]); mkdir(p, 0700);
+                snprintf(p, sizeof(p), "%s/%s/device", root, cards[k][0]); mkdir(p, 0700);
+                snprintf(p, sizeof(p), "%s/%s/device/vendor", root, cards[k][0]);
+                f = fopen(p, "w"); assert(f); fputs(cards[k][1], f); fclose(f);
+            }
+        }
+        assert(count_nvidia_cards(root) == 2 && count_nvidia_cards("/nonexistent") == 0);
+        /* check_modeset_ioctl must be given, and must use, the verified display ID */
+        {
+            struct smoke_result m = {0};
+            m.gpu_id = 7; m.gpu_id_known = 1;
+            nvkms_cmd4_seen = 0; m.modeset_dpy = 0x103;            /* handle 3 is connected: past the check */
+            (void)check_modeset_ioctl(tmpl, -1, &m); assert(nvkms_cmd4_seen);
+            nvkms_cmd4_seen = 0; m.modeset_dpy = 0x102;            /* a display that is not connected: stage 99 */
+            (void)check_modeset_ioctl(tmpl, -1, &m); assert(!nvkms_cmd4_seen);
+            nvkms_cmd4_seen = 0; m.modeset_dpy = 0x999;            /* no such display */
+            (void)check_modeset_ioctl(tmpl, -1, &m); assert(!nvkms_cmd4_seen);
+            nvkms_cmd4_seen = 0; m.modeset_dpy = 0;                /* unfiltered: first connected connector */
+            (void)check_modeset_ioctl(tmpl, -1, &m); assert(nvkms_cmd4_seen);
+            /* GPU ID unknown (not a virtual device): the reported display must still equal the requested one */
+            m.gpu_id = 0; m.gpu_id_known = 0;
+            nvkms_cmd4_seen = 0; m.modeset_dpy = 0x103;            /* the device reports connector 1 = display 0x101 */
+            (void)check_modeset_ioctl(tmpl, -1, &m); assert(!nvkms_cmd4_seen);
+            nvkms_cmd4_seen = 0; m.modeset_dpy = 0x101;
+            (void)check_modeset_ioctl(tmpl, -1, &m); assert(nvkms_cmd4_seen);
+        }
+        unlink(tmpl);
+    }
     /* permission target: only an ID resolved from DRM, never a literal fallback */
     {
         struct smoke_result d = {0};

@@ -36,6 +36,18 @@ int eglMakeCurrent(void *d, void *s, void *r, void *c) { (void)r; (void)c; cur =
 int eglDestroyContext(void *d, void *c) { (void)d; (void)c; return 1; }
 int eglDestroySurface(void *d, void *s) { (void)d; (void)s; return 1; }
 '''
+GBM = r'''
+#include <stdlib.h>
+#include <stdint.h>
+void *gbm_create_device(int fd) { (void)fd; return (void *)1; }
+void gbm_device_destroy(void *g) { (void)g; }
+const char *gbm_device_get_backend_name(void *g) { (void)g; return "stub"; }
+void *gbm_bo_create(void *g, uint32_t w, uint32_t h, uint32_t f, uint32_t u) { (void)g; (void)w; (void)h; (void)f; (void)u; return getenv("STUB_BO_FAIL") ? NULL : (void *)1; }
+void gbm_bo_destroy(void *b) { (void)b; }
+int gbm_bo_get_fd(void *b) { (void)b; return getenv("STUB_FD_FAIL") ? -1 : 0; }
+uint32_t gbm_bo_get_stride(void *b) { (void)b; return 1024; }
+uint64_t gbm_bo_get_modifier(void *b) { (void)b; return 0; }
+'''
 GLES = r'''
 #include <stdlib.h>
 #include <string.h>
@@ -65,12 +77,13 @@ def must(cond, msg):
 
 def main():
     with tempfile.TemporaryDirectory() as d:
-        for name, src in (("egl.c", EGL), ("gles.c", GLES)):
+        for name, src in (("egl.c", EGL), ("gles.c", GLES), ("gbm.c", GBM)):
             with open(os.path.join(d, name), "w") as f:
                 f.write(src)
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(d, "libEGL.so.1"), os.path.join(d, "egl.c")], check=True)
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(d, "libGLESv2.so.2"), os.path.join(d, "gles.c"),
                         os.path.join(d, "libEGL.so.1"), "-Wl,-rpath," + d], check=True)
+        subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(d, "libgbm.so.1"), os.path.join(d, "gbm.c")], check=True)
         exe = os.path.join(d, "probe")
         subprocess.run(["gcc", "-O0", "-Wall", "-Wextra", "-Werror", "-o", exe,
                         os.path.join(ROOT, "tools/ioctl_capture/desktop_gl_vk_probe.c"), "-ldl"], check=True)
@@ -81,6 +94,17 @@ def main():
             line = [x for x in cp.stdout.splitlines() if x.startswith("gles_result=")]
             return cp.returncode, (line[0] if line else "")
 
+        # F6: the GBM path must not print PASS when the buffer or its dma-buf export failed (node: a plain file, no device)
+        node = os.path.join(d, "node"); open(node, "w").close()
+
+        def gbm(**extra):
+            env = {"PATH": os.environ["PATH"], "LD_LIBRARY_PATH": d, "STUB_DEVICES": "NVIDIA A", "STUB_BAD": "", **extra}
+            cp = subprocess.run([exe, node, "--expect-renderer", "NVIDIA"], capture_output=True, text=True, timeout=10, env=env)
+            return cp.returncode, [x for x in cp.stdout.splitlines() if x.startswith("gles_result=")]
+
+        must(gbm() == (0, ["gles_result=PASS renderer=NVIDIA A"]), f"gbm healthy: {gbm()}")
+        must(gbm(STUB_BO_FAIL="1") == (10, ["gles_result=FAIL renderer=NVIDIA A"]), f"gbm bo fail: {gbm(STUB_BO_FAIL='1')}")
+        must(gbm(STUB_FD_FAIL="1") == (10, ["gles_result=FAIL renderer=NVIDIA A"]), f"gbm fd fail: {gbm(STUB_FD_FAIL='1')}")
         # sanity: a healthy expected device passes
         must(run("NVIDIA A", "", "--expect-renderer", "NVIDIA") == (0, "gles_result=PASS renderer=NVIDIA A"), "healthy")
         # F1 (a): two matching devices, the first reads back wrong pixels: final, later device cannot turn it into PASS
