@@ -168,7 +168,7 @@ fn forward_escape_refuses_a_pointer_control() {
 }
 
 /// The CPU-RM-only controls (`gsp_host_side_control`) never go to GSP-RM from the session forwarder either, on
-/// every ABI: ioctl and modeset dispatch both reach it only through `escape_forwards_flat`.
+/// both GSP RPC ABIs (615 API clients: `server_tests`): ioctl and modeset dispatch both reach it only through `escape_forwards_flat`.
 #[test]
 fn host_side_controls_are_never_forwarded_by_the_session_forwarder() {
     for abi in ABIS {
@@ -184,27 +184,6 @@ fn host_side_controls_are_never_forwarded_by_the_session_forwarder() {
                 &control_top(cmd)
             ));
         }
-    }
-}
-
-/// Under 615 a GSS-legacy host-side command (0x20808165) is GSP-RM's: both forwarder checks agree that it forwards,
-/// and that the other host-side commands stay host-side.
-#[test]
-fn both_forwarder_checks_agree_under_615() {
-    use crate::rmapi::abi::{self, Abi};
-    abi::set_thread_override(Some(Abi::Gmc));
-    let got: std::vec::Vec<(u32, bool)> = crate::rmapi::server::GSP_HOST_SIDE_CONTROLS
-        .iter()
-        .map(|&cmd| {
-            (
-                cmd,
-                escape_forwards_flat(R580, escape::RM_CONTROL, &control_top(cmd)),
-            )
-        })
-        .collect();
-    abi::set_thread_override(None);
-    for (cmd, forwards) in got {
-        assert_eq!(forwards, abi::gss_legacy(Abi::Gmc, cmd), "{cmd:#x}");
     }
 }
 

@@ -5647,7 +5647,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     ///
     /// Liveness: a confirmed forwarded free removes the `classes` entry (`on_gsp_object_free`), so the
     /// control then fails. After an ambiguous free (timeout / 0x65) the entry stays, so a host-side
-    /// control still answers its chip-constant reply for that handle; it is not a liveness proof.
+    /// control still answers for that handle; it is not a liveness proof. The `gsp_host_side_control`
+    /// replies are constant for this GPU and host, but `KernelWatchdog` still changes the GPU's watchdog
+    /// state through such a handle.
     fn ensure_server_host_target(&mut self, caller: &Caller, client: u32, object: u32) -> NvStatus {
         if self.server.resource_meta(client, object).is_some() {
             return status::OK;
