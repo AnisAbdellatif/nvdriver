@@ -1285,7 +1285,7 @@ class MainEndToEndTests(unittest.TestCase):
     STUB_OK = STUB_HEAD + "print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')"
 
     def _run(self, *, fail_bind: str = "", signal_on_bind: str = "", bdfs=BDFS, stub: str = "", timeout: str = "30",
-             signal_after: float = 0.0, trees=None):
+             signal_after: float = 0.0, trees=None, extra_argv=(), stock_module: bool = False):
         td = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, td, True)
         sysfs, repo, ran = td / "sys", td / "repo", td / "qemu-ran"
@@ -1302,9 +1302,17 @@ class MainEndToEndTests(unittest.TestCase):
         (td / "taint").write_text("0\n")
         flag = vfio.SignalFlag()
         steps: list = []
+        self.calls = calls = {"host_fds": [], "qemu_build": None}
+        ens = mock.MagicMock(wraps=vfio.ensure_all_vfio_bound)
+        stream = mock.MagicMock(wraps=vfio.run_qemu_streaming)
+        lifecycle = mock.MagicMock(wraps=vfio.run_lifecycle)
+        if stock_module:
+            (repo / "target/stock-580-kmods").mkdir(parents=True)
+            (repo / "target/stock-580-kmods/nvidia.ko").write_bytes(b"NV")
 
         def fake_sh(cmd, check=True, timeout=60):
             steps.append(cmd)
+            calls["host_fds"].append(list(vfio.HOST_STEP_FDS))
             m = re.search(r"(0000:[0-9a-f:.]+)", cmd)
             bdf = m.group(1) if m else None
             link = sysfs / "bus/pci/devices" / str(bdf) / "driver"
@@ -1323,20 +1331,27 @@ class MainEndToEndTests(unittest.TestCase):
         def fake_initramfs(guest_cmd, extra, driver, work, initramfs_path, vmlinuz_path, *a, rust_ko=None, **k):
             vmlinuz_path.write_bytes(b"K")
             initramfs_path.write_bytes(b"I")
-            assert rust_ko is not None and rust_ko.read_bytes() == b"KO"
-            return None
+            assert driver != "rust" or (rust_ko is not None and rust_ko.read_bytes() == b"KO")
+            return {"source": "default", "dir": "d", "modules": {}, "version": "580.1"} if driver == "stock" else None
 
         stub = stub or self.STUB_OK
         run_dir = td / "run"
         argv = ["run_vfio_guest.py", "--out-dir", str(run_dir), "--timeout", timeout, "--cmd", "true"]
         for b in bdfs:
             argv += ["--bdf", b]
+        argv += list(extra_argv)
+
+        def fake_qemu(*a, **k):
+            calls["qemu_build"] = (a, k)
+            return [sys.executable, "-c", stub, str(ran), str(run_dir / "report.json"),
+                    *[str(sysfs / "bus/pci/devices" / b) for b in bdfs]]
         out = io.StringIO()
         with mock.patch.object(vfio, "ROOT", repo), mock.patch.object(vfio.os, "geteuid", return_value=0), \
                 mock.patch.object(vfio, "sh", fake_sh), mock.patch.object(vfio, "build_initramfs", fake_initramfs), \
                 mock.patch.object(vfio, "tree_identity", (lambda *a: next(trees)) if trees else (lambda *a: {"head": "h", "diff_sha256": "d", "untracked_sha256": "u"})), \
-                mock.patch.object(vfio, "build_qemu_cmd", lambda *a, **k: [sys.executable, "-c", stub, str(ran), str(run_dir / "report.json"),
-                                                                      *[str(sysfs / "bus/pci/devices" / b) for b in bdfs]]), \
+                mock.patch.object(vfio, "build_qemu_cmd", fake_qemu), mock.patch.object(vfio, "ensure_all_vfio_bound", ens), \
+                mock.patch.object(vfio, "run_qemu_streaming", stream), mock.patch.object(vfio, "run_lifecycle", lifecycle), \
+                mock.patch.object(vfio, "module_version", lambda ko: "580.178.04"), \
                 mock.patch.dict(os.environ, {"NV_RS_VM_CPU": "host"}), mock.patch.object(sys, "argv", argv), \
                 contextlib.redirect_stdout(out):
             if signal_after:
@@ -1351,6 +1366,7 @@ class MainEndToEndTests(unittest.TestCase):
                 flag.restore()
         report = json.loads((run_dir / "report.json").read_text())
         drivers = {b: vfio.bound_driver(b, sys_root=sysfs) for b in bdfs}
+        calls.update(ensure=ens.call_args, stream=stream.call_args, lifecycle=lifecycle.call_args, sysfs=sysfs, td=td)
         return rc, report, drivers, ran.exists(), steps
 
     def test_all_devices_bind_qemu_passes_and_the_report_says_passed(self) -> None:
@@ -1401,6 +1417,56 @@ class MainEndToEndTests(unittest.TestCase):
             rc, report, _, _, _ = self._run(stub=self.STUB_HEAD + tail)
             self.assertEqual((report["state"], report["passed"]), ("failed", False), tail)
             self.assertNotEqual(rc, 0)
+
+    def test_clean_unload_and_the_log_digest_are_part_of_the_verdict_and_the_report(self) -> None:
+        rc, report, _, _, _ = self._run(stub=self.STUB_HEAD + "print('NV_RS_VFIO_RUN_END rc=0'); print('unload: falcon reset failed'); "
+                                        "print('NV_RS_VFIO_RMMOD_OK')")
+        self.assertEqual((report["state"], report["clean_unload"], report["rmmod_ok"]), ("failed", False, True), report)
+        _, report, _, _, _ = self._run()
+        self.assertEqual(report["log_sha256"], hashlib.sha256(Path(report["log"]).read_bytes()).hexdigest())
+
+    def test_host_steps_hold_the_lock_fds_and_the_bind_sequence_is_exact(self) -> None:
+        _, report, _, _, steps = self._run()
+        fds = self.calls["host_fds"]
+        self.assertTrue(fds and all(len(f) == len(self.BDFS) for f in fds), fds)  # HOST_STEP_FDS is set before the first step
+        self.assertEqual(vfio.HOST_STEP_FDS, [])                                    # and released afterwards
+        self.assertEqual(steps.count("modprobe vfio-pci"), 1)
+        for b in self.BDFS:
+            seq = [steps.index(c) for c in (f"echo {b} > /sys/bus/pci/drivers/nouveau/unbind",
+                                            f"echo vfio-pci > /sys/bus/pci/devices/{b}/driver_override",
+                                            f"echo {b} > /sys/bus/pci/drivers/vfio-pci/bind")]
+            self.assertEqual(seq, sorted(seq), b)
+
+    def test_the_runs_inputs_reach_the_binder_qemu_and_the_lifecycle(self) -> None:
+        rom = Path(tempfile.mkdtemp()) / "r.rom"
+        self.addCleanup(shutil.rmtree, rom.parent, True)
+        rom.write_bytes(b"ROM")
+        _, report, _, _, _ = self._run(timeout="17", extra_argv=("--romfile", str(rom), "--rombar-off"))
+        args, kw = self.calls["qemu_build"]
+        self.assertEqual(list(args[0]), list(self.BDFS))                   # every requested device, not the first only
+        self.assertEqual((kw["romfile"], kw["rombar_off"]), (str(rom), True))
+        self.assertEqual(report["config"]["romfile_sha256"], hashlib.sha256(b"ROM").hexdigest())
+        e_args, e_kw = self.calls["ensure"]
+        self.assertEqual(e_kw["force_unbind"], False)
+        self.assertEqual([x for p in e_kw["expect_plans"] for x in p], list(self.BDFS))  # the plans the locks were derived from
+        self.assertIsInstance(e_kw["flag"], vfio.SignalFlag)
+        s_args, s_kw = self.calls["stream"]
+        self.assertEqual(s_args[2], 17)                                    # --timeout
+        self.assertEqual(len(s_kw["pass_fds"]), len(self.BDFS))
+        self.assertTrue(callable(s_kw["on_start"]) and isinstance(s_kw["flag"], vfio.SignalFlag))
+        self.assertIsNotNone(self.calls["lifecycle"][1]["workspace"])      # kept while QEMU may still use it
+        self._run(extra_argv=("--force-unbind",))
+        self.assertEqual(self.calls["ensure"][1]["force_unbind"], True)
+
+    def test_a_wrong_expected_stock_version_refuses_before_any_lock_or_unbind(self) -> None:
+        rc, report, drivers, qemu_ran, steps = self._run(stock_module=True, extra_argv=("--driver", "stock", "--expect-stock-version", "999.0"))
+        self.assertNotEqual(rc, 0)
+        self.assertEqual((report["phase"], report["live_children"]), ("prepare", []), report)  # main() turns this into `refused`
+        self.assertNotIn(report["state"], ("passed", "failed"))
+        self.assertFalse(qemu_ran)
+        self.assertEqual(steps, [])                                        # nothing was unbound or bound
+        self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
+        self.assertEqual(self.calls["host_fds"], [])
 
     def test_a_tree_edited_while_the_guest_ran_is_not_a_pass(self) -> None:
         trees = iter([{"head": "h", "diff_sha256": "d", "untracked_sha256": "u"},
