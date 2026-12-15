@@ -91,6 +91,8 @@ def pm_cycle_cases():
 
         with mock.patch.object(m, "open", fake_open, create=True), \
              mock.patch.object(m, "has_9p_root_or_repo", lambda: False), \
+             mock.patch.object(m, "post_resume_verify", lambda *a: "stub"), \
+             mock.patch.object(m.time, "sleep", lambda *a: None), \
              mock.patch.object(m.os, "access", lambda *a: True), \
              mock.patch.object(m.os.path, "exists", lambda p: p in files):
             try:
@@ -108,6 +110,22 @@ def pm_cycle_cases():
         e, w = run({})
     must(type(e) is RuntimeError and "no longer" in str(e), e)
     must(("/sys/power/state", "freeze") not in w and ("/sys/power/pm_test", "none") in w, w)  # no suspend, restored
+    # rtcwake lane: the mode must still be 'none' right before rtcwake runs (stubbed, never executed)
+    calls = []
+    with mock.patch.object(m, "pm_test_selected", lambda: "devices"), \
+         mock.patch.object(m.shutil, "which", lambda n: "/bin/true"), \
+         mock.patch.object(m.subprocess, "run", lambda *a, **k: calls.append(a)), \
+         mock.patch.object(m, "pm_tmp_dir", lambda *a, **k: None), \
+         mock.patch.object(m, "has_9p_root_or_repo", lambda: False), \
+         mock.patch.object(m.os.path, "exists", lambda p: p in ("/sys/power/state", "/sys/power/pm_test", "/bin/true")), \
+         mock.patch.object(m, "open", lambda p, *a, **k: io.StringIO("freeze mem" if p.endswith("state") else "[none] devices"), create=True):
+        try:
+            m.pm_cycle("freeze", None, None)
+        except RuntimeError as e:
+            must("right before the suspend request" in str(e), e)
+        else:
+            raise AssertionError("rtcwake lane ran with a changed pm_test")
+    must(not calls, "rtcwake was started")
     e, w = run({"/sys/power/pm_test": ("open", 0)})
     must(isinstance(e, m.Skip), e)
     e, w = run({"/sys/power/pm_test": ("write", 0)})  # open ok, write fails: still unavailable -> SKIP
@@ -144,7 +162,7 @@ def binding_cases():
 
 
 def hwmon_and_staging_cases():
-    import argparse, atexit, tempfile
+    import argparse, atexit, subprocess, tempfile
     # hwmon: two nvdriver nodes, the one bound to the tested BDF must be chosen; unknown BDF finds nothing
     tmp = tempfile.TemporaryDirectory()
     root = tmp.name
@@ -198,6 +216,19 @@ def hwmon_and_staging_cases():
         # same pid but other start time (pid reuse): survives
         open(os.path.join(other, m.OWNER_FILE), "w").write(f"{os.getpid()} 1 {os.geteuid()}\n")
         must(not m.owns_staging_tree(other), "stale start time accepted")
+        # start time differs between processes and is a plain number (not just self-consistent)
+        ch = subprocess.Popen(["sleep", "5"])
+        try:
+            t = m.proc_starttime(ch.pid)
+            must(t.isdigit() and t != m.proc_starttime(), "starttime parse")
+        finally:
+            ch.kill(); ch.wait()
+        # .owner must be a regular file, not a symlink to a matching one
+        os.rename(os.path.join(other, m.OWNER_FILE), os.path.join(other, "real"))
+        os.symlink(os.path.join(other, "real"), os.path.join(other, m.OWNER_FILE))
+        must(not m.owns_staging_tree(other), "symlinked .owner accepted")
+        os.unlink(os.path.join(other, m.OWNER_FILE))
+        os.rename(os.path.join(other, "real"), os.path.join(other, m.OWNER_FILE))
         # not 0700 / a symlink: survives
         open(os.path.join(other, m.OWNER_FILE), "w").write(f"{os.getpid()} {m.proc_starttime()} {os.geteuid()}\n")
         os.chmod(other, 0o755)

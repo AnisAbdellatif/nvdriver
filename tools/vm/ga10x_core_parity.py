@@ -75,7 +75,7 @@ def owns_staging_tree(path):
         if not stat.S_ISREG(os.lstat(o).st_mode):
             return False
         return open(o).read().split() == [str(os.getpid()), proc_starttime(), str(os.geteuid())]
-    except (OSError, IndexError):
+    except (OSError, IndexError, ValueError):
         return False
 
 
