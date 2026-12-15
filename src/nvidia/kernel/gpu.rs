@@ -3029,7 +3029,7 @@ mod pm_tests {
         assert!(!pm.is_runtime_suspended());
         assert_eq!(pm.transitions(), 1);
         assert_eq!(pm.begin_runtime_resume(), RuntimeResumeDecision::Noop);
-        
+
         // Extra finish call is a no-op and does not double-count transitions.
         pm.finish_runtime_resume();
         assert_eq!(pm.transitions(), 1);

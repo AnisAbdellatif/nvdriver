@@ -7485,7 +7485,7 @@ mod tests {
     /// whole client heap again (~95 GiB on GB202). RTD3 (`nv_rs_rtd3_enable`) drops probe's
     /// usage count, so that stays free only because a GPU with a parked worker never runtime-suspends: the
     /// runtime worker boots GSP-RM and parks inside `with_open_power`, which holds a usage
-    /// count until it stops, and that ends the GSP-RM session the zero belongs to. Dropping
+    /// count and a `GpuLease` (which makes the suspend callback refuse) until it stops, and that ends the GSP-RM session the zero belongs to. Dropping
     /// that count while parked must first make the runtime path keep the zero when VRAM stays
     /// powered (D3hot), or measure the re-zero per resume.
     ///
@@ -7496,7 +7496,7 @@ mod tests {
     /// `pm_runtime_resume_and_get`) is a platform device, not the PCI runtime suspend.
     #[test]
     fn a_booted_gpu_holds_runtime_pm_while_runtime_suspend_forgets_heap_zero() {
-        const CALLS: [&str; 10] = [
+        const CALLS: [&str; 11] = [
             "pm_runtime_allow(",
             "pm_runtime_put(",
             "pm_runtime_put_sync(",
@@ -7507,8 +7507,9 @@ mod tests {
             "pm_runtime_idle(",
             "pm_runtime_mark_last_busy(",
             "pm_runtime_put_noidle(",
+            "nv_rs_pci_power_put(",
         ];
-        const ALLOWED: [(&str, &str, usize); 13] = [
+        const ALLOWED: [(&str, &str, usize); 17] = [
             (
                 "kernel-open/nvidia/hwmon_adapter.c",
                 "pm_runtime_mark_last_busy(",
@@ -7565,6 +7566,20 @@ mod tests {
                 "pm_runtime_put_sync(",
                 2,
             ),
+            // Six exits of the owner's start path, each after its own get.
+            ("kernel-open/nvidia/gpu_owner.c", "nv_rs_pci_power_put(", 6),
+            // Definition and prototype, then the FFI line and `PowerReference::drop`.
+            (
+                "kernel-open/nvidia/pci_adapter.c",
+                "nv_rs_pci_power_put(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_adapter.h",
+                "nv_rs_pci_power_put(",
+                1,
+            ),
+            ("src/nvidia/kernel/gpu.rs", "nv_rs_pci_power_put(", 2),
             (
                 // Function-1 sibling HDA audio controller (PCI_CLASS_MULTIMEDIA_HD_AUDIO),
                 // never the GPU PCI function, balancing pm_runtime_resume_and_get around ELD writes.
@@ -7646,7 +7661,25 @@ mod tests {
             include_str!("../../kernel/gpu.rs"),
             "fn with_open_power<R>(",
         );
-        assert!(power.contains("let _power = PowerReference::acquire("));
+        assert_glue_order(
+            power,
+            ["let _power = PowerReference::acquire(", "Ok(body())"],
+            0,
+        );
+        // Second refusal: the worker's `GpuLease` counts as an active reference.
+        let suspend = glue_fn(
+            include_str!("../../kernel/gpu.rs"),
+            "pub fn runtime_suspend(",
+        );
+        assert_glue_order(
+            suspend,
+            [
+                "if active_refs > 1 {",
+                "return Err(-11)",
+                "cur | PM_FLAG_RUNTIME_SUSPENDED",
+            ],
+            1,
+        );
         let modeset = include_str!("../../../../kernel-open/nvidia-modeset/nvidia_rs_modeset.c");
         let eld = glue_fn(modeset, "static u32 kms_set_eld_audio_caps_gsp(");
         assert!(eld.contains("pm_runtime_resume_and_get(&hda_pdev->dev)"));

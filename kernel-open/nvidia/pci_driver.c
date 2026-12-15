@@ -66,8 +66,9 @@ extern void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
  * Default enables fine-grained RTD3 only for GA102+ notebooks with ACPI _PR3, exactly as
  * rm_init_dynamic_power_management; servers (GV100) and VFIO guests without _PR3 stay off.
  * Limit, unlike stock: a GPU suspends only until its first open. The runtime worker that the open
- * starts keeps a runtime-PM reference until it stops: remove, system suspend, shutdown, a PCI
- * error, or a failed boot. The GPU may suspend after those, until the next open. */
+ * starts keeps a runtime-PM reference until it stops: remove, shutdown, a PCI error, or a failed
+ * boot. The GPU may suspend after those, until the next open. A system suspend stops the worker
+ * too, but resume starts it again, so the GPU stays in D0 afterwards as well. */
 static unsigned int dynamic_power_management = 3;
 module_param(dynamic_power_management, uint, 0400);
 module_param_named(NVreg_DynamicPowerManagement, dynamic_power_management, uint, 0400);
