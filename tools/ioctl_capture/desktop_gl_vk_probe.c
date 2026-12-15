@@ -1486,9 +1486,12 @@ int main(int argc, char **argv)
         return 2;
     }
     /* legacy form `probe <render_node>` was GBM GLES only; Vulkan picks its own device, so it stays opt-in
-     * for a pinned node (an explicit --only-gles/--only-vk is the supported way to choose). */
-    if (pos > 0 && run_gles && run_vk)
+     * for a pinned node (use the wrapper or --only-vk without a node for Vulkan). */
+    int vk_skip = 0;
+    if (pos > 0 && run_gles && run_vk) {
         run_vk = 0;
+        vk_skip = 1;
+    }
     int gles_rc = 0;
     int vk_rc = 0;
     if (run_gles) {
@@ -1497,6 +1500,10 @@ int main(int argc, char **argv)
             : test_gbm_egl_gles(drm_path, expect_renderer);
     }
     /* stop policy: a failed GLES result is final, no further driver work in the same run */
+    if (run_vk && gles_rc != 0)
+        printf("vk_result=SKIP reason=gles_failed\n");
+    else if (vk_skip)
+        printf("vk_result=SKIP reason=positional_render_node_is_gles_only\n");
     if (run_vk && gles_rc == 0) {
         vk_rc = test_vulkan(expect_renderer);
     }

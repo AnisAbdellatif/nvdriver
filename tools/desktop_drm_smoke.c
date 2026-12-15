@@ -2403,6 +2403,9 @@ int main(int argc, char **argv)
 				r.dpy_id);
 		}
 		close(fd);
+	} else if (want_connector && want_connector[0] != '\0') {
+		fprintf(stderr, "cannot open %s: no verified display route for connector '%s', skipping the NVKMS modeset check\n",
+			drm_path, want_connector);
 	} else {
 		r.modeset_ioctl = check_modeset_ioctl(ms_override, -1, &r);
 	}
