@@ -139,6 +139,24 @@ cgroup_empty() {
   [ -d "$CGROOT$U_CG" ] || return 0
   grep -qx 'populated 0' "$CGROOT$U_CG/cgroup.events" 2>/dev/null
 }
+# true when the tasks left in a unit's cgroup are provably none (needs U_TASKS and U_CG from a show)
+tasks_empty() {
+  case $U_TASKS in 0) return 0;; "[not set]") cgroup_empty;; *) return 1;; esac
+}
+# a unit counts as stopped only when it is inactive/failed AND no process is left in its cgroup: a failed unit can
+# still hold a D-state task. An unreadable state or count is unconfirmed, unless systemd no longer knows the unit.
+stop_confirmed() {
+  local st out k v ls=""
+  st=$(SC is-active "$1" 2>/dev/null)
+  case $st in inactive|failed) ;; *) return 1;; esac
+  U_TASKS="" U_CG="?"
+  out=$(SC show -p LoadState -p TasksCurrent -p ControlGroup "$1" 2>/dev/null) || return 1
+  while IFS="=" read -r k v; do
+    case $k in LoadState) ls=$v;; TasksCurrent) U_TASKS=$v;; ControlGroup) U_CG=$v;; esac
+  done <<<"$out"
+  [ "$ls" = not-found ] && return 0
+  tasks_empty
+}
 # load verdict: 0 finished by itself with status 0 and nothing left in its cgroup, 1 still running,
 # 2 failed (nonzero status, timeout, workers left behind) or unreadable
 load_verdict() {
@@ -148,7 +166,8 @@ load_verdict() {
     active/exited)
       [ "$U_RESULT" = success ] && [ "$U_STATUS" = 0 ] || { echo "load ended with result $U_RESULT status $U_STATUS" >&2; return 2; }
       # "[not set]" is what systemd reports for an exited unit with no cgroup: it needs the second proof
-      case $U_TASKS in 0) return 0;; "[not set]") cgroup_empty && return 0; echo "cannot prove the load's cgroup is empty: result unknown" >&2; return 2;; *) echo "load left $U_TASKS process(es) running in its unit: result unknown" >&2; return 2;; esac;;
+      tasks_empty && return 0
+      echo "load left process(es) in its unit (tasks '$U_TASKS') or the cgroup state is unreadable: result unknown" >&2; return 2;;
     *) echo "load unit is $U_ACTIVE/$U_SUB result $U_RESULT status $U_STATUS (see $OUT/load.log)" >&2; return 2;;
   esac
 }
@@ -157,15 +176,16 @@ helpers_alive() { local u; for u in "${UNITS[@]}"; do [ "$u" = "$LOAD_UNIT.servi
 # stop every registered unit (stopping one that never started is harmless), then clear failed state;
 # 1 when a unit is still active afterwards
 stop_units() {
-  local u i st keep=()
+  local u i keep=()
   for ((i = ${#UNITS[@]} - 1; i >= 0; i--)); do # newest first: the load before the helpers that log it
     u=${UNITS[i]}
     SC stop "$u" >/dev/null 2>&1
-    st=$(SC is-active "$u" 2>/dev/null) # only a definite inactive/failed counts as stopped (a hung systemctl does not)
-    case $st in
-      inactive|failed) SC reset-failed "$u" >/dev/null 2>&1;;
-      *) echo "unit $u is not confirmed stopped (state '${st:-unknown}')" >&2; keep=("$u" "${keep[@]}");; # prepend: the list stays in registration order for the next pass
-    esac
+    if stop_confirmed "$u"; then # inactive/failed with an empty cgroup; a hung or failing systemctl is unconfirmed
+      SC reset-failed "$u" >/dev/null 2>&1
+    else
+      echo "unit $u is not confirmed stopped (still active, processes left in it, or state unreadable)" >&2
+      keep=("$u" "${keep[@]}") # prepend: the list stays in registration order for the next pass
+    fi
   done
   UNITS=("${keep[@]}") # only confirmed units leave the list, so EXIT cleanup can retry the others
   [ ${#UNITS[@]} -eq 0 ]
@@ -235,9 +255,14 @@ check_load() { # mid-run: an already failed load ends the run; the result that c
   [ -n "$LOAD_UNIT" ] || return 0
   load_verdict; v=$?
   [ "$v" -le 1 ] || { sync; exit 1; }
-  [ "$v" -ne 0 ] || LOAD_EARLY=1
+  [ "$v" -ne 1 ] || note_load_running
 }
-LOAD_EARLY=0
+# the unplug overlapped the load only if the load was still seen RUNNING after the first AC transition had been
+# recorded; a later transition or a load seen finished never changes this (set once, never cleared)
+AC_SEEN=0 LOADED_AFTER_AC=0
+note_load_running() { [ "$AC_SEEN" != 1 ] || LOADED_AFTER_AC=1; }
+# AC was read long before the load started: unplugged since then means the transition cannot be timed against the load
+[ "$(cat "$AC/online")" = 1 ] || { echo "AC went offline before logging started; replug and rerun" >&2; exit 1; }
 END=$(( $(date +%s) + DUR )); prev=1
 while [ "$(date +%s)" -lt "$END" ]; do
   check_load
@@ -258,7 +283,7 @@ while [ "$(date +%s)" -lt "$END" ]; do
   echo "$ts,$ac,$st,$uw,$g" >> "$OUT/samples.csv" || { echo "cannot append to samples.csv" >&2; exit 1; }
   if [ "$ac" != "$prev" ]; then
     echo "AC $prev -> $ac at $(date +%T.%N)" | tee -a "$OUT/events.txt" || { echo "cannot write events.txt" >&2; exit 1; }
-    prev=$ac
+    prev=$ac; AC_SEEN=1
   fi
   sync "$OUT/samples.csv" || { echo "cannot flush $OUT/samples.csv to disk" >&2; exit 1; }
   # never sleep past the end of the capture (the load keeps running meanwhile)
@@ -275,15 +300,17 @@ fi
 # last step that touches the GPU is done: read the load's result, only a load that finished by itself with
 # status 0 and left nothing running passes; one still running after a bounded wait is unknown, hence a failure
 if [ -n "$LOAD_UNIT" ]; then
-  for i in $(seq 150); do load_verdict; v=$?; [ "$v" -eq 1 ] || break; sleep 0.2; done
+  for i in $(seq 150); do load_verdict; v=$?; [ "$v" -eq 1 ] || break; note_load_running; sleep 0.2; done
   [ "$v" -eq 0 ] || { echo "load result is not a clean finish (verdict $v): run FAILED" >&2; sync; exit 1; }
 fi
 # the wait above can be long: re-check the helpers and the driver before declaring success
 helpers_alive || { echo "a logger helper exited during the final wait; capture incomplete" >&2; sync; exit 1; }
 health_gate || { sync; exit 1; }
 # stop and reap the helpers first so their logs are complete, then flush everything
-if [ "$LOAD_EARLY" = 1 ] && ! grep -q '^AC ' "$OUT/events.txt" 2>/dev/null; then
-  echo "WARNING: the load finished before any AC transition: overlap of load and unplug is unverified" | tee -a "$OUT/events.txt" >&2 \
+if [ -n "$LOAD_UNIT" ] && [ "$LOADED_AFTER_AC" != 1 ]; then
+  if [ "$AC_SEEN" = 1 ]; then w="the load was not seen running after the first AC transition (it ended before it or in the same sample interval)"
+  else w="no AC transition was observed during the capture"; fi
+  echo "WARNING: overlap of load and unplug is unverified: $w" | tee -a "$OUT/events.txt" >&2 \
     || { echo "cannot record the overlap warning" >&2; exit 1; }
 fi
 stop_units || { sync; exit 1; }

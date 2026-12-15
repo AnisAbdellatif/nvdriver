@@ -9,7 +9,7 @@ UNITS=()
 cleanup() { eval "$(sed -n '/^SC() /p' "$SRC")"; stop_units 2>/dev/null || { sleep 2; stop_units 2>/dev/null; }; rm -rf "$T"; }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
-for f in B norm_bdf proc_hides_tasks unit_show cgroup_empty load_verdict helpers_alive stop_units run_unit; do eval "$(sed -n "/^$f() {/,/^}/p" "$SRC")"; done
+for f in B norm_bdf proc_hides_tasks unit_show cgroup_empty tasks_empty stop_confirmed load_verdict helpers_alive stop_units run_unit; do eval "$(sed -n "/^$f() {/,/^}/p" "$SRC")"; done
 eval "$(sed -n '/^SC() /p;/^unit_active() /p' "$SRC")"
 
 # B passes output and the exit status through, even a nonzero one
@@ -45,6 +45,34 @@ U_CG=/g2; cgroup_empty || fail "populated 0 refused"
 mkdir "$CGROOT/g3"; U_CG=/g3; cgroup_empty && fail "unreadable cgroup.events accepted"
 CGROOT=/sys/fs/cgroup
 
+# stop_confirmed with a scripted systemctl: inactive/failed alone is not enough, the cgroup must be provably empty
+sc_stub() { # STATE LOADSTATE TASKS CG|- ; SHOWFAIL=1 makes `show` fail
+  SC() { case $1 in
+      is-active) echo "$SC_STATE";;
+      show) [ -z "${SC_SHOWFAIL:-}" ] || return 1; echo "LoadState=$SC_LOAD"; echo "TasksCurrent=$SC_TASKS"; [ "$SC_CG" = - ] || echo "ControlGroup=$SC_CG";;
+    esac; }
+}
+sc_stub; CGROOT=$T/cg2; mkdir -p "$CGROOT/busy" "$CGROOT/idle"
+printf 'populated 1\n' > "$CGROOT/busy/cgroup.events"; printf 'populated 0\n' > "$CGROOT/idle/cgroup.events"
+sc() { SC_STATE=$1 SC_LOAD=$2 SC_TASKS=$3 SC_CG=$4 SC_SHOWFAIL=${5:-}; export SC_STATE SC_LOAD SC_TASKS SC_CG SC_SHOWFAIL; stop_confirmed u; }
+sc failed loaded 1 /busy && fail "failed unit with tasks confirmed"
+sc failed loaded "[not set]" "" && true || fail "failed and empty (no cgroup) refused"
+sc failed loaded "[not set]" /busy && fail "failed, tasks not set, populated cgroup confirmed"
+sc failed loaded "[not set]" /idle || fail "failed, populated 0 refused"
+sc failed loaded "[not set]" - && fail "failed with unread ControlGroup confirmed"
+sc inactive loaded 2 /busy && fail "inactive unit with tasks confirmed"
+sc inactive loaded 0 "" || fail "inactive with 0 tasks refused"
+sc inactive not-found "[not set]" - || fail "unit unknown to systemd refused"
+sc failed loaded 1 /busy 1 && fail "unreadable show confirmed"
+sc active loaded 0 "" && fail "active unit confirmed"
+sc "" loaded 0 "" && fail "unknown is-active output confirmed"
+# a failed unit that still has processes stays in UNITS (retry and manual-stop message), a clean one leaves
+SC_STATE=failed SC_LOAD=loaded SC_TASKS=1 SC_CG=/busy; export SC_STATE SC_LOAD SC_TASKS SC_CG
+UNITS=(x.service); SC_SHOWFAIL=; stop_units 2>/dev/null && fail "failed unit with processes dropped"
+[ "${UNITS[*]}" = x.service ] || fail "unit with processes forgotten"
+SC_TASKS="[not set]"; SC_CG=""; stop_units || fail "failed and empty not stopped"
+UNITS=(); unset SC_STATE SC_LOAD SC_TASKS SC_CG SC_SHOWFAIL; CGROOT=/sys/fs/cgroup; eval "$(sed -n '/^SC() /p' "$SRC")"
+
 # unit handling needs a user systemd: skip visibly without one
 case $(systemctl --user is-system-running 2>/dev/null) in
   running|degraded) ;;
@@ -62,7 +90,7 @@ SETTLE=1.5 verdict_of ok -- true; [ $? -eq 0 ] || fail "clean exit not accepted"
 verdict_of bad -- sh -c 'echo out; exit 3'; [ $? -eq 2 ] || fail "exit 3 accepted"
 grep -q out "$T/bad.log" || fail "load output not in its log"
 verdict_of fork -- sh -c 'sleep 60 & exit 0'; [ $? -eq 2 ] || fail "left-behind worker accepted"
-grep -q 'running in its unit' "$T/fork.err" || fail "worker message"
+grep -q 'left process' "$T/fork.err" || fail "worker message"
 # a TERM-ignoring load still ends at its deadline: RuntimeMaxSec, then KILL after TimeoutStopSec
 SETTLE=10 verdict_of ign -p RuntimeMaxSec=2 -p TimeoutStopSec=2 -- sh -c 'trap "" TERM; while :; do sleep 1; done'
 [ $? -eq 2 ] || fail "deadline did not end a TERM-ignoring load"
@@ -122,6 +150,16 @@ import os, signal, subprocess, sys, time
 src, t, stub, load, sig, after = sys.argv[1:7]
 env = dict(os.environ, PATH=f"{stub}:{os.environ['PATH']}", AC_UNPLUG_PS=f"{t}/ps", AC_UNPLUG_OUT=f"{t}/out")
 env.pop("CUDA_VISIBLE_DEVICES", None)
+unplug = float(os.environ.get("UNPLUG_AT", "0"))
+if unplug:
+    import threading
+    def pull():  # relative to the logger's "UNPLUG NOW" line: an earlier unplug is refused by the script
+        for _ in range(600):
+            if "UNPLUG NOW" in open(f"{t}/e2e.out").read(): break
+            time.sleep(0.05)
+        time.sleep(unplug); open(f"{t}/ps/ACAD/online", "w").write("0")
+    threading.Thread(target=pull, daemon=True).start()
+open(f"{t}/ps/ACAD/online", "w").write("1")
 p = subprocess.Popen(["bash", src, "-d", "6", "-i", "0.5", "-P", "--", "sh", "-c", load], env=env,
                      stdout=open(f"{t}/e2e.out", "w"), stderr=subprocess.STDOUT, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
 if sig:
@@ -141,7 +179,14 @@ e2e 'echo pci_bus_id=0000:01:00.0; sleep 2'; rc=$?
 [ $rc -eq 0 ] && grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "stub run did not finish cleanly (rc=$rc)"; }
 D=$(ls -d "$T"/out/*/ | tail -1); [ "$(wc -l < "$D/samples.csv")" -ge 3 ] || fail "no samples recorded"
 grep -q 'identity verified' "$D/before.txt" || fail "identity not recorded"
-grep -q "overlap of load and unplug is unverified" "$D/events.txt" || fail "early-finished load not flagged"
+grep -q "no AC transition was observed" "$D/events.txt" || fail "no-transition run not flagged"
+# overlap evidence: the load must be seen running AFTER the first AC transition; a later unplug or the same interval never counts
+ov() { UNPLUG_AT=$1 e2e "$2"; D=$(ls -d "$T"/out/*/ | tail -1); [ -f "$D/events.txt" ] && cat "$D/events.txt" || true; }
+LD='echo pci_bus_id=0000:01:00.0;'
+ov 4.5 "$LD sleep 1" | grep -q "not seen running after the first AC transition" || fail "end then unplug not flagged"
+o=$(ov 1.5 "$LD sleep 4"); grep -q "AC 1 -> 0" <<<"$o" || fail "unplug then end: transition not recorded"
+grep -q "unverified" <<<"$o" && fail "unplug then end (load still running after it) flagged"
+ov 0 "$LD sleep 1; printf 0 > $T/ps/ACAD/online" | grep -q "not seen running after the first AC transition" || fail "same interval not flagged"
 [ "$(units_left "$(base_of)")" = 0 ] || fail "units left after a normal run"
 e2e 'echo pci_bus_id=0000:01:00.0; exit 3'; rc=$?
 [ $rc -eq 1 ] && ! grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "failed load gave rc=$rc or printed done"; }
