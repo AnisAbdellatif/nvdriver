@@ -1800,8 +1800,14 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 self.assertEqual(vfio.workload_hashes('python3 /repo/tools/a.py "$GPU_BDF" ${GPU_BDFS}'),
                                  ({"/repo/tools/a.py": h}, None))
                 self.assertEqual(vfio.workload_hashes("nvidia-smi"), ({}, None))
+                (root / "lib").mkdir()
+                (root / "lib/x.so").write_bytes(b"1")
+                h1, why = vfio.workload_hashes("LD_LIBRARY_PATH=/repo/lib:/usr/lib true")
+                self.assertIsNone(why)
+                self.assertTrue(h1["/repo/lib"].startswith("tree-meta:"))
+                (root / "lib/x.so").write_bytes(b"22")  # a changed size changes the digest
+                self.assertNotEqual(vfio.workload_hashes("LD_LIBRARY_PATH=/repo/lib true")[0]["/repo/lib"], h1["/repo/lib"])
                 for cmd, why in (("python3 /repo/tools/a.py /repo/gone", "/repo/gone"),
-                                 ("python3 /repo/tools", "/repo/tools"),
                                  ("cd /repo/tools && python3 a.py", "cd"),
                                  ("python3 /repo/tools/a.py $X", "variable"),
                                  ("python3 /repo/tools/a.py $(date)", "substitution"),

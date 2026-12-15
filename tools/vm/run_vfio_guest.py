@@ -970,6 +970,19 @@ def file_sha256(path: Optional[str]) -> Optional[str]:
         return None
 
 
+def tree_meta_sha256(root: Path) -> str:
+    """Digest of a directory the command names (e.g. a LD_LIBRARY_PATH): relative path, size, mtime_ns and
+    link target of every entry. File contents are NOT read (they can be gigabytes); recorded as "tree-meta:..."."""
+    d = hashlib.sha256()
+    for dirpath, dirs, files in os.walk(root, followlinks=False):
+        dirs.sort()
+        for name in sorted(files):
+            p = os.path.join(dirpath, name)
+            st = os.lstat(p)
+            link = os.readlink(p) if stat.S_ISLNK(st.st_mode) else ""
+            d.update(f"{os.path.relpath(p, root)}\0{st.st_size}\0{st.st_mtime_ns}\0{link}\n".encode())
+    return "tree-meta:" + d.hexdigest()
+
 def workload_hashes(cmd: str) -> Tuple[Dict[str, str], Optional[str]]:
     """(hashes, unresolved_reason). Hashes every `/repo/<file>` the command names, as the guest sees the
     path. Fails closed: a named path that is not a regular file under the checkout, or a form this cannot
@@ -984,7 +997,8 @@ def workload_hashes(cmd: str) -> Tuple[Dict[str, str], Optional[str]]:
         reason = "the command uses a shell variable other than $GPU_BDF/$GPU_BDFS"
     hashes: Dict[str, str] = {}
     for n in sorted(set(re.findall(r"/repo/[^\s'\"();|&:]+", cmd))):
-        h = file_sha256(str(ROOT / n.removeprefix("/repo/")))
+        path = ROOT / n.removeprefix("/repo/")
+        h = tree_meta_sha256(path) if path.is_dir() else file_sha256(str(path))
         if h:
             hashes[n] = h
         elif reason is None:
@@ -2257,6 +2271,12 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         help="Pass through same-slot IOMMU companion functions (e.g. .1 HDA audio) as multifunction VFIO devices",
     )
     ap.add_argument(
+        "--workload",
+        default=None,
+        help="the part of --cmd that is the experiment (a wrapper around it may use shell variables); its /repo "
+        "paths are hashed. Default: all of --cmd",
+    )
+    ap.add_argument(
         "--cmd",
         default='/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"',
         help="Command to execute inside the guest VM ($GPU_BDF is the first GPU BDF, $GPU_BDFS is comma-separated)",
@@ -2385,7 +2405,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     # device's sysfs directory, handed to QEMU), not only the requested BDFs.
     plans = validate_vfio_targets(bdfs, force_unbind=args.force_unbind, sys_root=sys_root)
     lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
-    workload = workload_hashes(args.cmd)
+    workload = workload_hashes(args.workload or args.cmd)
 
     base = {
         "bdf": bdfs[0] if len(bdfs) == 1 else ",".join(bdfs),
@@ -2398,6 +2418,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         # What this arm ran, so an offline comparison can refuse arms that did not run the same thing.
         "config": {
             "cmd": args.cmd,
+            "workload": args.workload,
             "modparams": args.modparams,
             "acpi_pr3": bool(args.acpi_pr3),
             "with_companions": bool(args.with_companions),
