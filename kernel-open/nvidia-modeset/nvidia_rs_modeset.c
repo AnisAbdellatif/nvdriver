@@ -771,6 +771,13 @@ struct nv_rs_vblank_waiter {
 	bool is_hw;
 };
 
+/* What a mode was validated for. No padding: compared with memcmp(). */
+struct nv_rs_kms_accepted_mode {
+	u64 sink_epoch;
+	u32 dpy_id, connector_type, sor_index, fb_format;
+	struct nv_rs_kms_mode_timings mode;
+};
+
 struct nv_rs_kms_head_state {
 	struct nv_rs_kms_device *dev;
 	u32 head;
@@ -807,6 +814,8 @@ struct nv_rs_kms_head_state {
 	u32  hw_fb_format;
 	u32  hw_max_px;		/* C57D+ Window usage bound last programmed; 0 = none */
 	struct nv_rs_kms_mode_timings hw_mode;
+	struct nv_rs_kms_accepted_mode accepted; /* last one that passed; all zero = none */
+	bool accepted_warned;	/* its later validation failure was logged */
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
 	bool hw_disable_cleanup_pending; /* Core detach confirmed; retry DSC teardown + DPMS off only */
@@ -5783,29 +5792,47 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return rc;
 }
 
-/* The DP rules depend on manual mode, which any head's training can latch for the whole GPU. */
-static u8 kms_mode_rules(const struct nv_rs_kms_device *dev)
-{
-	return dev->dp_manual_enabled ? 2U : 1U;
-}
-
+/* A head that is dark, or whose detach is unconfirmed, must be able to come back with the
+ * configuration last accepted on it: a validation that fails then (AUX, DP manual mode latched
+ * by another head) is logged and link training decides. */
 static int kms_validate_commit_locked(struct nv_rs_kms_device *dev,
-				      struct nv_rs_kms_head_commit *commit)
+				      const struct nv_rs_kms_head_commit *commit)
 {
-	int rc = 0;
+	struct nv_rs_kms_head_state *hs = &dev->heads[commit->head];
+	const struct nv_rs_kms_accepted_mode want = {
+		.sink_epoch = commit->sink_epoch,
+		.dpy_id = commit->dpy_id,
+		.connector_type = commit->connector_type,
+		.sor_index = commit->sor_index,
+		.fb_format = commit->fb_format,
+		.mode = commit->mode,
+	};
+	int rc;
 
-	if (commit->mode_validated != kms_mode_rules(dev))
-		rc = kms_validate_mode_locked(dev, commit->dpy_id, commit->connector_type,
-					      commit->sor_index, &commit->mode, commit->fb_format);
-	commit->mode_validated = rc == 0 ? kms_mode_rules(dev) : 0U;
-	return rc;
+	BUILD_BUG_ON(sizeof(want) != 4U * sizeof(u32) + sizeof(u64) + sizeof(want.mode));
+	rc = kms_validate_mode_locked(dev, commit->dpy_id, commit->connector_type,
+				      commit->sor_index, &commit->mode, commit->fb_format);
+	if (rc == 0) {
+		hs->accepted = want;
+		hs->accepted_warned = false;
+		return 0;
+	}
+	if ((hs->hw_active && !hs->hw_detach_pending) ||
+	    memcmp(&hs->accepted, &want, sizeof(want)) != 0)
+		return rc;
+	if (!hs->accepted_warned)
+		pr_warn("nvidia_rs_modeset: head %u is dark and its accepted mode now fails validation (%d) dpy=0x%x; lighting it anyway\n",
+			commit->head, rc, commit->dpy_id);
+	hs->accepted_warned = true;
+	return 0;
 }
 
-static int kms_validate_commit(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_commit *commit)
+static int kms_validate_commit(struct nv_rs_kms_device *dev,
+			       const struct nv_rs_kms_head_commit *commit)
 {
 	int rc;
 
-	if (!dev || !commit)
+	if (!dev || !commit || commit->head >= dev->num_heads)
 		return -EINVAL;
 	mutex_lock(&nv_rs_kms_lock);
 	rc = dev->gpu_removed ? -ENODEV : kms_validate_commit_locked(dev, commit);
@@ -5830,7 +5857,7 @@ static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 }
 
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
-			      struct nv_rs_kms_head_commit *commit)
+			      const struct nv_rs_kms_head_commit *commit)
 {
 	u32 head = commit->head;
 	u32 head_stride = nvdisp_core_is_c9_plus(dev) ? 0x800U : 0x400U;
@@ -6120,9 +6147,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			link_ok = kms_train_dp_link_gsp(dev, commit->dpy_id, sor, head,
 							sor_proto, m, pclk_hz, is_10bpc,
 							hs->hw_dsc_enabled, &hs->pending_dsc_plan);
-			/* Only a DSC plan latches manual mode, and the plan check is the same
-			 * in both modes: the result above still holds for this commit. */
-			commit->mode_validated = kms_mode_rules(dev);
 		}
 		if (!link_ok) {
 			/* Any prior active/pending-detach compressed head was already quiesced
@@ -6511,7 +6535,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 }
 
 static int kms_commit_head(struct nv_rs_kms_device *dev,
-			   struct nv_rs_kms_head_commit *commit)
+			   const struct nv_rs_kms_head_commit *commit)
 {
 	struct nv_rs_kms_head_state *hs;
 	int ret;

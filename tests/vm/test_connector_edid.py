@@ -19,9 +19,15 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 #define NV_RS_KMS_EDID_MAX_BYTES 256
 #define GFP_KERNEL 0
-#define atomic_inc(p) ((*(p))++)
-struct nv_rs_drm_device { void *kms_dev; int sink_gen; };
-struct drm_connector { struct nv_rs_drm_device *dev; int blob; void *edid_blob_ptr; };
+struct nv_rs_drm_device { void *kms_dev; };
+struct drm_connector { struct nv_rs_drm_device *dev; int blob; void *edid_blob_ptr; uint64_t epoch_counter; };
+/* Like the DRM core: an EDID that replaces or removes another one counts, the first one does not. */
+static void set_blob(struct drm_connector *c, int blob)
+{
+    c->epoch_counter += c->blob && c->blob != blob;
+    c->blob = blob;
+    c->edid_blob_ptr = blob ? &c->blob : NULL;
+}
 struct nv_rs_drm_connector { struct drm_connector base; struct { u32 dpy_id; } info; };
 #define to_nv_conn(c) ((struct nv_rs_drm_connector *)(c))
 #define to_nv_drm_dev(d) (d)
@@ -46,14 +52,12 @@ static const struct drm_edid *drm_edid_read_custom(struct drm_connector *c,
     static struct drm_edid edid;
     return read_block(ctx, edid.bytes, 0, sizeof(edid.bytes)) ? NULL : &edid;
 }
-#define drm_edid_connector_update(c, e) ((c)->blob = (e) ? ((const struct drm_edid *)(e))->bytes[0] : 0, \
-    (c)->edid_blob_ptr = (c)->blob ? &(c)->blob : NULL)
+#define drm_edid_connector_update(c, e) set_blob(c, (e) ? ((const struct drm_edid *)(e))->bytes[0] : 0)
 #define drm_edid_connector_add_modes(c) mode_count
 #define drm_edid_free(e) ((void)(e))
 #else
 struct edid { u8 bytes[128]; };
-#define drm_connector_update_edid_property(c, e) ((c)->blob = (e) ? ((const struct edid *)(e))->bytes[0] : 0, \
-    (c)->edid_blob_ptr = (c)->blob ? &(c)->blob : NULL)
+#define drm_connector_update_edid_property(c, e) set_blob(c, (e) ? ((const struct edid *)(e))->bytes[0] : 0)
 #define drm_add_edid_modes(c, e) mode_count
 #endif
 #define drm_add_modes_noedid(c, w, h) ((w) == 1920 && (h) == 1080 ? 2 : 0)
@@ -63,12 +67,13 @@ struct edid { u8 bytes[128]; };
 CASES = r"""
 static void check(struct drm_connector *c, int modes, int blob, int fallback)
 {
-    int gen = c->dev->sink_gen, had = c->blob != 0;
+    uint64_t epoch = c->epoch_counter;
+    int had = c->blob;
 
     preferred_fallback = 0;
     assert(nv_rs_conn_get_modes(c) == modes);
-    /* an EDID that appears or goes away may be another sink */
-    assert(c->dev->sink_gen == gen + (had != (blob != 0)));
+    /* an EDID that appears, changes or goes away may be another sink: counted once */
+    assert(c->epoch_counter == epoch + (had != blob));
     assert(c->blob == blob);
     assert(preferred_fallback == fallback);
 }
@@ -80,6 +85,9 @@ int main(void)
     struct drm_connector *c = &out.base;
 
     check(c, 3, 42, 0);
+    check(c, 3, 42, 0);
+    marker = 44;
+    check(c, 3, 44, 0);
     read_error = -EIO;
     check(c, 2, 0, 1);
     read_error = 0;

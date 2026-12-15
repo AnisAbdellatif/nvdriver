@@ -3696,8 +3696,7 @@ int main(void) {{
             source, "static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t    u32 head, u32 new_dpy_id)\n{"
         )
         commit_fn = "\n".join(extract_function(source, sig) for sig in (
-            "static u8 kms_mode_rules(", "static int kms_validate_commit_locked(",
-            "static int kms_hw_commit_head("))
+            "static int kms_validate_commit_locked(", "static int kms_hw_commit_head("))
         harness = f"""
 #include <assert.h>
 #include <errno.h>
@@ -3781,6 +3780,8 @@ struct nv_rs_kms_mode_timings {{
 struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; }};
 struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
+#define BUILD_BUG_ON(x) _Static_assert(!(x), #x)
+{extract_function(source, "struct nv_rs_kms_accepted_mode {")};
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
     bool hw_hdmi_packets_ok, hw_scanout_live;
@@ -3788,6 +3789,8 @@ struct nv_rs_kms_head_state {{
     u32 hw_hdmi_pkt_tries, hw_max_px;
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings hw_mode;
+    struct nv_rs_kms_accepted_mode accepted;
+    bool accepted_warned;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
 }};
 struct nv_rs_kms_device {{
@@ -3805,7 +3808,8 @@ struct nv_rs_kms_device {{
 struct nv_rs_kms_head_commit {{
     u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
     u64 fb_modifier, primary_dma_addr;
-    u8 tearing, mode_validated;
+    u8 tearing;
+    u64 sink_epoch;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     s32 cursor_x, cursor_y;
@@ -3818,7 +3822,6 @@ static int mock_idle_fail_at = 0; /* 1-based wait that times out, 0 = none */
 static u32 sor_off_writes = 0;
 static bool mock_link_train_ok = true;
 static bool mock_link_train_dsc = false;
-static bool mock_link_train_latches = false; /* manual DP mode, before the training result */
 static bool mock_teardown_ok = true;
 static int mock_power_off_rc = 0;
 static int mock_validate_mode_rc = 0;
@@ -3899,8 +3902,6 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 
     (void)sor; (void)head; (void)proto; (void)m; (void)pclk_hz; (void)is_10bpc; (void)prev_dsc;
     link_train_calls++;
     memset(out_plan, 0, sizeof(*out_plan));
-    if (mock_link_train_latches)
-        dev->dp_manual_enabled = true;
     if (!mock_link_train_ok)
         return false;
     if (mock_link_train_dsc) {{
@@ -4125,53 +4126,52 @@ int main(void) {{
     dev.heads[0].hw_dsc_enabled = true;
     dev.heads[0].hw_dpy_id = 0x2000U;
     ko_before = detach_kickoff_calls;
-    u32 lt_before = link_train_calls;
+    u32 lt_before = link_train_calls, core_class = dev.caps.core_channel_class;
     mock_validate_mode_rc = -EINVAL;
-    c.mode_validated = 0U; /* another mode: the caller drops the earlier result */
     c.head = 0U; c.enable = 1U; c.dpy_id = 0x2000U; c.mode.pixel_clock_khz = 1188000U;
     assert(kms_hw_commit_head(&dev, &c) == -EINVAL);
     assert(detach_kickoff_calls == ko_before && link_train_calls == lt_before);
     assert(dev.heads[0].hw_active && dev.heads[0].hw_dsc_enabled && dev.heads[0].hw_dpy_id == 0x2000U);
 
-    /* 7b. A head the caller turned off for this already validated mode is lit without validating
-     * again (that allocates the DSC plan), and only for a commit that says so. */
+    /* 7b. Nothing was accepted on this head yet: dark or not, a failed validation refuses. */
     memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
     mock_validate_mode_rc = -ENOMEM;
     assert(kms_hw_commit_head(&dev, &c) == -ENOMEM && link_train_calls == lt_before);
-    c.mode_validated = 1U;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
-    assert(link_train_calls == lt_before + 1U && dev.heads[0].hw_active && c.mode_validated == 1U);
 
-    /* 7c. A commit that passed validation and then failed with the head off says so, so its retry
-     * is not refused: old head not detached yet, link training failed, and training that latched
-     * manual DP mode itself. A latch by another head's commit does invalidate it. */
-    for (u32 how = 0U; how < 3U; how++) {{
+    /* 7c. A commit that passed validation and then failed with the head off does not block its own
+     * retry when validation fails later: old head not detached yet, or link training failed. Link
+     * training still decides, and no training runs before the old head is detached. Another mode on
+     * the dark head, and the same mode on the lit head, are refused. */
+    for (u32 how = 0U; how < 2U; how++) {{
         memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
-        dev.dp_manual_enabled = false;
-        c.mode_validated = 0U;
         mock_validate_mode_rc = 0;
         if (how == 0U) {{
+            dev.heads[0].hw_active = true;
             dev.heads[0].hw_detach_pending = true;
             dev.heads[0].hw_dpy_id = 0x0800U;
-            mock_idle_fail_at = 1;
         }}
         mock_link_train_ok = how == 0U;
-        mock_link_train_latches = how == 2U;
-        lt_before = link_train_calls;
-        assert(kms_hw_commit_head(&dev, &c) == (how == 0U ? -EBUSY : -EIO) && mock_idle_fail_at == 0);
-        assert(link_train_calls == lt_before + (how != 0U) && c.mode_validated == (how == 2U ? 2U : 1U));
-        mock_validate_mode_rc = -EINVAL;
-        mock_link_train_ok = true;
-        mock_link_train_latches = false;
-        assert(kms_hw_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active);
-        if (how == 1U) {{
-            memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
-            dev.dp_manual_enabled = true;
-            assert(kms_hw_commit_head(&dev, &c) == -EINVAL && c.mode_validated == 0U);
+        for (u32 again = 0U; again < 2U; again++) {{
+            mock_idle_fail_at = how == 0U;
+            lt_before = link_train_calls;
+            assert(kms_hw_commit_head(&dev, &c) == (how == 0U ? -EBUSY : -EIO) && mock_idle_fail_at == 0);
+            assert(link_train_calls == lt_before + how && dev.heads[0].accepted_warned == again);
+            mock_validate_mode_rc = -EINVAL;
         }}
+        mock_link_train_ok = true;
+        c.mode.vtotal++;
+        assert(kms_hw_commit_head(&dev, &c) == -EINVAL);
+        c.mode.vtotal--; c.sink_epoch++;
+        assert(kms_hw_commit_head(&dev, &c) == -EINVAL && link_train_calls == lt_before + how);
+        c.sink_epoch--;
+        assert(kms_hw_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && !dev.heads[0].hw_detach_pending);
+        dev.heads[0].hw_max_px = 1U; /* forces a modeset on the lit head */
+        ko_before = detach_kickoff_calls;
+        dev.caps.core_channel_class = 0xc57dU;
+        assert(kms_hw_commit_head(&dev, &c) == -EINVAL && dev.heads[0].hw_active);
+        assert(detach_kickoff_calls == ko_before);
+        dev.caps.core_channel_class = core_class;
     }}
-    dev.dp_manual_enabled = false;
-    c.mode_validated = 0U;
     mock_validate_mode_rc = 0;
 
     /* 8. Arch Minor: Authorized DPMS ON cancels A's pending power-off while keeping DSC cleanup
