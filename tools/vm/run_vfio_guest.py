@@ -844,6 +844,9 @@ def decide_state(*, guest_started: bool, reaped: bool, signal_seen: bool, raised
         return "errored"
     return "passed" if passed else "failed"
 
+class OutputRefused(ValueError):
+    """The report path was refused before anything was published (foreign file, link, alias)."""
+
 class QemuStillRunning(Exception):
     """QEMU could not be confirmed gone: it may still hold the GPU and the PCI lock."""
     def __init__(self, pid: int, message: Optional[str] = None) -> None:
@@ -915,7 +918,10 @@ def run_lifecycle(
     was published as started."""
     phase = phase if phase is not None else {}
     ident = {"run_id": run_id, **base}
-    publish_json(report_out, {**ident, "state": "started", "passed": False}, tool)
+    try:
+        publish_json(report_out, {**ident, "state": "started", "passed": False}, tool)
+    except ValueError as exc:
+        raise OutputRefused(str(exc)) from exc
     fields: Dict[str, Any] = {}
     error: Optional[str] = None
     exc_to_raise: Optional[BaseException] = None
