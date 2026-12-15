@@ -38,9 +38,9 @@ struct nv_rs_kms_memory { u32 rm_ctxdma_handle; };
 struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct sg_table *import_sgt;
                           struct nv_rs_kms_memory *kms_mem; };
 #define NV_RS_KMS_CONN_HDMI 2
-#define NV_RS_KMS_CONN_VIRTUAL 6
+#define NV_RS_KMS_CONN_DP 1
 struct nv_rs_drm_device { u64 modifiers[8]; struct { u32 window_channel_class; } caps; u32 num_connectors;
-                          struct { struct { u32 type; } info; } connectors[2]; };
+                          struct { struct { u32 type; uint8_t is_virtual; } info; } connectors[2]; };
 struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
 struct drm_plane { int type; struct drm_device *dev; };
@@ -119,9 +119,11 @@ static void check_no_scanout_source(void) {
 /* Before C97E a primary needs a ContextDMA: imports and native buffers without one are refused
  * at check time, a native buffer with one is accepted; the cursor plane is not affected.  A
  * device with only virtual connectors (no Window class, KMS programs no Window) accepts both. */
-static void check_pre_c97e(u32 window_class, u32 conn_type, bool imported, u32 ctxdma, int primary_error) {
+static void check_pre_c97e(u32 window_class, bool is_virtual, bool imported, u32 ctxdma, int primary_error) {
+    /* KMS types its virtual fallback DP (kms_query_connectors) and marks it is_virtual. */
     struct drm_device dev = { .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID}, .nv.caps = {window_class},
-                              .nv.num_connectors = 1, .nv.connectors = {{{conn_type}}} };
+                              .nv.num_connectors = 1,
+                              .nv.connectors = {{{is_virtual ? NV_RS_KMS_CONN_DP : NV_RS_KMS_CONN_HDMI, is_virtual}}} };
     struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
     struct scatterlist sg = {.len = 8192};
     struct sg_table sgt = {.nents = 1, .sgl = &sg};
@@ -143,12 +145,12 @@ static void check_pre_c97e(u32 window_class, u32 conn_type, bool imported, u32 c
     free(fb);
 }
 int main(void) {
-    check_pre_c97e(0xc67e, NV_RS_KMS_CONN_HDMI, true, 0, -EINVAL);
-    check_pre_c97e(0xc67e, NV_RS_KMS_CONN_HDMI, false, 0, -EINVAL);
-    check_pre_c97e(0xc67e, NV_RS_KMS_CONN_HDMI, false, 0x1234, 0);
-    check_pre_c97e(0, NV_RS_KMS_CONN_VIRTUAL, true, 0, 0);
-    check_pre_c97e(0, NV_RS_KMS_CONN_VIRTUAL, false, 0, 0);
-    check_pre_c97e(0xc67e, NV_RS_KMS_CONN_VIRTUAL, true, 0, 0);
+    check_pre_c97e(0xc67e, false, true, 0, -EINVAL);
+    check_pre_c97e(0xc67e, false, false, 0, -EINVAL);
+    check_pre_c97e(0xc67e, false, false, 0x1234, 0);
+    check_pre_c97e(0, true, true, 0, 0);
+    check_pre_c97e(0, true, false, 0, 0);
+    check_pre_c97e(0xc67e, true, true, 0, 0);
     check_no_scanout_source();
     check(1, 2, 4096, 8192, true, 0, -EINVAL);
     check(2, 2, 4096, 8192, true, 0, -EINVAL);
@@ -179,6 +181,16 @@ class ImportedFramebufferTest(unittest.TestCase):
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input="\n".join([MOCK, *callbacks, CASES]), text=True, check=True)
             subprocess.run([probe], cwd=directory, check=True)
+
+    def test_only_the_kms_virtual_fallback_is_marked_virtual(self):
+        """The virtual-only DRM cases above rely on KMS marking its fallback connectors, and on
+        the DRM detect refresh carrying the mark."""
+        kms = (DRIVER.parents[1] / "nvidia-modeset/nvidia_rs_modeset.c").read_text()
+        query = definition(kms, "static int kms_query_connectors(", "\n}")
+        fallback = query[query.index("if (count == 0) {"):]
+        self.assertEqual(query.count("is_virtual"), 1)
+        self.assertIn("c->is_virtual = 1;", fallback[:fallback.index("*out_count = count;")])
+        self.assertIn("nv_conn->info.is_virtual = conns[i].is_virtual;", DRIVER.read_text())
 
 
 if __name__ == "__main__":

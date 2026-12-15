@@ -2786,14 +2786,15 @@ typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 #endif
 #endif
 
-/* KMS exposes virtual connectors only on a device without physical ones, and kms_hw_commit_head
- * programs no Window there, so only a non-virtual connector means the fb is really scanned out. */
+/* KMS exposes its virtual fallback connectors (typed DP for userspace, marked is_virtual) only on a
+ * device without physical ones, and kms_hw_commit_head programs no Window there, so only a
+ * non-virtual connector means the fb is really scanned out. */
 static bool nv_rs_drm_has_physical_connector(const struct nv_rs_drm_device *nv_dev)
 {
 	u32 ci;
 
 	for (ci = 0; ci < nv_dev->num_connectors; ci++)
-		if (nv_dev->connectors[ci].info.type != NV_RS_KMS_CONN_VIRTUAL)
+		if (!nv_dev->connectors[ci].info.is_virtual)
 			return true;
 	return false;
 }
@@ -3492,6 +3493,7 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 						nv_conn->info.connected = conns[i].connected;
 						nv_conn->info.sor_index = conns[i].sor_index;
 						nv_conn->info.type = conns[i].type;
+						nv_conn->info.is_virtual = conns[i].is_virtual;
 						break;
 					}
 				}

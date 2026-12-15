@@ -3023,6 +3023,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 			c->type = NV_RS_KMS_CONN_DP;
 			c->display_type = 2u; /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_DFP */
 			c->connected = 1;
+			c->is_virtual = 1;
 		}
 	}
 

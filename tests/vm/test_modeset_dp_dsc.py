@@ -2829,7 +2829,7 @@ struct nv0073_specific_get_connector_data_params {{
 }};
 struct nv_rs_kms_connector_info {{
     u32 dpy_id, physical_index, sor_index, possible_heads, type;
-    u8 display_type, connected, internal;
+    u8 display_type, connected, internal, is_virtual;
 }};
 struct nv_rs_kms_device {{
     bool gpu_removed;
