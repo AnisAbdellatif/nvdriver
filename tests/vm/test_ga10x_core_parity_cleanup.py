@@ -137,6 +137,36 @@ def binding_cases():
         os.rmdir(d)
 
 
+def hwmon_and_staging_cases():
+    import atexit, tempfile
+    # hwmon: two nvdriver nodes, the one bound to the tested BDF must be chosen; unknown BDF finds nothing
+    root = tempfile.mkdtemp()
+    for i, bdf in enumerate(("0000:01:00.0", "0000:b3:00.0")):
+        hw = os.path.join(root, f"hwmon{i}")
+        os.makedirs(os.path.join(root, "pci", bdf))
+        os.mkdir(hw)
+        open(os.path.join(hw, "name"), "w").write("nvdriver\n")
+        os.symlink(os.path.join(root, "pci", bdf), os.path.join(hw, "device"))
+    must(m.find_hwmon("00000000:B3:00.0", root) == os.path.join(root, "hwmon1"), "wrong hwmon for b3")
+    must(m.find_hwmon("0000:01:00.0", root) == os.path.join(root, "hwmon0"), "wrong hwmon for 01")
+    must(m.find_hwmon("0000:99:00.0", root) is None, "hwmon found for an absent device")
+    must(m.find_hwmon("", root) == os.path.join(root, "hwmon0"), "unbound lookup")
+    # staging tree: only the re-exec'd owner registers removal
+    reg = []
+    orig = atexit.register
+    m.atexit.register = lambda *a: reg.append(a)
+    try:
+        os.environ.pop("GA10X_PM_TMPDIR_OWNED", None)
+        os.environ["GA10X_PM_TMPDIR"] = "/tmp/x-staged"
+        must(not m.own_staging_tree_after_reexec() and not reg, "removal registered for a user-supplied dir")
+        os.environ["GA10X_PM_TMPDIR_OWNED"] = "1"
+        must(m.own_staging_tree_after_reexec() and reg and reg[0][1] == "/tmp/x-staged", "owner did not register removal")
+    finally:
+        m.atexit.register = orig
+        os.environ.pop("GA10X_PM_TMPDIR_OWNED", None)
+        os.environ.pop("GA10X_PM_TMPDIR", None)
+
+
 def main():
     # graph: launch fails after BeginCapture -> capture ended, stream/buffers released, original error kept
     cu = FakeCU(); g = FakeG(cu, launch_fails=True)
@@ -185,6 +215,7 @@ def main():
 
     pm_cycle_cases()
     binding_cases()
+    hwmon_and_staging_cases()
     print("ga10x_core_parity cleanup: ok")
 
 

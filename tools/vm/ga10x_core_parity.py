@@ -71,6 +71,14 @@ def pm_tmp_dir(create=False):
     return None
 
 
+def own_staging_tree_after_reexec():
+    """The re-exec'd top-level run removes the tree the first process staged (its atexit never ran)."""
+    if os.environ.get("GA10X_PM_TMPDIR_OWNED") == "1" and os.environ.get("GA10X_PM_TMPDIR"):
+        atexit.register(shutil.rmtree, os.environ["GA10X_PM_TMPDIR"], True)
+        return True
+    return False
+
+
 def load_lib(name):
     if os.environ.get("GA10X_RAM_STAGED") == "1":
         dst = pm_tmp_dir()
@@ -1048,9 +1056,9 @@ def bdf_key(s):
     return s.lower()[-12:]
 
 
-def find_hwmon(bdf=""):
+def find_hwmon(bdf="", root="/sys/class/hwmon"):
     """The nvdriver hwmon node; when the tested PCI address is known it must be the node of THAT device."""
-    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+    for d in sorted(glob.glob(os.path.join(root, "hwmon*"))):
         try:
             if open(os.path.join(d, "name")).read().strip() != "nvdriver":
                 continue
@@ -1472,9 +1480,8 @@ def main():
     ap.add_argument("--mem-handle", help=argparse.SUPPRESS)
     ap.add_argument("--evt-handle", help=argparse.SUPPRESS)
     args = ap.parse_args()
-    if not args.mode and os.environ.get("GA10X_PM_TMPDIR_OWNED") == "1" and os.environ.get("GA10X_PM_TMPDIR"):
-        # we are the re-exec'd top-level run of a tree the first process staged (its atexit never ran): remove it at the end
-        atexit.register(shutil.rmtree, os.environ["GA10X_PM_TMPDIR"], True)
+    if not args.mode:
+        own_staging_tree_after_reexec()
     if args.allow_power_limit_test:
         os.environ["GA10X_ALLOW_POWER_LIMIT_TEST"] = "1"
     if args.mode == "ipc" and not (args.mem_handle and args.evt_handle):
