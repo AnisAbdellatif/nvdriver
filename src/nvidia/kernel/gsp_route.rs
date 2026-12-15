@@ -5335,8 +5335,10 @@ fn post_alloc_virtual_sparse(
     if g.mem.sparsify_range(root, range.base, len).is_err() {
         return Some(ST_NO_MEMORY);
     }
-    let _ = g.mem.fb_flush();
-    let _ = g.mem.tlb_invalidate(root);
+    // The sparse entries stay on an error: they map no memory and a later mapping replaces them.
+    if g.mem.flush_and_invalidate(root, false).is_err() {
+        return Some(ST_TIMEOUT);
+    }
     trace(
         b"sparse virtual alloc -> GA10x PT (handle, va_hi, pages, space)\0",
         handle,

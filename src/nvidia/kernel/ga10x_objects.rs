@@ -1113,22 +1113,21 @@ pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) -> 
 
 /// Clears the PTEs of the `(va, len)` ranges `maps` under `root` (0 entries: not mapped) and
 /// retires them. Returns `false` when the GPU may still reach what they mapped. `root` is live or
-/// quarantined (its tables exist), or 0: never mapped, or the space went first ([`retire_vas`]).
+/// quarantined (its tables exist), or 0: the space went first ([`retire_vas`]), or RM mapped nothing.
+/// In an externally owned space UVM mapped the buffers and cleared the PTEs, so the invalidate is
+/// needed there too, and it covers every space.
 #[inline(never)]
 #[must_use]
 fn retire_ctx_maps(g: &mut Ga10xGpu, root: u64, maps: &[(u64, u64)]) -> bool {
     let mapped = |&&(va, len): &&(u64, u64)| va != 0 && len != 0;
-    if root == 0 || !maps.iter().any(|m| mapped(&m)) {
-        return true;
-    }
-    for &(va, len) in maps.iter().filter(mapped) {
+    for &(va, len) in maps.iter().filter(|_| root != 0).filter(mapped) {
         let mut off = 0u64;
         while off < len {
             g.mem.unmap4k(root, va + off);
             off += 0x1000;
         }
     }
-    g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate_downgrade(0).is_ok()
+    g.mem.flush_and_invalidate(0, true).is_ok()
 }
 
 /// Frees the video memory `bufs` `(pa, size)` (0 entries: none) once `retired`; otherwise leaks it
@@ -1221,8 +1220,8 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     let ctx_map_len = g.objs.tsg[i].ctx_map_len;
     g.sys.free(m0, mthd_size);
     g.sys.free(m1, mthd_size);
-    let retired = unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
     if ctx_promoted {
+        let retired = unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
         free_ctx_bufs(g, retired, &ctx, &ctx_size);
     }
     let t = &mut g.objs.tsg[i];
@@ -2396,12 +2395,11 @@ pub(crate) fn media_object_alloc(
                 }
                 off += 0x1000;
             }
-            if let Err(err) = g.mem.fb_flush() {
+            if let Err(err) = g.mem.flush_and_invalidate(vas_root, false) {
                 let retired = retire_ctx_maps(g, vas_root, &[(va, sz)]);
                 free_or_leak(g, retired, &[(pa, sz)]);
                 return Err(err);
             }
-            let _ = g.mem.tlb_invalidate(vas_root);
             fw::wr64(p, 0x18, va).map_err(e)?;
             fw::wr32(p, 0x28, 0).map_err(e)?;
         } else {
@@ -3166,6 +3164,24 @@ mod tests {
         }
     }
 
+    /// In an externally owned space UVM maps the buffers, so RM has no root for them.
+    #[test]
+    fn ctx_buffers_uvm_mapped_are_freed_only_after_an_invalidate() {
+        use crate::ga10x_mem::test_regs::{invalidates, set_stuck};
+        for stuck in [0, fw::UFLUSH_FB_FLUSH, fw::VF_MMU_INVALIDATE] {
+            with_space(0x0007_0015, |g| {
+                let t = &mut g.objs.tsg[0];
+                (t.handle, t.client, t.ctx_promoted) = (1, CLIENT, true);
+                (t.ctx, t.ctx_size) = ([BUF, 0, 0], [0x1000, 0, 0]);
+                set_stuck(stuck);
+                tsg_release(g, 0);
+                assert_eq!(invalidates() == 1, stuck != fw::VF_MMU_INVALIDATE, "{stuck:#x}");
+                assert_eq!(g.mem.test_page_used(BUF), stuck != 0, "{stuck:#x}");
+                set_stuck(0);
+            });
+        }
+    }
+
     #[test]
     fn a_space_released_first_is_forgotten_once_retired_and_kept_while_quarantined() {
         use crate::ga10x_mem::test_regs::set_stuck;
@@ -3177,10 +3193,8 @@ mod tests {
             assert!(!g.mem.test_page_used(ROOT));
             assert_eq!(g.objs.chan[0].flcn_ctx_root, 0);
             assert_eq!(g.objs.tsg[0].ctx_map_root, 0);
-            set_stuck(fw::VF_MMU_INVALIDATE); // nothing to invalidate: freed regardless
             chan_release(g, 0);
             assert!(!g.mem.test_page_used(BUF));
-            set_stuck(0);
         });
         // quarantined: tables and buffers stay until an invalidate completes
         with_space(0x0007_0014, |g| {

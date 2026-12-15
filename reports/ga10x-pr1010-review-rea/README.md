@@ -116,7 +116,8 @@ Tags: [A] objdump of `nv-kernel.o_binary` 580.178.04, [S] open source of the sam
   failure is a failed unmap (pages kept). The bridge returns the stock flag.
 - Differences from stock, all on the safe side: the map-side evict also runs on GA100 and later; the unmap-side evict
   is decided per GPU (any such PTE since boot), not per mapping, and also runs on Turing; after an L2 operation
-  timed out, the next ones wait 10 ms instead of 4 s until one succeeds.
+  timed out, the next ones wait 10 ms for L2 instead of 4 s until one succeeds. The FB flush before it has its own limit
+  (100 ms) and neither counts against the L2 limit nor marks L2 as stuck.
 - Round 3 added the fourth UVM site: the FECS event buffer, which `mmu_v2::channel_resource_pte` maps `VOL = 0`. Which
   `VOL` stock UVM picks for that buffer was not derived. The `VOL = 0` itself is master's (`channel_resource_pte` is not
   changed by this PR); the evict is what that PTE needs.
@@ -135,6 +136,25 @@ Every call in `uvm_node.rs` that reaches changed code for a managed range, on a 
 | call | before (master) | after (this PR) | on failure before / after |
 |---|---|---|---|
 | `flush_gpu_tlb`, `flush_gpu_tlb_trylock` in `free_managed_range_slot`, the drain, the mmap flush, the failed-mmap flush, `managed_unmap_gpu`, prefetch | invalidate, upgrade form | FB flush, invalidate in downgrade form (also when the FB flush failed), L2 evict if GPU-cached sysmem was ever mapped | result dropped, pages freed / the same. The invalidate is issued in the same cases, and the downgrade form also waits for the GPU's outstanding writes. Not worse |
-| the same calls, time under the locks on a stuck GPU | up to 200 ms | plus up to 100 ms (FB flush), and 4 s for the first stuck L2 evict, then 10 ms each | longer wait, **worse** for latency only |
-| `flush_gpu_tlb_completed` in a 2 MiB split during an eager mmap | fails if the invalidate timed out | also fails if the FB flush or the L2 evict timed out | mmap fails with `NO_MEMORY`, its pages are freed before the flush / the same. Fails **more often**; the pages were mapped only inside that mmap |
-| `flush_tlb_checked`, `ensure_tlb_clean` of external maps and unmaps (they mark the tree) | fails if the invalidate timed out | also fails if the FB flush or the L2 evict timed out | eager mmap refused (`BUSY_RETRY`) and faults of that tree cancelled until a checked flush completes / the same. Happens **more often**; no page is freed |
+| the same calls, time under the locks on a stuck GPU | up to 200 ms | plus up to 100 ms (FB flush), and 4 s for the first stuck L2 evict, then 10 ms each (a stuck FB flush: 100 ms each time) | longer wait, **worse** for latency only |
+| `flush_gpu_tlb_completed` in a 2 MiB split during an eager mmap, a prefetch or a migrate | fails if the invalidate timed out | also fails if the FB flush or the L2 evict timed out | mmap fails with `NO_MEMORY`, its pages are freed before the flush / the same. Fails **more often**; the pages were mapped only inside that mmap. Prefetch and migrate return `NO_MEMORY` and free no page |
+| `flush_tlb_checked`, `ensure_tlb_clean` (external maps and unmaps mark the tree; prefetch, migrate and `set_page_directory` check the mark) | fails if the invalidate timed out | also fails if the FB flush or the L2 evict timed out | eager mmap refused (`BUSY_RETRY`) and faults of that tree cancelled, prefetch, migrate and page-directory registration refused, until a checked flush completes / the same. Happens **more often**; no page is freed |
+
+## Context buffers: when their memory is freed
+
+- `[S]` Stock `uvm_va_range_destroy_channel` (`nvidia-uvm/uvm_va_range.c:529-541`) clears the PTEs of a channel's buffers
+  with a membar for a downgrade. `unmap_channel_resource` now invalidates too; a failure closes the tree to new
+  mappings, as for an external unmap.
+- RM frees the buffers. It invalidates every space first (`retire_ctx_maps`), also when UVM and not RM mapped them, and
+  keeps the buffers when that fails. On master neither side invalidated.
+- The sparse allocation and the media context now report a failed invalidate instead of dropping it. Reasoned only: no
+  test runs these two calls with a stuck register.
+
+Buffers kept after a failure (`free_or_leak`) are a known limit. At most one Falcon buffer or three GR buffers stay per
+failed release. They are in the kernel-side area, which is fixed at boot:
+
+- The area comes back as a whole. `Ga10xMem::init` builds a new, zeroed page map at every GSP boot. After a failed
+  teardown the old instance is kept in its quarantined slot (`retire_gpu`), and nothing allocates from it again.
+- A full area is an allocation error: `alloc_inner` returns `None`, which the channel, GR and media allocations return
+  as `NO_MEMORY` or `ENOMEM`. `int_used` only grows with pages marked in the map, so it cannot exceed the area. An FB flush that
+  stays stuck makes every allocation fail before anything more can be kept.

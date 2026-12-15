@@ -17,6 +17,7 @@
 //!  - VA spaces whose page tables the kernel side owns, with GSP-RM's server-reserved range.
 //!
 //! Callers hold the RM API node's lock, or are the boot before the GPU is published.
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -376,10 +377,17 @@ impl Ga10xMem {
     /// Hopper/Blackwell), which `fb_flush()` (BAR0 `0x70000`) is not proven equal to.
     #[inline(never)]
     pub fn flush_l2_sysmem(&self) -> Result<(), i32> {
-        let limit_us = fw::l2_cache_op_limit_us(self.l2_stuck.load(Ordering::Relaxed));
-        let end = crate::ga10x_gsp::now_ns() + limit_us * 1000;
+        // The FB flush has its own limit: a slow one must not use up the L2 limit, and a failed one
+        // says nothing about L2. `end` is 0 until it completed.
+        let end = Cell::new(0);
+        let fb_flush = || {
+            self.fb_flush()?;
+            let limit_us = fw::l2_cache_op_limit_us(self.l2_stuck.load(Ordering::Relaxed));
+            end.set(crate::ga10x_gsp::now_ns() + limit_us * 1000);
+            Ok(())
+        };
         let expired = || {
-            if crate::ga10x_gsp::now_ns() > end {
+            if crate::ga10x_gsp::now_ns() > end.get() {
                 return true;
             }
             crate::ga10x_gsp::busy_us(1);
@@ -390,19 +398,21 @@ impl Ga10xMem {
                 expired,
                 ETIMEDOUT,
                 EIO,
-                || self.fb_flush(),
+                fb_flush,
                 |reg| self.regs.try_rd(reg).ok(),
             )
         } else {
             fw::flush_l2_sysmem_tu102(
                 expired,
                 ETIMEDOUT,
-                || self.fb_flush(),
+                fb_flush,
                 |reg, val| self.regs.wr(reg, val),
                 |reg| self.regs.rd(reg),
             )
         };
-        self.l2_stuck.store(done.is_err(), Ordering::Relaxed);
+        if end.get() != 0 {
+            self.l2_stuck.store(done == Err(ETIMEDOUT), Ordering::Relaxed);
+        }
         done
     }
 
@@ -1984,6 +1994,7 @@ pub(crate) mod test_regs {
 
     unsafe extern "C" {
         fn nv_rs_test_regs(on: bool, stuck: u32);
+        fn nv_rs_test_regs_busy(reg: u32, reads: u32);
         fn nv_rs_test_l2_evicts() -> u32;
         fn nv_rs_test_tlb_invalidates() -> u32;
     }
@@ -2004,6 +2015,11 @@ pub(crate) mod test_regs {
     /// Makes `reg` read all ones (0: none) and zeroes the evict count.
     pub(crate) fn set_stuck(reg: u32) {
         unsafe { nv_rs_test_regs(true, reg) };
+    }
+
+    /// Makes the next `reads` reads of `reg` all ones, until the next [`set_stuck`]. At most two registers.
+    pub(crate) fn set_busy(reg: u32, reads: u32) {
+        unsafe { nv_rs_test_regs_busy(reg, reads) };
     }
 
     /// L2 evicts issued since the last [`set_stuck`].
@@ -2092,6 +2108,29 @@ mod tests {
             assert_eq!(mem.flush_l2_sysmem(), Ok(()));
             set_stuck(fw::NV_UFLUSH_L2_FLUSH_DIRTY);
             assert!(elapsed_us(fail) >= fw::L2_CACHE_OP_TIMEOUT_US);
+        });
+    }
+
+    #[test]
+    fn the_fb_flush_neither_uses_the_l2_limit_nor_marks_l2_stuck() {
+        with_regs(|| {
+            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
+            let mem = mem.get();
+            for v3 in [false, true] {
+                mem.v3 = v3;
+                // a failed FB flush leaves the next L2 operation its full limit
+                set_stuck(fw::UFLUSH_FB_FLUSH);
+                assert_eq!(mem.flush_l2_sysmem(), Err(ETIMEDOUT));
+                assert!(!mem.l2_stuck.load(Ordering::Relaxed));
+                // after an L2 timeout, an FB flush longer than the short limit still leaves L2 all of it
+                mem.l2_stuck.store(true, Ordering::Relaxed);
+                set_stuck(0);
+                set_busy(fw::UFLUSH_FB_FLUSH, 1030); // past the 1000 fast reads each one takes 1 ms or more
+                set_busy(if v3 { fw::GH100_L2_CLEAN_TICKET.1 } else { fw::NV_UFLUSH_L2_FLUSH_DIRTY }, 1);
+                let took = elapsed_us(|| assert_eq!(mem.flush_l2_sysmem(), Ok(())));
+                assert!(took > fw::L2_CACHE_OP_RETRY_US, "{took}");
+                assert!(!mem.l2_stuck.load(Ordering::Relaxed));
+            }
         });
     }
 }

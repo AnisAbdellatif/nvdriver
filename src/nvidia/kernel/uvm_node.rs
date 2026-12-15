@@ -2529,6 +2529,11 @@ impl Backend for KernelUvmBackend {
             for i in 0..(size / PAGE_4K) {
                 tree.unmap_page_4k(va + i * PAGE_4K);
             }
+            // As stock `uvm_va_range_destroy_channel` does. A failure closes the tree to new mappings; RM
+            // invalidates again, and checks it, before it frees the buffers (`retire_ctx_maps`).
+            if tree.flush_tlb_checked().is_err() {
+                tree.tlb_rollback_pending = true;
+            }
         }
         Ok(())
     }
@@ -4085,6 +4090,38 @@ mod tests {
         assert_eq!(read_pte(&trees[0], base), 3);
         trees[0].destroy(&mut pools);
         pools.pools.clear_and_free();
+    }
+
+    #[test]
+    fn unmapping_a_channel_resource_invalidates_and_a_failure_closes_the_tree() {
+        use crate::ga10x_mem::test_regs::{invalidates, set_stuck, with_regs};
+        const GPU: u32 = 0x0007_0021;
+        const TOKEN: u64 = 0x100_0000_0021;
+        with_regs(|| {
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+                    assert!(trees.is_empty());
+                    assert!(trees.push(SysmemPageTree::new()).is_some());
+                    let tree = &mut trees.as_mut_slice()[0];
+                    (tree.active, tree.owner, tree.token, tree.gpu_id) = (true, 1, TOKEN, GPU);
+                    assert_eq!(tree.alloc_page(0), Some(0));
+                    for (stuck, failed) in [(0, false), (nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE, true)] {
+                        assert!(tree.write_pte_4k(PAGE_4K, 1));
+                        set_stuck(stuck);
+                        KernelUvmBackend::default().unmap_channel_resource(TOKEN, PAGE_4K, PAGE_4K).unwrap();
+                        assert_eq!(read_pte(tree, PAGE_4K), 0);
+                        assert_eq!(invalidates() == 1, !failed);
+                        assert_eq!(tree.tlb_rollback_pending, failed);
+                    }
+                    set_stuck(0);
+                    assert_eq!(tree.ensure_ready(), Ok(()));
+                    let mut pools = SemaphorePoolTable::new();
+                    tree.destroy(&mut pools);
+                    trees.clear_and_free();
+                })
+            })
+        });
     }
 
     #[test]
