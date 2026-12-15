@@ -215,7 +215,7 @@ PROBE="${REPO_ROOT}/target/desktop-gl-vk-probe"
 if [ -x "${PROBE}" ]; then
     check --gpu "gl_egl_gbm_probe" run_gl_egl_gbm_probe
 else
-    echo "SKIP: ${PROBE} not built"
+    echo "SKIP: ${PROBE} not built (mkdir -p target && gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl)"
 fi
 
 echo "=== 4b. OpenGL ES depth+stencil (S8Z24) clear & readback ==="

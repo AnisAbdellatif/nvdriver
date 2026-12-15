@@ -4,9 +4,9 @@
  * for nvdriver/nvdriver (nvidia_rs_drm.ko + nvidia_rs_modeset.ko).
  *
  * Build (dynamic):
- *   gcc -O2 -Wall -Wextra -o target/desktop-drm-smoke tools/desktop_drm_smoke.c
+ *   mkdir -p target && gcc -O2 -Wall -Wextra -o target/desktop-drm-smoke tools/desktop_drm_smoke.c
  * Build (static, for initramfs / QEMU guest):
- *   gcc -static -O2 -Wall -Wextra -o target/desktop-drm-smoke tools/desktop_drm_smoke.c
+ *   mkdir -p target && gcc -static -O2 -Wall -Wextra -o target/desktop-drm-smoke tools/desktop_drm_smoke.c
  *
  * Usage:
  *   desktop-drm-smoke [--connector <name>] [drm_card_path [modeset_dev_path]]

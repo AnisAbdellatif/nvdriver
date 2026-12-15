@@ -5,7 +5,7 @@
  * 580.178.04 as well as nvdriver (for ioctl capture and parity comparison).
  *
  * Build:
- *   gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl
+ *   mkdir -p target && gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl
  *
  * Usage:
  *   desktop-gl-vk-probe [drm_render_node] [--egl-device] [--only-gles|--only-vk|--with-vk]
