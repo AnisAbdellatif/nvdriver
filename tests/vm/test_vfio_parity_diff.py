@@ -152,6 +152,17 @@ class VfioParityDiffTests(unittest.TestCase):
             [{"channel": "0000:00:04.0/power1_average", "stock": "12500000", "rust": "11200000"}],
         )
 
+    def test_other_hwmon_devices_do_not_change_channel_naming(self) -> None:
+        def log(gpu: str, extra: str) -> str:
+            return ("PASS smoke ok\n" + _smi_block("1530 MHz") + f"{vdiff.HWMON_START}\n{gpu}\n{extra}\n{vdiff.HWMON_END}\n")
+        ok = {"passed": True, "elapsed_ms": 100.0}
+        s_log = log("nvidia@0000:00:04.0:power1_average=12500000", "coretemp@0000:00:18.3:temp1_input=40000")
+        r_log = log("nvdriver:power1_average=11200000", "k10temp:temp1_input=41000")  # untagged GPU + a CPU device
+        res = vdiff.compare_artifacts(ok, s_log, ok, r_log)
+        self.assertEqual(res["hwmon_diff"]["value_diffs"],
+                         [{"channel": "power1_average", "stock": "12500000", "rust": "11200000"}])
+        self.assertEqual((res["hwmon_diff"]["missing_in_rust"], res["hwmon_diff"]["extra_in_rust"]), ([], []))
+
     def test_partial_multi_gpu_hwmon_keeps_consistent_keys(self) -> None:
         s_log = (
             "PASS smoke ok\n" + _smi_block("1530 MHz")
@@ -281,6 +292,16 @@ class VfioParityDiffTests(unittest.TestCase):
             arm.assert_not_called()
             self.assertEqual(rom.read_bytes(), b"ROM")
 
+    def test_live_output_naming_the_guest_kernel_cache_is_refused_before_any_arm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kernel = root / "target/vm/vmlinuz"  # absent: a naive guard sees nothing to alias, the run would create it empty
+            with mock.patch.object(vdiff, "ROOT", root), mock.patch.object(vdiff._rvg(), "VMLINUZ", kernel), \
+                    mock.patch.object(vdiff, "run_vfio_arm") as arm, self.assertRaises(SystemExit):
+                vdiff.main(["-o", str(kernel)])
+            arm.assert_not_called()
+            self.assertFalse(kernel.exists())
+
     def test_volatile_type_and_class_changes_stay_strict(self) -> None:
         vol = {"gpu_temp"}
         for stock, rust in (("41 C", ["41 C", "42 C"]), ("41 C", "error 999")):
@@ -307,15 +328,42 @@ class VfioParityDiffTests(unittest.TestCase):
         strict, vol = vdiff.diff_nested({"temperature": {"gpu_temp": "41 C"}}, {"temperature": {"gpu_temp": "44 C"}})
         self.assertEqual((strict, len(vol)), ([], 1))
 
+    def test_indexed_volatile_readings_keep_the_rule_and_shape_stays_strict(self) -> None:
+        vol = {"gpu_temp"}
+        two = lambda a, b: {"gpu_temp": [a, b]}  # noqa: E731
+        strict, v = vdiff.diff_nested(two("41 C", "42 C"), two("43 C", "42 C"), volatile_fields=vol)
+        self.assertEqual((strict, [d["field"] for d in v]), ([], ["gpu_temp[0]"]))
+        for rust in ({"gpu_temp": ["41 C"]}, two("41 C", "42 W"), two("41 C", "N/A")):
+            strict, _ = vdiff.diff_nested(two("41 C", "42 C"), rust, volatile_fields=vol)
+            self.assertTrue(strict, rust)
+
+    def test_smi_timestamp_is_kept_drift_volatile_absence_strict(self) -> None:
+        def parse(ts):
+            x = SAMPLE_SMI_XML.format(driver_version="580", reserved="1 MiB", temp="1 C", power="1 W")
+            return vdiff.parse_nvidia_smi_xml(x.replace("<timestamp>Sun Dec 6 18:00:00 2026</timestamp>", ts, 1))
+        a, b = parse("<timestamp>Mon Dec 1 10:00:00 2026</timestamp>"), parse("<timestamp>Mon Dec 1 10:00:09 2026</timestamp>")
+        strict, vol = vdiff.diff_nested(a, b)
+        self.assertEqual((strict, [d["field"] for d in vol]), ([], ["timestamp"]))
+        strict, _ = vdiff.diff_nested(a, parse(""))
+        self.assertEqual([d["field"] for d in strict], ["timestamp"])
+
     def test_non_numeric_volatile_state_change_is_not_strict(self) -> None:
         strict, vol = vdiff.diff_nested({"clocks_event_reasons": {"x": "Active"}}, {"clocks_event_reasons": {"x": "Not Active"}},
                                         volatile_fields={"clocks_event_reasons"})
         self.assertEqual((strict, len(vol)), ([], 1))
 
-    def test_null_suite_summary_fails(self) -> None:
-        rep = {"passed": True}
-        res = vdiff.compare_artifacts(rep, '{"passed": true}\n', rep, '{"passed": null}\n')
-        self.assertFalse(res["passed"])
+    def test_suite_verdict_alone_decides_with_identical_arms(self) -> None:
+        # Both arms carry the same valid telemetry and the SAME summaries, so only `suite_failed` can fail the result.
+        base = ("PASS smoke ok\n" + _smi_block("1530 MHz")
+                + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\n")
+        ok = {"passed": True}
+        for name, tail, want in (("all true", '{"passed": true}\n{"passed": true}\n', True),
+                                 ("false then true", '{"passed": false}\n{"passed": true}\n', False),
+                                 ("null", '{"passed": null}\n', False)):
+            with self.subTest(name):
+                res = vdiff.compare_artifacts(ok, base + tail, ok, base + tail)
+                self.assertEqual(res["passed"], want)
+                self.assertEqual(res["strict_diffs"], [])  # equal arms: the verdict is not a diff
 
     # ---- CLI guards: every test builds two valid, distinct arm captures and breaks exactly one thing ----
     def _arm(self, p: Path, name: str, driver: str, *, bdfs=("0000:01:00.0",), log_text=None, config=None, report_extra=None,
@@ -679,11 +727,15 @@ class VfioParityDiffTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=st):
                 vdiff.check_report_binding(rep, b"", "rust")
 
-    def test_explicit_stock_fail_in_either_arm_invalidates_result(self) -> None:
+    def test_explicit_fail_in_either_arm_invalidates_result(self) -> None:
+        tele = _smi_block("1530 MHz") + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\n"
         ok = {"passed": True}
+        self.assertTrue(vdiff.compare_artifacts(ok, "PASS c ok\n" + tele, ok, "PASS c ok\n" + tele)["passed"])  # control
         for stock, rust in (("FAIL c bad\n", "PASS c ok\n"), ("PASS c ok\n", "FAIL c bad\n")):
             with self.subTest(stock=stock):
-                self.assertFalse(vdiff.compare_artifacts(ok, stock, ok, rust)["passed"])
+                res = vdiff.compare_artifacts(ok, stock + tele, ok, rust + tele)
+                self.assertFalse(res["passed"])
+                self.assertTrue(res["check_regressions"])  # the workload verdict, not missing telemetry
 
     def test_every_failed_suite_summary_fails_with_otherwise_passing_artifacts(self) -> None:
         base = ("PASS smoke ok\n" + _smi_block("1530 MHz")
@@ -704,7 +756,7 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertEqual(m["total_vram_mib"], 8188.0)
 
     def test_failed_hwmon_read_is_not_a_captured_value(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix="dir with space ") as td:
             hw = Path(td) / "hwmon0"
             hw.mkdir()
             (hw / "name").write_text("nvdriver\n")
@@ -713,7 +765,7 @@ class VfioParityDiffTests(unittest.TestCase):
             stub = Path(td) / "dmesg"
             stub.write_text("#!/bin/sh\nexit 0\n")
             stub.chmod(0o755)
-            cmd = vdiff.build_guest_probe_command("true").replace("/sys/class/hwmon/hwmon*", f"{td}/hwmon*").replace("nvidia-smi -q -x", "true")
+            cmd = vdiff.build_guest_probe_command("true").replace("/sys/class/hwmon/hwmon*", f'"{td}"/hwmon*').replace("nvidia-smi -q -x", "true")
             env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}"}
             r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env=env)
             chans = vdiff.parse_hwmon_block(vdiff.extract_block(r.stdout, vdiff.HWMON_START, vdiff.HWMON_END) or "")

@@ -115,7 +115,9 @@ def parse_nvidia_smi_xml(xml_text: str) -> dict[str, Any]:
     gpus = [_xml_to_dict(gpu) for gpu in root.findall("gpu") if len(gpu)]
     if not gpus:
         return {}
+    ts = root.findtext("timestamp")
     return {
+        **({"timestamp": ts} if ts is not None else {}),  # kept when present: drift is volatile, absence stays strict
         "driver_version": root.findtext("driver_version"),
         "cuda_version": root.findtext("cuda_version"),
         "attached_gpus": root.findtext("attached_gpus"),
@@ -194,6 +196,16 @@ def _parse_num_unit(val: Any) -> float | None:
     return float(m.group(1)) if m else None
 
 
+def _gpu_hwmon(hwmon: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
+    """Only the GPU driver's hwmon devices: nvdriver (rust) if any, else nvidia (stock). Other devices
+    (CPU, NVMe) the probe also emits never decide channel naming."""
+    for name in ("nvdriver", "nvidia"):
+        dev = {k: v for k, v in hwmon.items() if k == name or k.startswith(name + "@")}
+        if dev:
+            return dev
+    return {}
+
+
 def extract_telemetry_metrics(
     smi: dict[str, Any],
     hwmon: dict[str, dict[str, str]],
@@ -207,15 +219,7 @@ def extract_telemetry_metrics(
     gpu0 = _as_dict(gpu0)
     fb = _as_dict(gpu0.get("fb_memory_usage"))
     pwr = _as_dict(gpu0.get("gpu_power_readings")) or _as_dict(gpu0.get("power_readings"))
-    matched_devs = [
-        (k, v) for k, v in sorted(hwmon.items())
-        if k == "nvdriver" or k.startswith("nvdriver@")
-    ]
-    if not matched_devs:
-        matched_devs = [
-            (k, v) for k, v in sorted(hwmon.items())
-            if k == "nvidia" or k.startswith("nvidia@")
-        ]
+    matched_devs = sorted(_gpu_hwmon(hwmon).items())
     nv_hwmon: dict[str, str] = {}
     if prefix_gpu_id is None:
         prefix_gpu_id = len(matched_devs) > 1 or any("@" in k for k, _ in matched_devs)
@@ -266,7 +270,7 @@ def diff_nested(
 
     def is_vol(path: str) -> bool:
         # A volatile entry names a field or a whole subtree, matched on whole path segments.
-        dotted = f".{path}."
+        dotted = f".{re.sub(r'\[\d+\]', '', path)}."  # list indices are not part of a field name
         return any(f".{vf}." in dotted for vf in volatile)
 
     if isinstance(stock, dict) and isinstance(rust, dict):
@@ -433,15 +437,16 @@ def compare_artifacts(
         if not _exercised(wl)
     ]
 
-    if stock_hwmon and rust_hwmon:
-        s_tagged = any("@" in k for k in stock_hwmon)
-        r_tagged = any("@" in k for k in rust_hwmon)
+    stock_gpu_hw, rust_gpu_hw = _gpu_hwmon(stock_hwmon), _gpu_hwmon(rust_hwmon)
+    if stock_gpu_hw and rust_gpu_hw:
+        s_tagged = any("@" in k for k in stock_gpu_hw)
+        r_tagged = any("@" in k for k in rust_gpu_hw)
         if s_tagged and r_tagged:
             s_prefix: bool | None = True
             r_prefix: bool | None = True
         else:
-            s_prefix = None if len(stock_hwmon) > 1 else False
-            r_prefix = None if len(rust_hwmon) > 1 else False
+            s_prefix = None if len(stock_gpu_hw) > 1 else False
+            r_prefix = None if len(rust_gpu_hw) > 1 else False
     else:
         s_prefix = None
         r_prefix = None
@@ -734,7 +739,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
         s_log, r_log = s_logb.decode(errors="replace"), r_logb.decode(errors="replace")
         tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
         out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
-        _refuse_bad_outputs(ap, [("-o", out_path)], [Path(args.stock_report), Path(args.rust_report), s_log_path, r_log_path])
+        _refuse_bad_outputs(ap, [("-o", out_path)], [Path(args.stock_report), Path(args.rust_report), s_log_path, r_log_path, _rvg().VMLINUZ])
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
         def do_run() -> dict[str, Any]:
@@ -759,7 +764,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
         r_rep_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.json"
         r_log_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.log"
         # Checked before any arm runs.
-        live_inputs = [Path(x) for x in (args.romfile, args.stock_kmods_dir) if x]
+        live_inputs = [Path(x) for x in (args.romfile, args.stock_kmods_dir) if x] + [_rvg().VMLINUZ]
         _refuse_bad_outputs(ap, [("-o", out_path), ("run report", s_rep_path), ("run log", s_log_path),
                                  ("run report", r_rep_path), ("run log", r_log_path)], live_inputs)
         out_path.parent.mkdir(parents=True, exist_ok=True)
