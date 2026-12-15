@@ -467,14 +467,14 @@ class TestDevLoopScripts(unittest.TestCase):
         old, new, saved_dir = "ab" * 20, "cd" * 20, "nvidia-rs-dev-reload"
         for name, current, saved, want in (
                 ("rebuilt, copy kept", new, old, [saved_dir, "nvidia_rs_drm.ko"]),
-                ("same build", old, None, [".", "nvidia_rs_drm.ko"]),
-                ("same build, stale copy", old, new, [".", "nvidia_rs_drm.ko"])):
+                ("same build", old, None, [saved_dir, "nvidia_rs_drm.ko"]),
+                ("same build, stale copy", old, new, [saved_dir, "nvidia_rs_drm.ko"])):
             with self.subTest(name):
                 proc, calls, loads, kept = self.reload_display(old, current, saved)
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertEqual(loads, [want])
-                self.assertNotIn("no file matches", proc.stderr)
-                self.assertEqual(kept, old if want[0] == saved_dir else current)
+                self.assertNotIn("no rollback copy", proc.stderr)
+                self.assertEqual(kept, old)
                 self.assertIn("service:start nvidia-persistenced", calls)
 
     def test_no_matching_drm_copy_refuses_before_any_unload(self):
