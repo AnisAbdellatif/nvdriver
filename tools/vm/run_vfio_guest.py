@@ -10,6 +10,11 @@ If nvidia_rs.ko oopses, deadlocks, or panics inside the VM, only the disposable 
 the host kernel stays 100% untainted and never needs a reboot.
 
 Run `--self-check` for the offline unit test suite (touches no GPU or sysfs).
+
+Trust model: the checkout and its owner are trusted, as for any `sudo python3` run from a checkout.
+The guest and other local users are not: the checkout is exported read-only, every run writes only
+into its own fresh 0700 directory, and the guest loads only modules this tool staged and hashed.
+Anything only a hostile owner of the checkout can do is out of scope.
 """
 from __future__ import annotations
 
