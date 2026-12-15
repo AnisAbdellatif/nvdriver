@@ -287,7 +287,7 @@ class VfioParityDiffTests(unittest.TestCase):
             rom = root / "reports/vfio-parity-run-0000_b3_00_0-stock.json"  # a ROM that happens to live at a run path
             rom.write_bytes(b"ROM")
             with mock.patch.object(vdiff, "ROOT", root), mock.patch.object(vdiff, "run_vfio_arm") as arm, \
-                    self.assertRaises(SystemExit):
+                    mock.patch.object(vdiff._rvg(), "root_refusal", return_value=None), self.assertRaises(SystemExit):
                 vdiff.main(["--romfile", str(rom)])
             arm.assert_not_called()
             self.assertEqual(rom.read_bytes(), b"ROM")
@@ -297,8 +297,11 @@ class VfioParityDiffTests(unittest.TestCase):
             root = Path(td)
             kernel = root / "target/vm/vmlinuz"  # absent: a naive guard sees nothing to alias, the run would create it empty
             with mock.patch.object(vdiff, "ROOT", root), mock.patch.object(vdiff._rvg(), "VMLINUZ", kernel), \
-                    mock.patch.object(vdiff, "run_vfio_arm") as arm, self.assertRaises(SystemExit):
+                    mock.patch.object(vdiff._rvg(), "root_refusal", return_value=None), \
+                    mock.patch.object(vdiff, "run_vfio_arm") as arm, self.assertRaises(SystemExit), \
+                    mock.patch.object(vdiff.argparse.ArgumentParser, "error", side_effect=SystemExit(2)) as err:
                 vdiff.main(["-o", str(kernel)])
+            self.assertIn("is also an input", err.call_args.args[0])
             arm.assert_not_called()
             self.assertFalse(kernel.exists())
 
