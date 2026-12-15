@@ -38,8 +38,8 @@ replacement driver (guest VM, and a physical GPU in a VFIO guest); they are not 
 `NV_RS_VMLINUZ=target/vm/vmlinuz python3 tools/vm/run_desktop_drm_guest.py` (QEMU/KVM guest, project modules built from this
 tree, `nvidia_rs_modeset.ko` after the owner-gate commit) passed all checks including `modeset_ioctl` (stage 41), clean unload, no
 oops. Stage 41 now requires cmd 14 to return 0, each reply word at +20 to be 0 or 1 over a 0xaa sentinel, and all-zero on the
-virtual device. This exercises the wire layout, owner gate and no-hardware path in a real kernel. It does not exercise a busy
-channel, and it cannot compare RM `GET_CHANNEL_INFO` with `PUT`/`GET` (the emulated device has no display RM).
+virtual device. This exercises the wire layout, the owner passing the gate and the no-hardware path in a real kernel. It does
+not exercise the refusal of a non-owner (host test only) or a busy channel, and it cannot compare RM `GET_CHANNEL_INFO` with `PUT`/`GET` (the emulated device has no display RM).
 
 ## Physical-GPU capture (RTX 4070 Laptop, VFIO guest, this replacement driver)
 

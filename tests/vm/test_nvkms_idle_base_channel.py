@@ -37,9 +37,9 @@ struct nv_rs_modeset_file { struct nv_rs_kms_device *dev; bool owner; bool sub_o
 static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;
 static void usleep_range(int a, int b) { (void)a; (void)b; assert(!nv_rs_kms_lock); if (drain) drain[0] = drain[1]; }
 static bool freed; /* the handle goes away between the owner check and the lookup */
-static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_rs_modeset_file *f, u32 h) { return h == 1 ? &f->slot : NULL; }
-static bool nv_rs_modeset_is_owner_locked(const struct nv_rs_modeset_file *f, const struct nv_rs_kms_device_slot *d) { (void)d; return f->owner; }
-static u8 nv_rs_nvkms_perm_has(u64 file, u32 id, u32 type) { (void)id; return type == 3u && ((struct nv_rs_modeset_file *)(uintptr_t)file)->sub_owner; }
+static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_rs_modeset_file *f, u32 h) { assert(nv_rs_modeset_owner_lock && f->lock); return h == 1 ? &f->slot : NULL; }
+static bool nv_rs_modeset_is_owner_locked(const struct nv_rs_modeset_file *f, const struct nv_rs_kms_device_slot *d) { (void)d; assert(nv_rs_modeset_owner_lock && f->lock); return f->owner; }
+static u8 nv_rs_nvkms_perm_has(u64 file, u32 id, u32 type) { const struct nv_rs_modeset_file *f = (const void *)(uintptr_t)file; assert(nv_rs_modeset_owner_lock && f->lock); return id == 7 && type == 3u && f->sub_owner; }
 struct nv_rs_kms_ioctl_params { uintptr_t address; u32 size; };
 static int closes;
 static void kms_close_device(struct nv_rs_kms_device *d) { (void)d; closes++; }
@@ -58,7 +58,7 @@ static u32 *ctrl(struct nv_rs_kms_device *d, u32 head) { return (u32 *)((u8 *)d-
 int main(void) {
     static u8 bar[0x10000 + 4 * 0x1000];
     struct nv_rs_kms_device dev = { .disp_bar0 = bar, .hw_channels_ready = true, .num_heads = 4, .win_ready = { true, true, true, true } };
-    struct nv_rs_modeset_file f = { &dev, true };
+    struct nv_rs_modeset_file f = { .dev = &dev, .owner = true, .slot = { .handle = 1, .rm_device_id = 7 } };
     u32 args[9];
     struct nv_rs_kms_ioctl_params p = { (uintptr_t)args, sizeof(args) };
     long rc;
@@ -110,6 +110,8 @@ int main(void) {
     /* no display hardware to poll: stock succeeds with an empty reply */
     dev.hw_channels_ready = false; closes = 0;
     RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && args[6] == 0 && closes == 1);
+    dev.hw_channels_ready = true; dev.disp_bar0 = NULL;
+    RUN(1, 1, 0); assert(rc == 0 && args[5] == 0);
     /* device without display (no kms_dev): stock succeeds with a zeroed reply, nothing to close */
     f.dev = 0; closes = 0;
     RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && args[8] == 0 && closes == 0);
