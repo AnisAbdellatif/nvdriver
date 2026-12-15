@@ -1231,7 +1231,13 @@ def host_userspace_digests(globs: Sequence[str] = HOST_USERSPACE_GLOBS) -> Dict[
     for g in globs:
         matches = sorted(glob.glob(g))
         if not matches:
-            out[g] = "absent"  # the report says nothing matched: a host with its libraries elsewhere is not digested
+            try:  # glob swallows a scan error: tell "nothing there" from "could not look"
+                os.scandir(os.path.dirname(g)).close()
+                out[g] = "absent"  # the report says nothing matched: a host with its libraries elsewhere is not digested
+            except (FileNotFoundError, NotADirectoryError):
+                out[g] = "absent"
+            except OSError:
+                out[g] = None
         for path in matches:
             real = os.path.realpath(path)
             if real not in seen:
