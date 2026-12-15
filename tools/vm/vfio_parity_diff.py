@@ -165,7 +165,7 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
         "suite_json": suite_json,
         "suite_jsons": suite_jsons,
         # Any retained summary with passed=false fails parity (a later suite must not hide it).
-        "suite_failed": any(j.get("passed") is False for j in suite_jsons),
+        "suite_failed": any(j.get("passed") is not True for j in suite_jsons),
         "checks": checks,
         "gsp_init_ms": gsp_init_ms,
         "counts": {
@@ -262,10 +262,19 @@ def diff_nested(
             vol_deltas.extend(v_sub)
     elif stock != rust:
         entry = {"field": prefix, "stock": stock, "rust": rust}
-        # Only value drift is exempt: both sides must still carry a number (41 C vs N/A is strict).
-        has_num = all(re.search(r"\d", str(v)) for v in (stock, rust))
+        # Only value drift is exempt: a number must not turn into a non-number or back (41 C vs N/A is strict).
+        has_num = len({bool(re.search(r"\d", str(v))) for v in (stock, rust)}) == 1
         (vol_deltas if is_vol(prefix) and has_num else strict).append(entry)
     return strict, vol_deltas
+
+
+def _rvg() -> Any:
+    sys.path.insert(0, str(RUN_VFIO.parent))
+    try:
+        import run_vfio_guest as rvg
+    finally:
+        sys.path.pop(0)
+    return rvg
 
 
 def _output_violation(
@@ -273,13 +282,9 @@ def _output_violation(
 ) -> str | None:
     """Why `-o out` must be refused (input / generated artifact / ROM / other run file), or None.
     Reuses run_vfio_guest's guard so both tools protect the same set of host files."""
-    sys.path.insert(0, str(RUN_VFIO.parent))
-    try:
-        import run_vfio_guest as rvg
-    finally:
-        sys.path.pop(0)
+    rvg = _rvg()
     prot = rvg.protected_input_paths(rvg.OUT / "x", rvg.OUT / "x/initramfs.cpio.gz", romfile, stock_kmods_dir, [])
-    return rvg.output_path_violation(out, prot + extra, [rvg.OUT, ROOT / "target/vm"])
+    return rvg.output_path_violation(out, prot + extra, [rvg.OUT, ROOT / "target/vm", ROOT / "target/stock-580.178.04"])
 
 
 def build_guest_probe_command(workload_cmd: str) -> str:
@@ -519,7 +524,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--compare-only requires --stock-report and --rust-report")
         s_rep = json.loads(Path(args.stock_report).read_text())
         r_rep = json.loads(Path(args.rust_report).read_text())
-        if Path(args.stock_report).resolve() == Path(args.rust_report).resolve():
+        if _rvg().paths_alias(Path(args.stock_report), Path(args.rust_report)):
             ap.error("--stock-report and --rust-report name the same file")
         if s_rep.get("bdfs") and r_rep.get("bdfs") and s_rep["bdfs"] != r_rep["bdfs"]:
             ap.error(f"stock and rust reports cover different GPUs: {s_rep['bdfs']} vs {r_rep['bdfs']}")
@@ -531,6 +536,8 @@ def main(argv: list[str] | None = None) -> int:
                 bdfs = [str(b) for b in captured_bdfs]
         s_log_path = Path(args.stock_log or s_rep.get("log", ""))
         r_log_path = Path(args.rust_log or r_rep.get("log", ""))
+        if _rvg().paths_alias(s_log_path, r_log_path):
+            ap.error("stock and rust logs name the same file")
         for log_path in (s_log_path, r_log_path):
             if not log_path.is_file():
                 ap.error(f"guest log not found: {log_path} (pass --stock-log/--rust-log)")

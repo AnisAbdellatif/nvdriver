@@ -382,6 +382,26 @@ class VfioParityDiffTests(unittest.TestCase):
         strict, vol = vdiff.diff_nested({"temperature": {"gpu_temp": "41 C"}}, {"temperature": {"gpu_temp": "44 C"}})
         self.assertEqual((strict, len(vol)), ([], 1))
 
+    def test_compare_only_refuses_same_log_for_both_arms(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "l.log").write_text("x")
+            a, b = p / "a.json", p / "b.json"
+            for f in (a, b):
+                f.write_text(json.dumps({"passed": True, "log": str(p / "l.log")}))
+            with self.assertRaises(SystemExit):
+                vdiff.main(["--compare-only", "--stock-report", str(a), "--rust-report", str(b), "-o", str(p / "o.json")])
+
+    def test_non_numeric_volatile_state_change_is_not_strict(self) -> None:
+        strict, vol = vdiff.diff_nested({"clocks_event_reasons": {"x": "Active"}}, {"clocks_event_reasons": {"x": "Not Active"}},
+                                        volatile_fields={"clocks_event_reasons"})
+        self.assertEqual((strict, len(vol)), ([], 1))
+
+    def test_null_suite_summary_fails(self) -> None:
+        rep = {"passed": True}
+        res = vdiff.compare_artifacts(rep, '{"passed": true}\n', rep, '{"passed": null}\n')
+        self.assertFalse(res["passed"])
+
     def test_run_vfio_arm_ignores_stale_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rep = Path(td) / "r.json"
