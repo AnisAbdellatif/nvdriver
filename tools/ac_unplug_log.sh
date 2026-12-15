@@ -22,10 +22,11 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID
 cd "$(dirname "$0")/.." || exit 1
 # Health gate from AGENTS.md section 2: nothing opens /dev/nvidia* on a sick driver. Called before every GPU access.
 health_gate() {
-  local taint
+  local taint procs
   taint=$(cat /proc/sys/kernel/tainted 2>/dev/null) || { echo "failed to read /proc/sys/kernel/tainted: stop" >&2; return 1; }
   if [ $((taint & 128)) -ne 0 ]; then echo "kernel oops taint ($taint): stop" >&2; return 1; fi
-  if ps -eo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then echo "D-state nvidia task: stop" >&2; return 1; fi
+  procs=$(ps -eo stat,comm 2>/dev/null) || { echo "process list unavailable: stop" >&2; return 1; }
+  if grep -qE '^D.*(nv_open_q|nvidia)' <<<"$procs"; then echo "D-state nvidia task: stop" >&2; return 1; fi
 }
 health_gate || exit 1
 command -v nvidia-smi >/dev/null || { echo "no nvidia-smi"; exit 1; }
@@ -129,9 +130,13 @@ while [ "$(date +%s)" -lt "$END" ]; do
     prev=$ac
   fi
   sync "$OUT/samples.csv" 2>/dev/null || sync
-  sleep "$INT"
+  # never sleep past the end of the capture (the load keeps running meanwhile)
+  rem=$(( END - $(date +%s) ))
+  [ "$rem" -gt 0 ] || break
+  sleep "$(awk -v i="$INT" -v r="$rem" 'BEGIN { print (i < r ? i : r) }')"
 done
 check_load
+helpers_alive || { echo "a logger helper exited before the end; capture incomplete" >&2; sync; exit 1; }
 health_gate || { sync; exit 1; }
 { date -Is; B nvidia-smi -i "$GPU_IDX" -q -d POWER,CLOCK,PERFORMANCE; } > "$OUT/after.txt" 2>&1 || echo "warning: final nvidia-smi report incomplete (see $OUT/after.txt)" >&2
 sync; echo "done: $OUT"

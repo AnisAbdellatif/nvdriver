@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Pure-FMA CUDA load via libcuda + JIT'd PTX (no nvcc/torch needed). usage: gpu_load.py SECONDS"""
-import ctypes as C, glob, math, os, sys, time
+import ctypes as C, errno, glob, math, os, signal, sys, time
 
 try:
     DURATION = float(sys.argv[1])
@@ -8,6 +8,9 @@ except (IndexError, ValueError):
     sys.exit("usage: gpu_load.py SECONDS")
 if not math.isfinite(DURATION) or DURATION <= 0:  # nan/inf/zero/negative would run no load or never stop
     sys.exit("SECONDS must be a finite number > 0")
+# hard deadline outside the CUDA calls: a hung cuInit/cuCtxSynchronize cannot be stopped by the loop check below,
+# the default SIGALRM action ends the process regardless
+signal.alarm(math.ceil(DURATION) + 30)
 
 # Health gate from AGENTS.md section 2: never open /dev/nvidia* on a sick driver.
 try:
@@ -27,8 +30,10 @@ for stat_path in glob.glob("/proc/[0-9]*/stat"):
         state = st[rp + 2:rp + 3]
         if state == "D" and ("nv_open_q" in comm or "nvidia" in comm):
             sys.exit(f"D-state {comm} task ({os.path.dirname(stat_path)}): stop")
-    except OSError:
-        pass
+    except OSError as e:
+        # departed processes are fine; an unreadable live one (EPERM under hidepid) could hide the stuck task
+        if e.errno not in (errno.ENOENT, errno.ESRCH):
+            sys.exit(f"failed to read {stat_path} ({e}): stop")
 
 # shortcut: sm_50 PTX is JIT-compiled by the driver for every later arch (Volta, Turing, Ada...) (only fma/mad/cvt used); raise if a newer instruction is added.
 PTX = b"""
