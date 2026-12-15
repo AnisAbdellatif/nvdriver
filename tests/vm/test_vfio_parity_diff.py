@@ -600,12 +600,12 @@ class VfioParityDiffTests(unittest.TestCase):
             for name, answer, stuck, exc_type, needle in (
                 ("runner says interrupted", {"state": "interrupted"}, False, rvg.Interrupted, ""),
                 ("runner says errored with a PID", {"state": "errored", "error": "QEMU may still be running, PID 99"}, False,
-                 RuntimeError, "PID 99"),
-                ("runner wrote nothing", None, False, RuntimeError, "no report"),
+                 rvg.QemuStillRunning, "PID 99"),
+                ("runner wrote nothing", None, False, rvg.QemuStillRunning, "no report"),
                 ("runner still alive after the wait", None, True, rvg.QemuStillRunning,
                  "runner PID 7 is still running and holds the GPU lock"),
                 ("runner died with only a started report (F6)", {"state": "started", "qemu_pid": 555}, False,
-                 RuntimeError, "its QEMU may still be running (QEMU PID 555)"),
+                 rvg.QemuStillRunning, "its QEMU may still be running (QEMU PID 555)"),
                 ("runner message and stderr are carried over (F8)", {"state": "errored", "error": "bind failed"}, False,
                  RuntimeError, "bind failed"),
             ):
@@ -621,8 +621,10 @@ class VfioParityDiffTests(unittest.TestCase):
                     self.assertNotIn(("kill",), calls)  # no parent KILL, ever
                     self.assertEqual(calls.count(("sig", sg.SIGINT)), 1)
                     self.assertEqual(len(calls), 1)  # and no second signal after a spent stop wait
-                    if not stuck:
-                        self.assertIn("boom", str(cm.exception) if exc_type is RuntimeError else "boom")
+                    if not stuck and not isinstance(cm.exception, rvg.Interrupted):
+                        self.assertIn("boom", str(cm.exception))  # the runner's stderr is carried over
+                    if exc_type is rvg.QemuStillRunning and not stuck:
+                        self.assertEqual(cm.exception.pid, 555 if "555" in needle else 7)
                     self.assertTrue(ph["guest"])
                     self.assertIn(needle, str(cm.exception))
             # a signal already recorded before the runner exists: no runner is started at all
