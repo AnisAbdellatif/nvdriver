@@ -142,6 +142,21 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path) -> D
                 "version": module_version(dst_dir / "nvidia.ko")}
     raise ValueError("no stock nvidia.ko the guest can load (--stock-kmods-dir, dkms, target/stock-580-kmods)")
 
+def stage_rust_module(dst_dir: Path, src_dir: Optional[Path] = None) -> Dict[str, str]:
+    """Copy kernel-open/nvidia_rs.ko (opened O_NOFOLLOW, regular file) into `dst_dir`; the guest loads only
+    that copy. A missing module is refused here, before the lock and any unbind. Returns {path, sha256}."""
+    src_dir = src_dir or ROOT / "kernel-open"
+    try:
+        dfd = os.open(src_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as exc:
+        raise ValueError(f"{src_dir}: {exc.strerror}") from exc
+    try:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        ko = stage_kmod(Path("nvidia_rs.ko"), dst_dir, "nvidia_rs", dir_fd=dfd)
+    finally:
+        os.close(dfd)
+    return {"path": str(src_dir / "nvidia_rs.ko"), "sha256": file_sha256(str(ko))}
+
 def check_clean_unload(out: str, driver: str) -> bool:
     """Verify clean driver teardown for pre-GSP (GV100/Maxwell/Pascal) and GSP-RM GPUs."""
     return evaluate_clean_unload(driver, out)
@@ -436,17 +451,13 @@ def check_no_active_gpu_clients(
     if not nodes:
         return
     # The live path runs as root (root_refusal), so fuser sees every process.
-    cmd = ["fuser", "-v", *nodes]
     clean_rc = 1
     try:
-        res = subprocess.run(
-            cmd,
-            text=True,
-            capture_output=True,
-            timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
+        # sh() is the bounded host step: a fuser stuck in the kernel raises HostStepStuck, not a hang.
+        res = sh(shlex.join(["fuser", "-v", *nodes]), check=False, timeout=15)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"cannot verify active clients before unbinding {bdf}: {exc}") from exc
+    except OSError as exc:
         raise RuntimeError(f"cannot verify active clients before unbinding {bdf}: {exc}") from exc
     if res.returncode == 0:
         detail = (res.stdout + res.stderr).strip()
@@ -612,23 +623,24 @@ def ensure_all_vfio_bound(
                 record.append(entry)
             if drv == "vfio-pci":
                 continue
-            if drv is not None:
-                sh(f"echo {dev} > /sys/bus/pci/drivers/{drv}/unbind")
-
-            if not (sys_root / "bus/pci/drivers/vfio-pci").exists():
-                # The driver directory this bind writes to does not exist until the module is
-                # loaded, and a host that has never used passthrough will not have it loaded.
-                sh("modprobe vfio-pci")
-            sh(f"echo vfio-pci > /sys/bus/pci/devices/{dev}/driver_override")
             try:
-                sh(f"echo {dev} > /sys/bus/pci/drivers/vfio-pci/bind")
-            except subprocess.CalledProcessError:
-                # Writing driver_override can make the driver core bind the device on its own, in
-                # which case the explicit bind returns EBUSY even though the device is where we
-                # want it. Only re-raise if it really did not end up on vfio-pci.
-                if bound_driver(dev, sys_root=sys_root) != "vfio-pci":
-                    raise
+                if drv is not None:
+                    sh(f"echo {dev} > /sys/bus/pci/drivers/{drv}/unbind")
+                if not (sys_root / "bus/pci/drivers/vfio-pci").exists():
+                    # The driver directory this bind writes to does not exist until the module is
+                    # loaded, and a host that has never used passthrough will not have it loaded.
+                    sh("modprobe vfio-pci")
+                sh(f"echo vfio-pci > /sys/bus/pci/devices/{dev}/driver_override")
+                try:
+                    sh(f"echo {dev} > /sys/bus/pci/drivers/vfio-pci/bind")
+                except subprocess.CalledProcessError:
+                    # Writing driver_override can make the driver core bind the device on its own, in
+                    # which case the explicit bind returns EBUSY even though the device is where we
+                    # want it. Only re-raise if it really did not end up on vfio-pci.
+                    if bound_driver(dev, sys_root=sys_root) != "vfio-pci":
+                        raise
             finally:
+                # re-read after every step, also after a failure at any of them
                 entry["after"] = bound_driver(dev, sys_root=sys_root)
 
 
@@ -958,11 +970,27 @@ def file_sha256(path: Optional[str]) -> Optional[str]:
         return None
 
 
-def workload_hashes(cmd: str) -> Dict[str, Optional[str]]:
-    """SHA-256 of every regular file under /repo that `--cmd` names (the script or binary it runs); files
-    it only imports or loads are not hashed."""
-    names = sorted(set(re.findall(r"/repo/[^\s'\"();|&:]+", cmd)))
-    return {n: h for n in names if (h := file_sha256(str(ROOT / n.removeprefix("/repo/"))))}
+def workload_hashes(cmd: str) -> Tuple[Dict[str, str], Optional[str]]:
+    """(hashes, unresolved_reason). Hashes every `/repo/<file>` the command names, as the guest sees the
+    path. Fails closed: a named path that is not a regular file under the checkout, or a form this cannot
+    resolve (cd, a variable other than $GPU_BDF/$GPU_BDFS, substitution), gives a reason, so two workloads
+    are never reported equal on hashes that silently left something out. Files it only imports are not hashed."""
+    reason = None
+    if re.search(r"(^|[\s;&|(])cd(\s|$)", cmd):
+        reason = "the command uses cd, so relative paths cannot be resolved"
+    elif "`" in cmd or "$(" in cmd:
+        reason = "the command uses command substitution"
+    elif re.search(r"\$(?!\{?GPU_BDFS?\b)", cmd):
+        reason = "the command uses a shell variable other than $GPU_BDF/$GPU_BDFS"
+    hashes: Dict[str, str] = {}
+    for n in sorted(set(re.findall(r"/repo/[^\s'\"();|&:]+", cmd))):
+        h = file_sha256(str(ROOT / n.removeprefix("/repo/")))
+        if h:
+            hashes[n] = h
+        elif reason is None:
+            reason = f"{n} is not a regular file under the checkout"
+    return hashes, reason
+
 
 def root_refusal() -> Optional[str]:
     if os.geteuid() == 0:
@@ -993,7 +1021,7 @@ def make_out_dir(arg: Optional[str], tag: str) -> Path:
     """This run's own directory (mode 0700, never reused): `serial.log`, `report.json` and nothing from an
     earlier run. `--out-dir` must not exist yet; the default is a fresh name under target/vfio-guest-reports."""
     if arg:
-        d = Path(arg)
+        d = Path(os.path.abspath(arg))  # relative to the caller, not to a later cd
     else:
         d = ROOT / "target/vfio-guest-reports" / f"{time.strftime('%Y%m%dT%H%M%S')}-{tag}-{secrets.token_hex(4)}"
     try:
@@ -1312,6 +1340,7 @@ def build_initramfs(
     mount_block: str = "",
     stage_virtio: bool = False,
     stock_kmods_dir: Optional[Path] = None,
+    rust_ko: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
     """Build the initramfs and a private copy of the kernel image in `work`; for the stock driver also
     stage its modules there and return their record (None for the Rust driver)."""
@@ -1363,6 +1392,10 @@ def build_initramfs(
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
     stock = stage_stock_modules(stock_kmods_dir, kver, fs / "kmods/stock") if driver == "stock" else None
+    if driver != "stock":
+        if rust_ko is None:
+            raise ValueError("the Rust driver needs its staged nvidia_rs.ko (stage_rust_module)")
+        shutil.copyfile(rust_ko, fs / "kmods/nvidia_rs.ko")
 
     if driver == "stock":
         stock_dir_init = 'STOCK_DIR="/kmods/stock"'
@@ -1388,7 +1421,7 @@ if rmmod nvidia; then echo "NV_RS_VFIO_RMMOD_OK"; else echo "NV_RS_VFIO_RMMOD_FA
 """
     else:
         load_block = f"""
-if insmod /repo/kernel-open/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
+if insmod /kmods/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
     echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS"
 else
     echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS"
@@ -1833,11 +1866,20 @@ def run_qemu_streaming(
                     _drain_available(fd, 0.0)
                     break
             if not timed_out:
-                try:  # the deadline still applies after the serial stream closed
-                    rc = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    _stop(proc, drain_output=True)
+                # The serial stream closed but QEMU may live on: keep polling the signal flag and the process
+                # in one loop, under the same deadline.
+                while rc is None:
+                    if flag is not None:
+                        flag.check()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        _stop(proc, drain_output=True)
+                        break
+                    try:
+                        rc = proc.wait(timeout=min(0.25, remaining))
+                    except subprocess.TimeoutExpired:
+                        pass
         finally:
             if proc is not None:
                 if proc.poll() is None and not stop_tried[0]:
@@ -2165,7 +2207,7 @@ def main() -> int:
         flag.restore()
 
 
-def _main(flag: SignalFlag) -> int:
+def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Path("/proc/sys/kernel/tainted")) -> int:
     ap = _Parser(description="Run nvidia_rs.ko or stock nvidia.ko on one or more VFIO-passed GPUs inside a disposable QEMU/KVM VM")
     ap.add_argument("--self-check", action="store_true", help="Run offline unit tests without touching any GPU")
     ap.add_argument(
@@ -2234,14 +2276,14 @@ def _main(flag: SignalFlag) -> int:
     args.bdf = bdfs
     if args.acpi_pr3 and len(bdfs) > 1:
         ap.error("--acpi-pr3 supports a single --bdf (the SSDT powers only the first root port)")
-    taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
+    taint = int(taint_file.read_text().strip())
     if taint & 128:
         print(f"ABORT: host kernel has oops taint bit set ({taint})")
         return 1
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
     # Phase A: every input is validated here, before any lock, build or unbind.
-    why = validate_inputs(args)
+    why = validate_inputs(args, sys_root)
     if why:
         ap.error(why)
     try:
@@ -2301,6 +2343,7 @@ def _main(flag: SignalFlag) -> int:
         for bdf in bdfs:
             companions[bdf] = companion_bdfs_for(bdf)
     stock_kmods_dir = Path(args.stock_kmods_dir) if args.stock_kmods_dir else None
+    rust_module = stage_rust_module(out_dir / "rust") if args.driver == "rust" else None
     stock = build_initramfs(
         args.cmd,
         args.modparams,
@@ -2311,6 +2354,7 @@ def _main(flag: SignalFlag) -> int:
         mount_block,
         bool(args.extra_blk),
         stock_kmods_dir=stock_kmods_dir,
+        rust_ko=out_dir / "rust/nvidia_rs.ko" if rust_module else None,
     )
     stock_version = stock["version"] if stock else None
     if args.expect_stock_version and stock_version != args.expect_stock_version:
@@ -2339,8 +2383,10 @@ def _main(flag: SignalFlag) -> int:
     flag.check()
     # Every same-slot function of every binding plan is locked (host-wide flock on a read-only fd of the
     # device's sysfs directory, handed to QEMU), not only the requested BDFs.
-    plans = validate_vfio_targets(bdfs, force_unbind=args.force_unbind)
+    plans = validate_vfio_targets(bdfs, force_unbind=args.force_unbind, sys_root=sys_root)
     lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
+    workload = workload_hashes(args.cmd)
+
     base = {
         "bdf": bdfs[0] if len(bdfs) == 1 else ",".join(bdfs),
         "bdfs": bdfs,
@@ -2348,6 +2394,7 @@ def _main(flag: SignalFlag) -> int:
         "log": str(log_out),
         "stock_module_version": stock_version,
         "stock": stock,
+        "rust_module": rust_module,
         # What this arm ran, so an offline comparison can refuse arms that did not run the same thing.
         "config": {
             "cmd": args.cmd,
@@ -2366,7 +2413,9 @@ def _main(flag: SignalFlag) -> int:
             "hole64_gb": hole64_gb,
             "pcie_switch": bool(use_pcie_switch(bdfs)),
             "kernel_sha256": file_sha256(str(vmlinuz_path)),
-            "workload_sha256": workload_hashes(args.cmd),
+            "workload_sha256": workload[0],
+            "workload_unresolved": workload[1] is not None,
+            "workload_unresolved_reason": workload[1],
         },
     }
 
@@ -2375,14 +2424,13 @@ def _main(flag: SignalFlag) -> int:
                               "live_children": []})
     _PREPARE.clear()
     try:
-        lock_fds = lock_all(lock_set)
+        lock_fds = lock_all(lock_set, sys_root)
     except ValueError as exc:
         _refuse_hardware(report_out, {"run_id": run_id, **base}, str(exc))
         ap.error(str(exc))
     HOST_STEP_FDS[:] = lock_fds
 
     phase: Dict[str, Any] = {"bindings": []}
-    phase: Dict[str, bool] = {}
 
     def _guest_started(pid: int) -> None:
         phase["guest"] = True
@@ -2392,8 +2440,8 @@ def _main(flag: SignalFlag) -> int:
 
     def do_run() -> Dict[str, Any]:
         flag.check()
-        ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind, flag=flag, record=phase["bindings"],
-                              expect_plans=plans)
+        ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, flag=flag,
+                              record=phase["bindings"], expect_plans=plans)
         t0 = time.monotonic()
         log_digest = hashlib.sha256()
         out, rc, timed_out = run_qemu_streaming(
