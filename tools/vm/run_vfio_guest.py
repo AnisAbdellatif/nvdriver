@@ -2044,11 +2044,14 @@ def build_qemu_cmd(
     return qemu_cmd
 
 
-def guest_devices(qemu_cmd: Sequence[str]) -> List[str]:
+def guest_devices(qemu_cmd: Sequence[str], romfile: Optional[str] = None) -> List[str]:
     """The -machine and -device values of a QEMU command: which host card sits at which slot of which virtual
     root port or switch port, i.e. what fixes the guest PCI addresses. Recorded in `config` so a comparison can
-    tell that two arms gave the same guest address to the same card."""
-    return [v for a, v in zip(qemu_cmd, qemu_cmd[1:], strict=False) if a in ("-machine", "-device")]
+    tell that two arms gave the same guest address to the same card. The staged ROM path differs in every run
+    directory, so it is recorded as `<staged-rom>` (its bytes are compared through `romfile_sha256`)."""
+    staged = f"romfile={romfile.replace(',', ',,')}" if romfile else None
+    return [v.replace(staged, "romfile=<staged-rom>") if staged else v
+            for a, v in zip(qemu_cmd, qemu_cmd[1:], strict=False) if a in ("-machine", "-device")]
 
 
 STOP_LOG_BUFFER_MAX = 4 * 1024 * 1024  # output kept in memory while QEMU is being stopped; the rest is dropped
@@ -2783,7 +2786,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "cpu_effective": os.environ.get("NV_RS_VM_CPU") or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb),
             "hole64_gb": hole64_gb,
             "pcie_switch": bool(use_pcie_switch(bdfs)),
-            "guest_devices": guest_devices(qemu_cmd),
+            "guest_devices": guest_devices(qemu_cmd, str(rom_copy) if rom_copy else None),
             "kernel_sha256": file_sha256(str(vmlinuz_path)),
             "tree": tree_identity(),
             "ignored_inputs": ignored_inputs(),

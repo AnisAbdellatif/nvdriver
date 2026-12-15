@@ -1324,6 +1324,7 @@ class MainEndToEndTests(unittest.TestCase):
         "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\n"
         "inherited = [os.path.realpath('/proc/self/fd/' + f) for f in os.listdir('/proc/self/fd')]\n"
         "for d in sys.argv[3:]:\n"
+        "    if not os.path.isdir(d): continue\n"
         "    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)\n"
         "    try:\n        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); print('LOCK_FREE', d)\n"
         "    except OSError:\n        print('LOCK_HELD', d)\n"
@@ -1393,10 +1394,17 @@ class MainEndToEndTests(unittest.TestCase):
             argv += ["--bdf", b]
         argv += list(extra_argv)
 
+        real_build = vfio.build_qemu_cmd
+
+        def real_device_args(c):
+            return [y for i, y in enumerate(c) if y in ("-machine", "-device") or (i and c[i - 1] in ("-machine", "-device"))]
+
         def fake_qemu(*a, **k):
             calls["qemu_build"] = (a, k)
             return [sys.executable, "-c", stub, str(ran), str(run_dir / "report.json"),
-                    *[str(sysfs / "bus/pci/devices" / b) for b in bdfs]]
+                    *[str(sysfs / "bus/pci/devices" / b) for b in bdfs],
+                    # with a ROM: the -machine/-device arguments of the REAL command line (the stub ignores them)
+                    *(real_device_args(real_build(*a, **k)) if k.get("romfile") else [])]
         out = io.StringIO()
         (td / "bin").mkdir()
         (td / "bin/qemu-system-x86_64").write_text("#!/bin/sh\nexit 0\n")
@@ -1541,6 +1549,18 @@ class MainEndToEndTests(unittest.TestCase):
                                             f"echo vfio-pci > /sys/bus/pci/devices/{b}/driver_override",
                                             f"echo {b} > /sys/bus/pci/drivers/vfio-pci/bind")]
             self.assertEqual(seq, sorted(seq), b)
+
+    def test_two_runs_with_the_same_rom_record_the_same_guest_devices(self) -> None:
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "a.rom").write_bytes(b"ROM")
+        (d / "b.rom").write_bytes(b"OTHER")
+        reports = [self._run(extra_argv=("--romfile", str(d / n)))[1]["config"] for n in ("a.rom", "a.rom", "b.rom")]
+        self.assertEqual(reports[0]["guest_devices"], reports[1]["guest_devices"])  # different run directories
+        self.assertTrue(any("romfile=<staged-rom>" in x for x in reports[0]["guest_devices"]))
+        self.assertFalse(any("/work/" in x for x in reports[0]["guest_devices"]))
+        self.assertEqual(reports[0]["guest_devices"], reports[2]["guest_devices"])
+        self.assertNotEqual(reports[0]["romfile_sha256"], reports[2]["romfile_sha256"])  # the bytes are what differs
 
     def test_the_runs_inputs_reach_the_binder_qemu_and_the_lifecycle(self) -> None:
         rom = Path(tempfile.mkdtemp()) / "r.rom"
