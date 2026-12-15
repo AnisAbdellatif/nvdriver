@@ -82,12 +82,18 @@ def resolve_host_kmod(kbase: Path, rel: str) -> Path | None:
     return None
 
 
-def stage_kmod(src: Path, dst_dir: Path, mod_name: str, dir_fd: Optional[int] = None) -> Path:
+# The guest command used when --cmd is not given: the default parity suite, which loads UVM.
+DEFAULT_GUEST_CMD = '/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
+
+
+def stage_kmod(src: Path, dst_dir: Path, mod_name: str, dir_fd: Optional[int] = None, trusted_owner: bool = False) -> Path:
     """Copy or decompress a host kernel module into dst_dir as <mod_name>.ko for busybox insmod.
 
     The source is opened once with O_NOFOLLOW and checked on that fd; the bytes then come from
     the fd (copied or fed to the decompressor's stdin), so a path swapped after the check is
-    never read. With `dir_fd`, `src` is a name relative to that already-open directory."""
+    never read. With `dir_fd`, `src` is a name relative to that already-open directory. `trusted_owner`
+    applies the directory rule to the file itself: owned by root, the effective user or the sudo user, and
+    not group/other-writable."""
     dst = dst_dir / f"{mod_name}.ko"
     tools = {".zst": ["zstd", "-d", "-q", "-c"], ".xz": ["xz", "-d", "-c"], ".gz": ["gzip", "-d", "-c"]}
     if src.suffix != ".ko" and src.suffix not in tools:
@@ -100,12 +106,35 @@ def stage_kmod(src: Path, dst_dir: Path, mod_name: str, dir_fd: Optional[int] = 
     with os.fdopen(fd, "rb") as in_f:
         if not stat.S_ISREG(os.fstat(in_f.fileno()).st_mode):
             raise ValueError(f"{src}: module must be a regular file")
+        if trusted_owner:
+            st = os.fstat(in_f.fileno())
+            ok_uids = {0, os.geteuid()} | ({int(os.environ["SUDO_UID"])} if os.environ.get("SUDO_UID", "").isdigit() else set())
+            if st.st_uid not in ok_uids or st.st_mode & 0o022:
+                raise ValueError(f"{src}: module file is owned by uid {st.st_uid} with mode {st.st_mode & 0o7777:04o}; "
+                                 "it must belong to root or the invoking user and not be group/other-writable")
         with dst.open("wb") as out_f:
             if src.suffix == ".ko":
                 shutil.copyfileobj(in_f, out_f)
             else:
                 subprocess.run(tools[src.suffix], stdin=in_f, stdout=out_f, check=True, timeout=30)
     return dst
+
+def stage_rom(src: str, dst: Path) -> str:
+    """Copy the ROM file named by --romfile into the private run directory (one open, checked on the fd, bytes
+    read from the fd) and return the SHA-256 of the copy. QEMU is given the copy, never the original path."""
+    try:
+        fd = os.open(src, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError as exc:
+        raise ValueError(f"--romfile {src}: cannot open ({exc.strerror})") from exc
+    with os.fdopen(fd, "rb") as in_f:
+        if not stat.S_ISREG(os.fstat(in_f.fileno()).st_mode):
+            raise ValueError(f"--romfile {src}: must be a regular file")
+        digest = hashlib.sha256()
+        with open(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), "wb") as out_f:
+            for chunk in iter(lambda: in_f.read(1 << 20), b""):
+                digest.update(chunk)
+                out_f.write(chunk)
+    return digest.hexdigest()
 
 def _present(dir_fd: int, name: str) -> bool:
     try:
@@ -143,6 +172,13 @@ def open_trusted_dir(path: Path) -> int:
     real = Path(os.path.realpath(path))
     fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     problem = trusted_dir_problem(real, leaf_strict=True)  # the directory itself must not let others add files
+    if not problem:  # the checks above are about the NAME: the directory opened must be the one they looked at
+        try:
+            a, b = os.fstat(fd), os.lstat(real)
+            if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
+                problem = "the directory was replaced while it was being checked"
+        except OSError as exc:
+            problem = f"{real}: {exc.strerror}"
     if problem:
         os.close(fd)
         raise ValueError(f"{path}: not a trusted directory ({problem})")
@@ -169,9 +205,12 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
         except OSError as exc:
             raise ValueError(f"{d}: cannot open stock module directory: {exc.strerror}") from exc
         try:
-            found = {name: next((f"{name}.ko{sfx}" for sfx in ("", ".zst", ".xz", ".gz")
-                                 if _present(dfd, f"{name}.ko{sfx}")), None)
-                     for name in ("nvidia", "nvidia-uvm")}
+            try:
+                found = {name: next((f"{name}.ko{sfx}" for sfx in ("", ".zst", ".xz", ".gz")
+                                     if _present(dfd, f"{name}.ko{sfx}")), None)
+                         for name in ("nvidia", "nvidia-uvm")}
+            except OSError as exc:  # not ENOENT: say which directory, and do not fall through to the next source
+                raise ValueError(f"{d}: cannot look up the stock modules: {exc.strerror}") from exc
             if found["nvidia"] is None:
                 continue
             if found["nvidia-uvm"] is None and (require_uvm or not override):
@@ -181,7 +220,7 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
             mods = {}
             for name, fname in found.items():
                 if fname is not None:
-                    ko = stage_kmod(Path(fname), dst_dir, name, dir_fd=dfd)
+                    ko = stage_kmod(Path(fname), dst_dir, name, dir_fd=dfd, trusted_owner=bool(override))
                     mods[ko.name] = file_sha256(str(ko))
         finally:
             os.close(dfd)
@@ -406,7 +445,7 @@ def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, 
                 if target.startswith("/dev/nvidia"):
                     if not comm:
                         try:
-                            comm = (entry / "comm").read_text().strip()
+                            comm = (entry / "comm").read_text(errors="replace").strip()  # any byte may be in a name
                         except OSError:
                             comm = "?"
                     holders.append((pid, comm, target))
@@ -952,14 +991,14 @@ def group_members(pgid: int, proc_root: str = "/proc") -> List[int]:
         if not name.isdigit():
             continue
         try:
-            with open(f"{proc_root}/{name}/stat") as fh:
-                rest = fh.read().rsplit(")", 1)[1].split()  # after "(comm)": state, ppid, pgrp, ...
+            with open(f"{proc_root}/{name}/stat", "rb") as fh:  # bytes: a process name may hold any byte
+                rest = fh.read().rsplit(b")", 1)[1].split()  # after "(comm)": state, ppid, pgrp, ...
         except (FileNotFoundError, ProcessLookupError, IndexError):
             continue  # exited while we looked (or no "(comm)" yet): gone
         except OSError:
             found.append(int(name))  # cannot tell, so count it: a survivor missed here would be a live child nobody lists
             continue
-        if len(rest) > 2 and rest[0] != "Z" and rest[2] == str(pgid):
+        if len(rest) > 2 and rest[0] != b"Z" and rest[2] == str(pgid).encode():
             found.append(int(name))
     return found
 
@@ -1057,9 +1096,13 @@ def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -
     return d.hexdigest()
 
 def _walk_names(top: Path) -> List[str]:
-    """Every file and every symlink (also one to a directory) below `top`, relative to it."""
+    """Every file and every symlink (also one to a directory) below `top`, relative to it. ValueError when a
+    directory cannot be listed: the identity is then unknown, never a digest that leaves files out."""
     out: List[str] = []
-    for dp, dns, fs in os.walk(top):
+
+    def fail(exc: OSError) -> None:  # os.walk skips a directory it cannot list unless told: that would be a silent gap
+        raise ValueError(f"{exc.filename}: cannot list directory ({exc.strerror})")
+    for dp, dns, fs in os.walk(top, onerror=fail):
         out += [os.path.relpath(os.path.join(dp, n), top) for n in fs]
         out += [os.path.relpath(os.path.join(dp, n), top) for n in dns if os.path.islink(os.path.join(dp, n))]
     return out
@@ -1234,11 +1277,20 @@ def make_out_dir(arg: Optional[str], tag: str, shared: Sequence[str] = ()) -> Pa
         if problem:
             raise ValueError(f"--out-dir {d}: untrusted parent ({problem})")
         try:
-            os.mkdir(d, 0o700)
+            pfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as exc:
+            raise ValueError(f"--out-dir {d}: cannot open the parent ({exc.strerror})") from exc
+        try:
+            a, b = os.fstat(pfd), os.lstat(parent)
+            if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
+                raise ValueError(f"--out-dir {d}: the parent was replaced while it was being checked")
+            os.mkdir(want.name, 0o700, dir_fd=pfd)  # the one resolved parent, not a second lookup of the name
         except FileExistsError as exc:
             raise ValueError(f"--out-dir {d} already exists (every run needs a fresh directory)") from exc
         except OSError as exc:
             raise ValueError(f"cannot create the run directory {d}: {exc.strerror}") from exc
+        finally:
+            os.close(pfd)
     else:
         base = Path("/var/tmp") if Path("/var/tmp").is_dir() else Path(tempfile.gettempdir())
         hit = overlap(Path(os.path.realpath(base)) / "run")
@@ -1370,6 +1422,7 @@ def validate_inputs(args: Any, sys_root: Path = Path("/sys")) -> Optional[str]:
     if not KVM_DEVICE.exists():
         checks.append(f"{KVM_DEVICE} not found (the guest needs KVM)")
     for label, path in (("the checkout path", str(ROOT)), ("--home-mount", args.home_mount or ""),
+                        ("--out-dir", os.path.abspath(args.out_dir) if getattr(args, "out_dir", None) else ""),
                         *(("--extra-blk", e.partition(":")[0]) for e in args.extra_blk)):
         if "," in path:  # QEMU option strings are comma separated
             checks.append(f"{label} {path!r} contains a comma, which QEMU would read as an option separator")
@@ -1776,9 +1829,14 @@ fi
     init_path = fs / "init"
     init_path.write_text(init_script)
     init_path.chmod(0o755)
-    if not shutil.which("cpio"):  # in the pipeline below a missing cpio would leave an empty archive and exit 0
-        raise FileNotFoundError("cpio is required to build the initramfs")
-    sh(f"(cd {shlex.quote(str(fs))} && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -n -1 > {shlex.quote(str(initramfs_path))})")
+    for tool in ("find", "cpio", "gzip"):  # each is checked here and its status below, before anything is bound
+        if not shutil.which(tool):
+            raise FileNotFoundError(f"{tool} is required to build the initramfs")
+    # Three separate steps chained with &&: a pipeline returns only its last status, so a failing cpio followed by a
+    # successful gzip would publish an empty or partial archive. stderr is kept (sh() raises with it).
+    flist, raw = shlex.quote(str(initramfs_path) + ".files"), shlex.quote(str(initramfs_path) + ".cpio")
+    sh(f"(cd {shlex.quote(str(fs))} && find . -print0 > {flist} && cpio --null -o -H newc < {flist} > {raw} "
+       f"&& gzip -n -1 < {raw} > {shlex.quote(str(initramfs_path))}); rc=$?; rm -f {flist} {raw}; exit $rc")
     return stock
 
 
@@ -1979,6 +2037,9 @@ def guest_devices(qemu_cmd: Sequence[str]) -> List[str]:
     return [v for a, v in zip(qemu_cmd, qemu_cmd[1:], strict=False) if a in ("-machine", "-device")]
 
 
+STOP_LOG_BUFFER_MAX = 4 * 1024 * 1024  # output kept in memory while QEMU is being stopped; the rest is dropped
+
+
 def run_qemu_streaming(
     cmd: Sequence[str],
     log_out: Path,
@@ -2037,8 +2098,30 @@ def run_qemu_streaming(
 
         stop_tried = [False]
 
+        def _read_late(fd: int, late: bytearray, wait_s: float, stop_at: Optional[float]) -> bool:
+            """Stop path: read what QEMU printed into the bounded buffer `late`, NO log write and no fsync (a stalled
+            log disk must not delay KILL). Bytes past the bound are read and dropped so QEMU never blocks on the
+            pipe. Returns False on EOF."""
+            while True:
+                if stop_at is not None:
+                    rem = stop_at - time.monotonic()
+                    if rem <= 0.0:
+                        return True
+                    wait_s = min(wait_s, rem)
+                r, _, _ = select.select([fd], [], [], wait_s)
+                if not r:
+                    return True
+                data = os.read(fd, 4096)
+                if not data:
+                    return False
+                late += data[:max(0, STOP_LOG_BUFFER_MAX - len(late))]
+                wait_s = 0.0
+
         def _stop(p: subprocess.Popen, drain_output: bool) -> None:
-            """TERM, bounded wait, KILL, bounded wait. Never reads the signal flag. Tried once only."""
+            """TERM, bounded wait, KILL, bounded wait. Never reads the signal flag. Tried once only. Output printed
+            while stopping is held in a bounded buffer and written to the log only once QEMU is reaped (or KILLed
+            and waited for): the TERM and KILL deadlines never wait for log storage."""
+            late = bytearray()
             stop_tried[0] = True
             if p.stdout is None:
                 raise RuntimeError("QEMU was started without a serial pipe")
@@ -2051,11 +2134,11 @@ def run_qemu_streaming(
                 while p.poll() is None and time.monotonic() < term_deadline:
                     if drain_output:
                         try:
-                            if not _drain_available(p.stdout.fileno(), min(0.1, max(0.0, term_deadline - time.monotonic())),
-                                                    stop_at=term_deadline):
+                            if not _read_late(p.stdout.fileno(), late, min(0.1, max(0.0, term_deadline - time.monotonic())),
+                                              term_deadline):
                                 drain_output = False  # serial closed: keep the TERM grace, wait on the process
                         except OSError:
-                            drain_output = False  # e.g. the log write failed: keep stopping, stop persisting
+                            drain_output = False  # unreadable pipe: keep stopping, stop reading
                     else:
                         try:
                             p.wait(timeout=max(0.0, term_deadline - time.monotonic()))
@@ -2073,7 +2156,13 @@ def run_qemu_streaming(
                     pass
             if drain_output:
                 try:
-                    _drain_available(p.stdout.fileno(), 0.0)
+                    _read_late(p.stdout.fileno(), late, 0.0, None)
+                except OSError:
+                    pass
+            if late:  # QEMU is reaped or abandoned: only now may the log write block
+                try:
+                    chunks.append(bytes(late))
+                    _write_all(bytes(late))
                 except OSError:
                     pass
 
@@ -2507,7 +2596,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     )
     ap.add_argument(
         "--cmd",
-        default='/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"',
+        default=DEFAULT_GUEST_CMD,
         help="Command to execute inside the guest VM ($GPU_BDF is the first GPU BDF, $GPU_BDFS is comma-separated)",
     )
     args = ap.parse_args()
@@ -2535,8 +2624,16 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     why = validate_inputs(args, sys_root)
     if why:
         ap.error(why)
+    home_real: Optional[str] = None
+    if args.home_mount:  # resolved ONCE: the overlap check and the QEMU export below both use this path
+        home_real = os.path.realpath(args.home_mount)
+        why = trusted_dir_problem(Path(home_real))
+        if why:
+            ap.error(f"--home-mount {args.home_mount}: not a trusted directory ({why})")
+        if "," in home_real:
+            ap.error(f"--home-mount resolves to {home_real!r}, which contains a comma (a QEMU option separator)")
     try:
-        run_dir = make_out_dir(args.out_dir, tag, [args.home_mount] if args.home_mount else [])
+        run_dir = make_out_dir(args.out_dir, tag, [home_real] if home_real else [])
     except ValueError as exc:
         ap.error(str(exc))
     print(f"run directory: {run_dir}", flush=True)
@@ -2565,7 +2662,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     block_index = 0
     if args.home_mount:
         home = os.path.abspath(args.home_mount)
-        extra_args += ["-virtfs", f"local,path={home},mount_tag=hosthome,security_model=none,readonly=on"]
+        extra_args += ["-virtfs", f"local,path={home_real},mount_tag=hosthome,security_model=none,readonly=on"]
         qhome = shlex.quote(home)
         mount_lines += [f"mkdir -p {qhome}",
                         f"mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hosthome {qhome}"]
@@ -2600,7 +2697,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         bool(args.extra_blk),
         stock_kmods_dir=stock_kmods_dir,
         rust_ko=out_dir / "rust/nvidia_rs.ko" if rust_module else None,
-        require_uvm=args.require_uvm,
+        require_uvm=args.require_uvm or args.cmd == DEFAULT_GUEST_CMD,  # only a custom --cmd may go without UVM
     )
     stock_version = stock["version"] if stock else None
     if stock and not stock["uvm_loaded"]:
@@ -2623,6 +2720,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if args.with_companions:
         companions = {bdf: [m for m in plan if m != bdf] for bdf, plan in zip(bdfs, plans, strict=True)}
     pidfile = run_dir / "qemu.pid"
+    rom_copy: Optional[Path] = None
+    rom_sha256: Optional[str] = None
+    if args.romfile:
+        rom_copy = out_dir / "vbios.rom"
+        rom_sha256 = stage_rom(args.romfile, rom_copy)
     qemu_cmd = build_qemu_cmd(
         bdfs,
         ram_mb=ram_mb,
@@ -2632,7 +2734,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         vmlinuz=vmlinuz_path,
         initramfs=initramfs_path,
         rombar_off=args.rombar_off,
-        romfile=args.romfile,
+        romfile=str(rom_copy) if rom_copy else None,
         pcie_switch=use_pcie_switch(bdfs),
         acpi_ssdt=acpi_ssdt,
         companions=companions,
@@ -2657,8 +2759,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "acpi_pr3": bool(args.acpi_pr3),
             "with_companions": bool(args.with_companions),
             "rombar_off": bool(args.rombar_off),
-            "romfile": args.romfile,
-            "romfile_sha256": file_sha256(args.romfile),  # a pathname can name different bytes in two captures
+            "romfile": bool(args.romfile),  # the path stays out of the compared configuration; the bytes are hashed
+            "romfile_sha256": rom_sha256,  # hash of the private copy QEMU was given
             "home_mount": args.home_mount,
             "extra_blk": list(args.extra_blk),
             "ram_mb": ram_mb,
@@ -2735,10 +2837,10 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         host_unchanged = all_known_and_equal({k: base["config"][k] for k in host_after}, host_after)
         why_not = [n for n, ok in (("tree", tree_unchanged), ("ignored_inputs", ignored_unchanged),
                                    ("host_inputs", host_unchanged)) if not ok]
-        tree_unchanged = tree_unchanged and ignored_unchanged and host_unchanged
+        inputs_ok = tree_unchanged and ignored_unchanged and host_unchanged  # tree_unchanged stays about the checkout
         passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
             suites_passed(summaries)
-        ) and tree_unchanged
+        ) and inputs_ok
         return {
             "passed": passed,
             "booted": booted,

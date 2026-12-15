@@ -733,7 +733,7 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
                 vfio.make_out_dir(str(d), "t")
             a, b = vfio.make_out_dir(None, "t"), vfio.make_out_dir(None, "t")
             self.assertNotEqual(a, b)
-            self.assertEqual(a.parent, Path("/var/tmp"))
+            self.assertEqual(a.parent, Path("/var/tmp") if Path("/var/tmp").is_dir() else Path(tempfile.gettempdir()))
             self.assertEqual(a.stat().st_mode & 0o777, 0o700)
             for x in (a, b):
                 x.rmdir()
@@ -880,6 +880,7 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             self.assertIn("KVM", run(_kvm=p / "no-kvm"))
             (p / "comma,dir").mkdir()
             self.assertIn("comma", run(home_mount=str(p / "comma,dir")))
+            self.assertIn("--out-dir", run(out_dir=str(p / "a,b")))  # every path handed to a QEMU option, the run dir too
             (p / "a,b.img").write_text("")
             self.assertIn("comma", run(extra_blk=[str(p / "a,b.img") + ":/mnt"]))
             with mock.patch.object(vfio, "ROOT", p / "comma,repo"):
@@ -1272,7 +1273,7 @@ class CodeRabbitShortWriteQuoteTests(unittest.TestCase):
             out = Path(td)
             with mock.patch.object(vfio, "sh") as sh_, mock.patch.object(vfio, "stage_busybox"), \
                     mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
-                    mock.patch.object(vfio.shutil, "which", lambda n: None), \
+                    mock.patch.object(vfio.shutil, "which", lambda n: None if n == "cpio" else "/usr/bin/" + n), \
                     mock.patch.object(vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)):
                 with self.assertRaisesRegex(FileNotFoundError, "cpio"):
                     vfio.build_initramfs("true", "", "rust", out, out / "i.gz", out / "vmlinuz", rust_ko=out / "k.ko")
@@ -1531,7 +1532,10 @@ class MainEndToEndTests(unittest.TestCase):
         _, report, _, _, _ = self._run(timeout="17", extra_argv=("--romfile", str(rom), "--rombar-off"))
         args, kw = self.calls["qemu_build"]
         self.assertEqual(list(args[0]), list(self.BDFS))                   # every requested device, not the first only
-        self.assertEqual((kw["romfile"], kw["rombar_off"]), (str(rom), True))
+        self.assertNotEqual(kw["romfile"], str(rom))                       # QEMU gets the private copy, not the operator's path
+        self.assertEqual(Path(kw["romfile"]).parent.name, "work")
+        self.assertTrue(kw["rombar_off"])
+        self.assertIs(report["config"]["romfile"], True)                   # the path is not part of the compared configuration
         self.assertEqual(report["config"]["romfile_sha256"], hashlib.sha256(b"ROM").hexdigest())
         e_args, e_kw = self.calls["ensure"]
         self.assertEqual(e_kw["force_unbind"], False)
@@ -1588,6 +1592,7 @@ class MainEndToEndTests(unittest.TestCase):
             _, report, _, _, _ = self._run()
         self.assertEqual((report["state"], report["passed"], report["host_inputs_unchanged"]), ("failed", False, False))
         self.assertEqual(report["inputs_changed_or_unknown"], ["host_inputs"])
+        self.assertIs(report["tree_unchanged"], True)  # about the checkout only: the host change is not a checkout change
 
     def test_the_host_gpu_firmware_is_part_of_the_recorded_config(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1997,6 +2002,12 @@ class SignalPolicyTests(unittest.TestCase):
                     except ProcessLookupError:
                         pass
                     pr.wait(timeout=5)
+                    for _ in range(50):  # the forked sleep too must be gone (a zombie awaiting a reaper counts as gone)
+                        if not vfio.group_members(pr.pid):
+                            break
+                        time.sleep(0.1)
+                    else:
+                        self.fail(f"process group {pr.pid} still has live members: {vfio.group_members(pr.pid)}")
                 os.close(lockish)
 
     def _life(self, td: Path, do_run, ph=None, flag=None):
@@ -2275,7 +2286,7 @@ class RunDirectoryDesignTests(unittest.TestCase):
                     vfio.make_out_dir(str(p / "data/run"), "t", [str(p / "data")])
                 self.assertEqual(list(models.iterdir()), [])
                 with self.assertRaisesRegex(ValueError, "guest can read"):  # --home-mount covers the default place
-                    vfio.make_out_dir(None, "t", ["/var/tmp"])
+                    vfio.make_out_dir(None, "t", ["/var/tmp" if Path("/var/tmp").is_dir() else tempfile.gettempdir()])
                 with self.assertRaisesRegex(ValueError, "guest can read"):
                     vfio.make_out_dir(None, "t", ["/"])
                 with self.assertRaisesRegex(ValueError, "guest can read"):
@@ -2311,12 +2322,19 @@ class RunDirectoryDesignTests(unittest.TestCase):
             os.chmod(p / "a", 0o1777)  # sticky: like /tmp
             self.assertIsNone(vfio.trusted_dir_problem(p / "a/b"))
             os.chmod(p / "a", 0o700)
-            with mock.patch.object(vfio.os, "geteuid", return_value=4242), \
+            real_lstat, prefix = os.lstat, str(p.resolve())
+
+            def foreign(path, *a, **k):  # every path under the fixture belongs to uid 4243, whoever runs the test
+                st = real_lstat(path, *a, **k)
+                if str(path).startswith(prefix):
+                    st = os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 4243, st.st_gid, st.st_size,
+                                         int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+                return st
+            with mock.patch.object(vfio.os, "lstat", foreign), mock.patch.object(vfio.os, "geteuid", return_value=4242), \
                  mock.patch.dict(os.environ, {"SUDO_UID": ""}):
-                self.assertIn("owned by uid", vfio.trusted_dir_problem(p / "a/b"))
-            me = os.getuid()
-            with mock.patch.object(vfio.os, "geteuid", return_value=4242), \
-                 mock.patch.dict(os.environ, {"SUDO_UID": str(me)}):
+                self.assertIn("owned by uid 4243", vfio.trusted_dir_problem(p / "a/b"))
+            with mock.patch.object(vfio.os, "lstat", foreign), mock.patch.object(vfio.os, "geteuid", return_value=4242), \
+                 mock.patch.dict(os.environ, {"SUDO_UID": "4243"}):
                 self.assertIsNone(vfio.trusted_dir_problem(p / "a/b"))  # the invoking sudo user is trusted
             (p / "link").symlink_to(p / "a")
             os.chmod(p / "a", 0o777)
@@ -2545,6 +2563,253 @@ class RunDirectoryDesignTests(unittest.TestCase):
             ap.error("--bdf 0000:09:00.0: no such PCI device")
         self.assertEqual(cm.exception.code, 2)
         self.assertEqual(vfio._REFUSAL, "--bdf 0000:09:00.0: no such PCI device")
+
+
+class LastRoundMainTests(unittest.TestCase):
+    """Final-round fixes that need a whole _main run (reuses the MainEndToEndTests fixture)."""
+    BDFS = MainEndToEndTests.BDFS
+    STUB_HEAD = MainEndToEndTests.STUB_HEAD
+    STUB_OK = MainEndToEndTests.STUB_OK
+    _run = MainEndToEndTests._run
+
+    def test_the_default_suite_requires_uvm_only_a_custom_command_may_go_without(self) -> None:
+        for argv, want in ((("--driver", "stock", "--cmd", vfio.DEFAULT_GUEST_CMD), True),
+                           (("--driver", "stock", "--cmd", "true"), False)):
+            self._run(stock_module=True, extra_argv=argv)
+            self.assertIs(self.calls["initramfs"]["require_uvm"], want, argv)
+
+    def test_the_home_mount_is_resolved_once_and_that_path_is_exported(self) -> None:
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        (base / "real").mkdir()
+        (base / "lnk").symlink_to(base / "real")
+        self._run(extra_argv=("--home-mount", str(base / "lnk")))
+        _, kw = self.calls["qemu_build"]
+        self.assertIn(f"local,path={(base / 'real').resolve()},mount_tag=hosthome,security_model=none,readonly=on", kw["extra_args"])
+
+    def test_an_untrusted_home_mount_is_refused_before_anything_is_created(self) -> None:
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        (base / "h").mkdir()
+        os.chmod(base / "h", 0o777)  # anyone can swap what the guest reads
+        rc, report, _, qemu_ran, steps = self._run(extra_argv=("--home-mount", str(base / "h")))
+        self.assertEqual((rc, qemu_ran, steps), (2, False, []))
+        self.assertIsNone(report)
+
+    def test_the_rom_is_copied_into_the_run_directory_and_the_copy_is_what_is_hashed(self) -> None:
+        rom = Path(tempfile.mkdtemp()) / "r.rom"
+        self.addCleanup(shutil.rmtree, rom.parent, True)
+        rom.write_bytes(b"ROM")
+        real = vfio.stage_rom
+
+        def swap_after(src, dst):
+            digest = real(src, dst)
+            rom.write_bytes(b"CHANGED")  # the operator's file changes after staging
+            return digest
+        with mock.patch.object(vfio, "stage_rom", swap_after):
+            _, report, _, _, _ = self._run(extra_argv=("--romfile", str(rom)))
+        self.assertEqual(report["config"]["romfile_sha256"], hashlib.sha256(b"ROM").hexdigest())
+        self.assertNotIn(str(rom), json.dumps(report["config"]))
+
+
+class LastRoundHelperTests(unittest.TestCase):
+    def test_a_directory_that_cannot_be_listed_makes_the_digest_unknown(self) -> None:
+        import errno
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "inp/sub").mkdir(parents=True)
+            (root / "inp/sub/f").write_text("x")
+            (root / "ext/deep").mkdir(parents=True)
+            (root / "ext/deep/g").write_text("y")
+            (root / "inp/lnk").symlink_to(root / "ext")  # a symlinked directory goes through the same walk
+            real = os.scandir
+
+            def flaky(path="."):
+                if str(path).endswith(("sub", "deep")):
+                    raise OSError(errno.EIO, "Input/output error", str(path))
+                return real(path)
+            self.assertIsInstance(vfio.dir_digest("inp", root), str)
+            with mock.patch.object(os, "scandir", flaky):
+                self.assertIsNone(vfio.dir_digest("inp", root))
+            import shutil as _sh
+            _sh.rmtree(root / "inp/sub")
+            with mock.patch.object(os, "scandir", flaky):
+                self.assertIsNone(vfio.dir_digest("inp", root))  # only the symlinked directory fails
+
+    def test_a_directory_replaced_while_it_is_being_checked_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "d").mkdir()
+            self.assertIsInstance(vfio.open_trusted_dir(p / "d"), int)
+            real, target = os.lstat, str((p / "d").resolve())
+
+            def other(path, *a, **k):
+                st = real(path, *a, **k)
+                if str(path) == target:
+                    st = os.stat_result((st.st_mode, st.st_ino + 1, st.st_dev, st.st_nlink, st.st_uid, st.st_gid,
+                                         st.st_size, int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+                return st
+            with mock.patch.object(vfio.os, "lstat", other), self.assertRaisesRegex(ValueError, "replaced"):
+                vfio.open_trusted_dir(p / "d")
+
+    def test_group_members_reads_a_process_name_holding_any_byte(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "7").mkdir()
+            (root / "7/stat").write_bytes(b"7 (na\xffme) S 1 77 77 0")
+            (root / "8").mkdir()
+            (root / "8/stat").write_bytes(b"8 (a) b) S 1 77 77 0")  # a ')' inside the name
+            self.assertEqual(sorted(vfio.group_members(77, str(root))), [7, 8])
+
+    def _archive_cmd(self, out: Path) -> str:
+        cmds = []
+        with mock.patch.object(vfio, "sh", lambda c, *a, **k: cmds.append(c)), mock.patch.object(vfio, "stage_busybox"), \
+                mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
+                mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
+                mock.patch.object(vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)):
+            vfio.build_initramfs("true", "", "rust", out, out / "i.gz", out / "vmlinuz", rust_ko=out / "k.ko")
+        return next(c for c in cmds if "cpio" in c)
+
+    def test_a_failing_archive_step_leaves_no_archive_and_a_nonzero_status(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            cmd = self._archive_cmd(out)
+            bindir = out / "bin"
+            bindir.mkdir()
+            for tool, body in (("cpio", "exit 3"), ("find", "exit 4")):
+                (bindir / tool).write_text("#!/bin/sh\n" + body + "\n")
+                (bindir / tool).chmod(0o755)
+                r = subprocess.run(["sh", "-c", cmd], env={"PATH": f"{bindir}:{os.environ['PATH']}"}, capture_output=True)
+                self.assertNotEqual(r.returncode, 0, tool)
+                self.assertFalse((out / "i.gz").exists(), tool)
+                self.assertEqual(sorted(x.name for x in out.glob("i.gz.*")), [], tool)  # scratch files removed
+                (bindir / tool).unlink()
+            (bindir / "cpio").write_text("#!/bin/sh\ncat\n")  # stands in for a working cpio
+            (bindir / "cpio").chmod(0o755)
+            r = subprocess.run(["sh", "-c", cmd], env={"PATH": f"{bindir}:{os.environ['PATH']}"}, capture_output=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue((out / "i.gz").stat().st_size > 0)
+
+    def test_a_missing_find_or_gzip_is_refused_by_name(self) -> None:
+        for missing in ("find", "gzip"):
+            with tempfile.TemporaryDirectory() as td:
+                out = Path(td)
+                with mock.patch.object(vfio, "sh") as sh_, mock.patch.object(vfio, "stage_busybox"), \
+                        mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
+                        mock.patch.object(vfio.shutil, "which", lambda n, m=missing: None if n == m else "/usr/bin/" + n), \
+                        mock.patch.object(vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)):
+                    with self.assertRaisesRegex(FileNotFoundError, missing):
+                        vfio.build_initramfs("true", "", "rust", out, out / "i.gz", out / "vmlinuz", rust_ko=out / "k.ko")
+                sh_.assert_not_called()
+
+    # Prints nothing until TERM arrives, then ignores it and floods: everything in the log beyond the first line is
+    # output printed while stopping.
+    STOP_STUB = ("import os,signal,sys,time\n"
+                 "hit = []\n"
+                 "signal.signal(signal.SIGTERM, lambda *a: (hit.append(1), open(sys.argv[1], 'w').write('t')))\n"
+                 "open(sys.argv[2], 'w').write(str(os.getpid()))\n"
+                 "print('READY', flush=True)\n"
+                 "while True:\n"
+                 "    if hit:\n        sys.stdout.write('FLOOD ' * 600 + '\\n'); sys.stdout.flush()\n"
+                 "    else:\n        time.sleep(0.01)\n")
+
+    def _stop_run(self, p: Path):
+        term, pidf = p / "term", p / "pid"
+        bad: list = []
+        real_fsync = os.fsync
+
+        def watching_fsync(fd):
+            if term.exists() and pidf.exists():
+                try:
+                    os.kill(int(pidf.read_text()), 0)
+                    bad.append("log fsync while QEMU still lives after TERM")
+                except OSError:
+                    pass
+            return real_fsync(fd)
+        t0 = time.monotonic()
+        with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.5), mock.patch.object(vfio.os, "fsync", watching_fsync):
+            res = vfio.run_qemu_streaming([sys.executable, "-c", self.STOP_STUB, str(term), str(pidf)], p / "l.log", 1.0)
+        return res, bad, time.monotonic() - t0
+
+    def test_stopping_qemu_writes_no_log_until_it_is_reaped_and_keeps_the_late_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (_, _, timed_out), bad, took = self._stop_run(p)
+            self.assertTrue(timed_out)
+            self.assertEqual(bad, [])
+            self.assertLess(took, 10)
+            self.assertIn(b"FLOOD", (p / "l.log").read_bytes())  # the late output was written, afterwards
+
+    def test_the_stop_buffer_is_bounded(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            with mock.patch.object(vfio, "STOP_LOG_BUFFER_MAX", 1 << 16):
+                self._stop_run(p)
+            size = len((p / "l.log").read_bytes())
+            self.assertGreater(size, 1 << 15)
+            self.assertLessEqual(size, (1 << 16) + 64)  # READY line plus at most the bound
+
+    def test_stock_module_files_must_be_owned_by_a_trusted_user_and_not_writable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            src = p / "src"
+            src.mkdir()
+            (src / "nvidia.ko").write_bytes(b"x")
+            (src / "nvidia-uvm.ko").write_bytes(b"y")
+            os.chmod(src / "nvidia.ko", 0o666)  # anyone could have rewritten it
+            with self.assertRaisesRegex(ValueError, "not be group/other-writable"):
+                vfio.stage_stock_modules(src, "k", p / "dst")
+            os.chmod(src / "nvidia.ko", 0o644)
+            real = os.fstat
+
+            def foreign(fd):
+                st = real(fd)
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 4243, st.st_gid, st.st_size,
+                                       int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+            with mock.patch.object(vfio.os, "fstat", foreign), mock.patch.object(vfio.os, "geteuid", return_value=4242), \
+                    mock.patch.dict(os.environ, {"SUDO_UID": ""}), \
+                    mock.patch.object(vfio, "open_trusted_dir", lambda d: os.open(d, os.O_RDONLY | os.O_DIRECTORY)):
+                with self.assertRaisesRegex(ValueError, "owned by uid 4243"):
+                    vfio.stage_stock_modules(src, "k", p / "dst2")
+            self.assertEqual(vfio.stage_stock_modules(src, "k", p / "dst3")["modules"].keys(), {"nvidia.ko", "nvidia-uvm.ko"})
+
+    def test_an_io_error_looking_up_stock_modules_names_the_directory_and_does_not_fall_back(self) -> None:
+        import errno
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            src = p / "src"
+            src.mkdir()
+            (src / "nvidia.ko").write_bytes(b"x")
+            (src / "nvidia-uvm.ko").write_bytes(b"y")
+
+            def eio(*a, **k):
+                raise OSError(errno.EIO, "Input/output error")
+            with mock.patch.object(vfio, "_present", eio), self.assertRaises(ValueError) as cm:
+                vfio.stage_stock_modules(src, "k", p / "dst")
+            self.assertIn(str(src), str(cm.exception))
+            self.assertIn("Input/output error", str(cm.exception))
+            self.assertFalse((p / "dst").exists())
+
+    def test_the_out_dir_parent_is_resolved_once_and_that_directory_is_used_to_create_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "a").mkdir()
+            (p / "b").mkdir()
+            (p / "lnk").symlink_to(p / "a")
+            real = os.path.realpath
+            seen = []
+
+            def flip(path, *a, **k):  # a second resolution of the symlink would now land in b
+                r = real(path, *a, **k)
+                if str(path).endswith("lnk"):
+                    seen.append(1)
+                    return str(p / ("a" if len(seen) == 1 else "b"))
+                return r
+            with mock.patch.object(vfio, "ROOT", p / "repo"), mock.patch.object(vfio.os.path, "realpath", flip):
+                d = vfio.make_out_dir(str(p / "lnk/run"), "t")
+            self.assertEqual(d, p / "a/run")
+            self.assertTrue((p / "a/run").is_dir())
+            self.assertFalse((p / "b/run").exists())
 
 
 if __name__ == "__main__":
