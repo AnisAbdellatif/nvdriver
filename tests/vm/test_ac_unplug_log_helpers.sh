@@ -88,6 +88,13 @@ stop_units 2>/dev/null && fail "unconfirmed stop treated as stopped"
 eval "$(sed -n '/^SC() /p' "$SRC")"
 [ "${#UNITS[@]}" -eq 1 ] || fail "unconfirmed unit forgotten (${#UNITS[@]} left)"
 stop_units || fail "retry of the retained unit"
+# retained units keep registration order over several failing passes: the load is still stopped before its helpers
+UNITS=(a.service b.service c.service); ORDER=$T/order; : > "$ORDER"
+SC() { case $1 in stop) echo "$2" >> "$ORDER"; return 1;; esac; return 1; }
+for pass in 1 2 3; do stop_units 2>/dev/null && fail "unconfirmed units accepted"; done
+[ "${UNITS[*]}" = "a.service b.service c.service" ] || fail "order changed: ${UNITS[*]}"
+[ "$(tr '\n' ' ' < "$ORDER")" = "c.service b.service a.service c.service b.service a.service c.service b.service a.service " ] || fail "stop order: $(tr '\n' ' ' < "$ORDER")"
+UNITS=(); eval "$(sed -n '/^SC() /p' "$SRC")"
 [ "$(systemctl --user list-units --all --plain --no-legend "$UNIT_PREFIX-*" | wc -l)" = 0 ] || {
   systemctl --user list-units --all --plain --no-legend "$UNIT_PREFIX-*" >&2; fail "units left after stop_units"; }
 
@@ -134,6 +141,7 @@ e2e 'echo pci_bus_id=0000:01:00.0; sleep 2'; rc=$?
 [ $rc -eq 0 ] && grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "stub run did not finish cleanly (rc=$rc)"; }
 D=$(ls -d "$T"/out/*/ | tail -1); [ "$(wc -l < "$D/samples.csv")" -ge 3 ] || fail "no samples recorded"
 grep -q 'identity verified' "$D/before.txt" || fail "identity not recorded"
+grep -q "overlap of load and unplug is unverified" "$D/events.txt" || fail "early-finished load not flagged"
 [ "$(units_left "$(base_of)")" = 0 ] || fail "units left after a normal run"
 e2e 'echo pci_bus_id=0000:01:00.0; exit 3'; rc=$?
 [ $rc -eq 1 ] && ! grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "failed load gave rc=$rc or printed done"; }

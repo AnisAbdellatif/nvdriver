@@ -164,7 +164,7 @@ stop_units() {
     st=$(SC is-active "$u" 2>/dev/null) # only a definite inactive/failed counts as stopped (a hung systemctl does not)
     case $st in
       inactive|failed) SC reset-failed "$u" >/dev/null 2>&1;;
-      *) echo "unit $u is not confirmed stopped (state '${st:-unknown}')" >&2; keep+=("$u");;
+      *) echo "unit $u is not confirmed stopped (state '${st:-unknown}')" >&2; keep=("$u" "${keep[@]}");; # prepend: the list stays in registration order for the next pass
     esac
   done
   UNITS=("${keep[@]}") # only confirmed units leave the list, so EXIT cleanup can retry the others
@@ -233,8 +233,11 @@ echo "t_epoch,ac,bat_status,bat_w,$Q" > "$OUT/samples.csv" || { echo "cannot wri
 echo "logging to $OUT for ${DUR}s -- UNPLUG NOW (after the load ramps up), replug at the end"
 check_load() { # mid-run: an already failed load ends the run; the result that counts is read after the final report
   [ -n "$LOAD_UNIT" ] || return 0
-  load_verdict; [ $? -le 1 ] || { sync; exit 1; }
+  load_verdict; v=$?
+  [ "$v" -le 1 ] || { sync; exit 1; }
+  [ "$v" -ne 0 ] || LOAD_EARLY=1
 }
+LOAD_EARLY=0
 END=$(( $(date +%s) + DUR )); prev=1
 while [ "$(date +%s)" -lt "$END" ]; do
   check_load
@@ -279,6 +282,10 @@ fi
 helpers_alive || { echo "a logger helper exited during the final wait; capture incomplete" >&2; sync; exit 1; }
 health_gate || { sync; exit 1; }
 # stop and reap the helpers first so their logs are complete, then flush everything
+if [ "$LOAD_EARLY" = 1 ] && ! grep -q '^AC ' "$OUT/events.txt" 2>/dev/null; then
+  echo "WARNING: the load finished before any AC transition: overlap of load and unplug is unverified" | tee -a "$OUT/events.txt" >&2 \
+    || { echo "cannot record the overlap warning" >&2; exit 1; }
+fi
 stop_units || { sync; exit 1; }
 sync "$OUT"/* || { echo "final flush of $OUT to disk failed" >&2; exit 1; }
 echo "done: $OUT"
