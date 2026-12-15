@@ -80,13 +80,28 @@ def owns_staging_tree(path):
 
 
 def remove_owned_staging_tree(path):
+    """Remove a tree this incarnation owns; raise if it is still there afterwards (rmtree errors are not hidden)."""
     if owns_staging_tree(path):
-        shutil.rmtree(path, True)
+        shutil.rmtree(path)
+        if os.path.lexists(path):
+            raise OSError(f"{path} still exists after removal")
+
+
+def cleanup_staging_at_exit(path):
+    """atexit hook: a failed removal is reported and turns a normal exit into a failure."""
+    try:
+        remove_owned_staging_tree(path)
+    except OSError as e:
+        print(f"ERROR: cannot remove staging tree {path}: {e}", file=sys.stderr, flush=True)
+        sys.stdout.flush()
+        os._exit(1)
 
 
 def pm_tmp_dir(create=False):
     env_dir = os.environ.get("GA10X_PM_TMPDIR")
     if env_dir:
+        if not os.path.isabs(env_dir):  # commands run from /tmp: a relative path would not name the validated tree
+            raise RuntimeError(f"GA10X_PM_TMPDIR {env_dir!r} must be an absolute path")
         # an inherited path is executed from: it must be ours and not writable by anyone else
         try:
             stt = os.lstat(env_dir)
@@ -97,10 +112,14 @@ def pm_tmp_dir(create=False):
         return env_dir
     if create:
         dst = tempfile.mkdtemp(prefix="ga10x-pm-", dir="/tmp")
-        os.chmod(dst, 0o700)
-        write_owner(dst)
+        try:
+            os.chmod(dst, 0o700)
+            write_owner(dst)
+        except OSError as e:
+            shutil.rmtree(dst, True)  # no owner file means the exit hook could never remove it
+            raise RuntimeError(f"cannot initialise staging tree {dst}: {e}") from e
         os.environ["GA10X_PM_TMPDIR"] = dst
-        atexit.register(remove_owned_staging_tree, dst)  # only if this process incarnation still owns it
+        atexit.register(cleanup_staging_at_exit, dst)  # only if this process incarnation still owns it
         return dst
     return None
 
@@ -109,7 +128,7 @@ def own_staging_tree_after_reexec():
     """Deletion rights come from the owner file, never from the environment (an explicit GA10X_PM_TMPDIR is never removed)."""
     dst = os.environ.get("GA10X_PM_TMPDIR")
     if dst and owns_staging_tree(dst):
-        atexit.register(remove_owned_staging_tree, dst)
+        atexit.register(cleanup_staging_at_exit, dst)
         return True
     return False
 

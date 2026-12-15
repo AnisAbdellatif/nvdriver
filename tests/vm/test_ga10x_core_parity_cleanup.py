@@ -243,6 +243,47 @@ def hwmon_and_staging_cases():
         os.mkdir(plain, 0o700)
         os.environ["GA10X_PM_TMPDIR"] = plain
         must(not m.own_staging_tree_after_reexec(), "explicit dir registered for removal")
+        from unittest import mock
+        # a relative GA10X_PM_TMPDIR is refused before anything is copied or run
+        os.environ["GA10X_PM_TMPDIR"] = "relative/dir"
+        try:
+            m.pm_tmp_dir()
+        except RuntimeError as e:
+            must("absolute" in str(e), "relative path message")
+        else:
+            raise AssertionError("relative GA10X_PM_TMPDIR accepted")
+        del os.environ["GA10X_PM_TMPDIR"]
+        # a removal that leaves the tree behind is an error, and the exit hook turns it into exit status 1
+        os.environ.pop("GA10X_PM_TMPDIR", None)
+        stuck = os.path.join(base.name, "stuck")
+        os.mkdir(stuck, 0o700)
+        m.write_owner(stuck)
+        exits = []
+        with mock.patch.object(m.shutil, "rmtree", lambda *a, **k: None), mock.patch.object(m.os, "_exit", exits.append):
+            try:
+                m.remove_owned_staging_tree(stuck)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("failed removal not reported")
+            m.cleanup_staging_at_exit(stuck)
+        must(exits == [1], "exit hook did not fail the run")
+        m.cleanup_staging_at_exit(stuck)  # real removal succeeds quietly
+        must(not os.path.exists(stuck), "owned tree not removed")
+        # an owner-file write failure removes the just-created directory and fails
+        made = []
+        real_mkdtemp = tempfile.mkdtemp
+        def spy(*a, **k):
+            made.append(real_mkdtemp(*a, **k))
+            return made[-1]
+        with mock.patch.object(m.tempfile, "mkdtemp", spy), mock.patch.object(m, "write_owner", side_effect=OSError("disk full")):
+            try:
+                m.pm_tmp_dir(create=True)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("owner write failure not reported")
+        must(len(made) == 1 and not os.path.exists(made[0]), "half-made staging dir left behind")
     finally:
         m.atexit.register = orig
         for k in ("GA10X_PM_TMPDIR", "GA10X_PM_TMPDIR_OWNED"):
