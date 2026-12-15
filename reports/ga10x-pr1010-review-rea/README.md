@@ -147,11 +147,17 @@ Every call in `uvm_node.rs` that reaches changed code for a managed range, on a 
   mappings, as for an external unmap.
 - RM frees the buffers. It invalidates every space first (`retire_ctx_maps`), also when UVM and not RM mapped them, and
   keeps the buffers when that fails. On master neither side invalidated.
-- The sparse allocation and the media context now report a failed invalidate instead of dropping it. Reasoned only: no
-  test runs these two calls with a stuck register.
+- The sparse allocation and the media context now report a failed invalidate instead of dropping it. A failed sparse
+  allocation takes its entries back and the object is dropped on both routes (`NV_ESC_RM_ALLOC` and
+  `NV_ESC_RM_VID_HEAP_CONTROL`); before, the second one kept the object and its VA range after an error. The media
+  context is reasoned only: no test runs it with a stuck register.
+- A stuck flush and invalidate busy-wait about 0.3 s under the node lock. When a whole client or the session goes away
+  (`client_free`, `release_all`), the first failure ends the waiting: the rest of that batch is kept as well, and its
+  spaces are quarantined for a later invalidate. The same holds for a channel's UVM resources once its tree owes an
+  invalidate.
 
 Buffers kept after a failure (`free_or_leak`) are a known limit. At most one Falcon buffer or three GR buffers stay per
-failed release. They are in the kernel-side area, which is fixed at boot:
+failed release, or those of every channel and group of the client when its whole free fails. They are in the kernel-side area, which is fixed at boot:
 
 - The area comes back as a whole. `Ga10xMem::init` builds a new, zeroed page map at every GSP boot. After a failed
   teardown the old instance is kept in its quarantined slot (`retire_gpu`), and nothing allocates from it again.

@@ -3600,6 +3600,7 @@ pub(crate) fn post(
                 let (client, parent, h_mem) = (rd(top, 0), rd(top, 4), rd(top, 0x2c));
                 if let Some(st) = post_alloc_virtual_sparse(node, client, parent, h_mem) {
                     if st != 0 {
+                        node.drop_failed_alloc(os, owner, client, h_mem);
                         wr(top, 0x14, st);
                     }
                 }
@@ -5332,12 +5333,17 @@ fn post_alloc_virtual_sparse(
         );
     }
     let len = range.last.saturating_sub(range.base).saturating_add(1);
-    if g.mem.sparsify_range(root, range.base, len).is_err() {
-        return Some(ST_NO_MEMORY);
-    }
-    // The sparse entries stay on an error: they map no memory and a later mapping replaces them.
-    if g.mem.flush_and_invalidate(root, false).is_err() {
-        return Some(ST_TIMEOUT);
+    let st = match g.mem.sparsify_range(root, range.base, len) {
+        Err(_) => ST_NO_MEMORY,
+        Ok(()) if g.mem.flush_and_invalidate(root, false).is_err() => ST_TIMEOUT,
+        Ok(()) => 0,
+    };
+    if st != 0 {
+        // the caller drops the object and its range: the next owner must fault on unmapped pages
+        // (preflight-allow: best-effort, a stale sparse entry maps no memory)
+        let _ = g.mem.unsparsify_range(root, range.base, len);
+        let _ = g.mem.flush_and_invalidate(root, true); // preflight-allow: as above
+        return Some(st);
     }
     trace(
         b"sparse virtual alloc -> GA10x PT (handle, va_hi, pages, space)\0",
@@ -12685,6 +12691,82 @@ mod tests {
         unsafe { nv_rs_test_fast_nonstall_clear_posts() };
         // `gpu`'s records never reach the event on `other_gpu`; the one on `gpu` gets its own and the by-index one
         assert_eq!(posted, [0, 2]);
+    }
+
+    #[test]
+    fn a_failed_sparse_vid_heap_alloc_leaves_no_object() {
+        use crate::ga10x_mem::test_regs::{invalidates, set_stuck, with_regs};
+        use nv_rs_core::gpu::ga10x_gsp as fw;
+        use nv_rs_core::rmapi::{
+            channel::NoEngine,
+            memory::{Extent, Object},
+            server::{Alloc, Caller, NoObjects},
+            status,
+        };
+        const GPU: u32 = 0x0007_0022;
+        const CLIENT: u32 = 0xc1e0_0022;
+        const SPACE: u32 = 0x90f1_0022;
+        const ROOT: u64 = 0x1000_0000;
+        // `issued`: one invalidate for the allocation, one after its entries were taken back
+        for (used, stuck, want, issued) in [
+            (0xff, 0, 0, 1),
+            (0xff, fw::VF_MMU_INVALIDATE, ST_TIMEOUT, 0),
+            (0xff, fw::UFLUSH_FB_FLUSH, ST_NO_MEMORY, 1), // a page table is not handed out unflushed
+            (!0, 0, ST_NO_MEMORY, 1),
+        ] {
+            let mut node = Node::new();
+            let caller = Caller { owner: 1, pid: 0, admin: false, gpu_access: 0, pinned: false };
+            let mut root = Alloc { root: CLIENT, parent: 0, new: CLIENT, class: 0x41, flags: 0 };
+            let st = node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects);
+            assert_eq!(st, status::OK);
+            let mut handle = 5;
+            node.server.alloc_internal_resource(CLIENT, CLIENT, &mut handle, 0x50a0).unwrap();
+            let backing = Backing::Virtual {
+                space: SPACE,
+                range: Some(Extent { base: 0x2000_0000, last: 0x3fff_ffff }),
+                pte_kind: 0,
+                page_size: 0x1000,
+                sparse: true,
+            };
+            let object = Object {
+                client: CLIENT,
+                handle,
+                gpu: GPU,
+                size: 0x2000_0000,
+                backing,
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            node.classes.memory.insert(object).unwrap();
+            let mut top = [0u8; 0xb8];
+            for (at, v) in [(0, CLIENT), (4, 0x80), (8, 2), (0x2c, handle)] {
+                wr(&mut top, at, v);
+            }
+            let flushes = with_regs(|| {
+                crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                    ga10x::with_test_control_gpu(GPU, gsp, || {
+                        let mut map = [0u64; 1];
+                        let g = ga10x::get(GPU).unwrap();
+                        g.mem.use_test_area(&mut map, ROOT);
+                        map[0] = used;
+                        objs::test_space(g, CLIENT, SPACE, ROOT);
+                        set_stuck(stuck);
+                        let os = &mut crate::rmapi_node::memory_os::KernelOs;
+                        post(&mut node, os, &mut NoEngine, 0x4a, &mut top, &mut [], 1, 0);
+                        let n = invalidates();
+                        set_stuck(0);
+                        objs::release_all(g);
+                        n
+                    })
+                })
+            });
+            assert_eq!(rd(&top, 0x14), want, "{stuck:#x}");
+            let kept = want == 0;
+            assert_eq!(node.classes.memory.find(CLIENT, handle).is_some(), kept, "{stuck:#x}");
+            assert_eq!(node.server.resource_instance_id(CLIENT, handle).is_some(), kept, "{stuck:#x}");
+            assert_eq!(flushes, issued, "{stuck:#x}");
+        }
     }
 
     #[test]

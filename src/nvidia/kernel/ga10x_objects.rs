@@ -190,6 +190,10 @@ pub(crate) struct Objects {
     /// Defensive fallback set only if kernel-heap growth fails when quarantining a root;
     /// forces global TLB invalidation on retry.
     unretired_vas_oom: bool,
+    /// A whole client or session is going away ([`flush_for_release`]).
+    releasing: bool,
+    /// An invalidate failed in that batch: the rest is not waited for again.
+    release_failed: bool,
     chids: [u64; CHIDS / 64],
     tsg_ids: [u64; TSG_IDS / 64],
     /// Cached `NV2080_CTRL_CMD_GPU_GET_CONSTRUCTED_FALCON_INFO` (`engDesc`, `ctxBufferSize`).
@@ -1082,7 +1086,7 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) -> bool {
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
         // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
         // stale PTEs in a reused root page.
-        if g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate_downgrade(root).is_ok() {
+        if flush_for_release(g, root) {
             retire_vas(g, root, space_id);
         } else {
             record_unretired_vas(g, root, space_id);
@@ -1127,7 +1131,20 @@ fn retire_ctx_maps(g: &mut Ga10xGpu, root: u64, maps: &[(u64, u64)]) -> bool {
             off += 0x1000;
         }
     }
-    g.mem.flush_and_invalidate(0, true).is_ok()
+    flush_for_release(g, 0)
+}
+
+/// FB flush and downgrade invalidate of `root` (0: every space) before its memory is reused. With a
+/// stuck register each one busy-waits about 0.3 s under the node lock, so a batch pays it once.
+#[inline(never)]
+#[must_use]
+fn flush_for_release(g: &mut Ga10xGpu, root: u64) -> bool {
+    if g.objs.release_failed {
+        return false;
+    }
+    let ok = g.mem.flush_and_invalidate(root, true).is_ok();
+    g.objs.release_failed = g.objs.releasing && !ok;
+    ok
 }
 
 /// Frees the video memory `bufs` `(pa, size)` (0 entries: none) once `retired`; otherwise leaks it
@@ -2853,6 +2870,7 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
 /// A client went away in GSP-RM (with everything below it).
 #[inline(never)]
 pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
+    g.objs.releasing = true;
     for i in 0..MAX_CHAN {
         if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
             chan_release(g, i);
@@ -2873,11 +2891,13 @@ pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
             vas_release(g, i);
         }
     }
+    (g.objs.releasing, g.objs.release_failed) = (false, false);
 }
 
 /// The GPU's GSP-RM session ends: all kernel-side object state goes.
 #[inline(never)]
 pub(crate) fn release_all(g: &mut Ga10xGpu) {
+    g.objs.releasing = true;
     for i in 0..MAX_CHAN {
         if g.objs.chan[i].handle != 0 {
             chan_release(g, i);
@@ -2898,6 +2918,7 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
             vas_release(g, i);
         }
     }
+    (g.objs.releasing, g.objs.release_failed) = (false, false);
     let unretired_n = g.objs.unretired_vas.len();
     for i in 0..unretired_n {
         let r = g.objs.unretired_vas.as_slice()[i].0;
@@ -3178,6 +3199,34 @@ mod tests {
                 assert_eq!(invalidates() == 1, stuck != fw::VF_MMU_INVALIDATE, "{stuck:#x}");
                 assert_eq!(g.mem.test_page_used(BUF), stuck != 0, "{stuck:#x}");
                 set_stuck(0);
+                // outside a batch a failure says nothing about the next release
+                let t = &mut g.objs.tsg[0];
+                (t.handle, t.client, t.ctx_promoted) = (1, CLIENT, true);
+                (t.ctx, t.ctx_size) = ([BUF + 0x1000, 0, 0], [0x1000, 0, 0]);
+                tsg_release(g, 0);
+                assert!(!g.mem.test_page_used(BUF + 0x1000), "{stuck:#x}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_client_free_waits_for_a_stuck_gpu_once_and_for_a_working_one_each_time() {
+        use crate::ga10x_mem::test_regs::{invalidates, set_stuck};
+        for (stuck, issued) in [(0, 4), (fw::UFLUSH_FB_FLUSH, 1)] {
+            with_space(0x0007_0016, |g| {
+                for (i, t) in g.objs.tsg[..3].iter_mut().enumerate() {
+                    (t.handle, t.client, t.ctx_promoted) = (1 + i as u32, CLIENT, true);
+                    (t.ctx, t.ctx_size) = ([BUF + i as u64 * 0x1000, 0, 0], [0x1000, 0, 0]);
+                }
+                set_stuck(stuck);
+                client_free(g, CLIENT);
+                assert_eq!(invalidates(), issued, "{stuck:#x}"); // three groups and the space
+                for pa in [BUF, BUF + 0x1000, BUF + 0x2000, ROOT] {
+                    assert_eq!(g.mem.test_page_used(pa), stuck != 0, "{stuck:#x} {pa:#x}");
+                }
+                assert!(!g.objs.releasing && !g.objs.release_failed);
+                set_stuck(0);
+                assert_eq!(retry_unretired_vas(g, ROOT, 0), (stuck != 0).then_some(true));
             });
         }
     }

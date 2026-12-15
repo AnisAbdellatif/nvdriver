@@ -2531,7 +2531,7 @@ impl Backend for KernelUvmBackend {
             }
             // As stock `uvm_va_range_destroy_channel` does. A failure closes the tree to new mappings; RM
             // invalidates again, and checks it, before it frees the buffers (`retire_ctx_maps`).
-            if tree.flush_tlb_checked().is_err() {
+            if tree.tlb_rollback_pending || tree.flush_tlb_checked().is_err() {
                 tree.tlb_rollback_pending = true;
             }
         }
@@ -4118,6 +4118,9 @@ mod tests {
                         assert_eq!(tree.tlb_rollback_pending, failed);
                     }
                     set_stuck(0);
+                    // the owed invalidate covers the channel's other resources: no second wait
+                    KernelUvmBackend::default().unmap_channel_resource(TOKEN, 0, PAGE_4K).unwrap();
+                    assert_eq!(invalidates(), 0);
                     assert_eq!(tree.ensure_ready(), Ok(()));
                     let mut pools = SemaphorePoolTable::new();
                     tree.destroy(&mut pools);
