@@ -54,6 +54,7 @@ grep -q 'running in its unit' "$T/fork.err" || fail "worker message"
 # a TERM-ignoring load still ends at its deadline: RuntimeMaxSec, then KILL after TimeoutStopSec
 SETTLE=10 verdict_of ign -p RuntimeMaxSec=2 -p TimeoutStopSec=2 -- sh -c 'trap "" TERM; while :; do sleep 1; done'
 [ $? -eq 2 ] || fail "deadline did not end a TERM-ignoring load"
+verdict_of lit -- echo '${HOME}x $$'; grep -qF '${HOME}x $$' "$T/lit.log" || fail "load argv was expanded by systemd"
 LOAD_UNIT="$UNIT_PREFIX-nonexistent"; load_verdict 2>/dev/null; [ $? -eq 2 ] || fail "unreadable state accepted"
 # helpers_alive: a helper that exited is noticed, a running one is not a failure
 stop_units || fail "stop_units after the load cases"
@@ -63,6 +64,12 @@ run_unit h2 "$T/h2.log" -- true; sleep 1
 helpers_alive && fail "exited helper not noticed"
 # stop_units takes every registered unit down, including a worker its command forked
 stop_units || fail "stop_units rc"
+# a systemctl that cannot confirm the stop (hang or failure) is not "stopped": stop_units must fail, not forget the unit
+run_unit h3 "$T/h3.log" -- sleep 30 || fail "start h3"
+SC() { return 1; }
+stop_units 2>/dev/null && fail "unconfirmed stop treated as stopped"
+eval "$(sed -n '/^SC() /p' "$SRC")"
+UNITS=("$UNIT_PREFIX-h3.service"); stop_units || fail "cleanup of h3"
 [ "$(systemctl --user list-units --all --plain --no-legend "$UNIT_PREFIX-*" | wc -l)" = 0 ] || {
   systemctl --user list-units --all --plain --no-legend "$UNIT_PREFIX-*" >&2; fail "units left after stop_units"; }
 echo "ac_unplug_log helpers: ok"

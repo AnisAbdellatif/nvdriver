@@ -8,9 +8,12 @@
 # -P (paired capture, off by default; a LOAD_CMD without it is refused) runs nvidia-smi queries while the load
 #    uses the GPU. AGENTS.md section 2 requires checking each driver-opening command's result before starting
 #    the next, and paired mode overlaps them: a wedged driver can strand both callers. NEVER use -P on geodd03;
-#    it is for the stock-driver laptop baseline only. A custom LOAD_CMD gets no deadline from this logger (only the
-#    capture window and a bounded group cleanup), and its GPU identity is verified only if it prints
-#    "pci_bus_id=<bdf>" (tools/gpu_load.py does); otherwise the report says "identity not verified".
+#    it is for the stock-driver laptop baseline only. The load and the event helpers run as transient
+#    systemd user units (a user systemd is required, otherwise the logger refuses; only PATH, LD_LIBRARY_PATH and the
+#    CUDA variables are forwarded to the load): the load gets RuntimeMaxSec = capture window + 60 s, stopping a unit
+#    takes down all its descendants, and the result is read with `systemctl --user show`. The load's GPU identity is
+#    verified only if it prints "pci_bus_id=<bdf>" (tools/gpu_load.py does); otherwise the report says
+#    "identity not verified".
 # Output: reports/ac-unplug-stock/<timestamp>.XXXXXX/. samples.csv is synced after every sample; the event logs
 #    (ACPI, udev, kernel, AC transitions) are synced once at the end, after the helpers have stopped.
 set -u
@@ -41,7 +44,7 @@ health_gate() {
   taint=$(cat /proc/sys/kernel/tainted 2>/dev/null) || { echo "failed to read /proc/sys/kernel/tainted: stop" >&2; return 1; }
   if [ $((taint & 128)) -ne 0 ]; then echo "kernel oops taint ($taint): stop" >&2; return 1; fi
   if [ "$(id -u)" -ne 0 ] && proc_hides_tasks; then
-    echo "/proc is mounted with hidepid: other users' tasks are hidden, the D-state gate cannot pass (run as root): stop" >&2; return 1
+    echo "/proc is mounted with hidepid: other users' tasks are hidden, the D-state gate cannot pass (mount /proc without hidepid): stop" >&2; return 1
   fi
   procs=$(ps -eo stat,comm 2>/dev/null) || { echo "process list unavailable: stop" >&2; return 1; }
   if grep -qE '^D.*(nv_open_q|nvidia)' <<<"$procs"; then echo "D-state nvidia task: stop" >&2; return 1; fi
@@ -110,7 +113,7 @@ run_unit() {
   while [ "${1:-}" = -p ]; do props+=(-p "$2"); shift 2; done
   [ "${1:-}" = -- ] && shift
   local v; for v in PATH LD_LIBRARY_PATH CUDA_DEVICE_ORDER CUDA_VISIBLE_DEVICES; do [ -z "${!v+x}" ] || env+=("--setenv=$v=${!v}"); done
-  timeout -k 2 15 systemd-run --user --quiet --unit="$n" -p TimeoutStopSec=5 \
+  timeout -k 2 15 systemd-run --user --quiet --unit="$n" -p TimeoutStopSec=5 -p TasksAccounting=yes -p "LimitNOFILE=$(ulimit -Sn):$(ulimit -Hn)" --expand-environment=no \
     -p "StandardOutput=append:$log" -p "StandardError=append:$log" \
     --working-directory="$PWD" "${env[@]}" "${props[@]}" -- "$@"
 }
@@ -141,10 +144,12 @@ helpers_alive() { local u; for u in "${UNITS[@]}"; do [ "$u" = "$LOAD_UNIT.servi
 # stop every registered unit (stopping one that never started is harmless), then clear failed state;
 # 1 when a unit is still active afterwards
 stop_units() {
-  local u bad=0
-  for u in "${UNITS[@]}"; do
+  local u bad=0 i st
+  for ((i = ${#UNITS[@]} - 1; i >= 0; i--)); do # newest first: the load before the helpers that log it
+    u=${UNITS[i]}
     SC stop "$u" >/dev/null 2>&1
-    if unit_active "$u"; then echo "unit $u is still active after stop" >&2; bad=1; fi
+    st=$(SC is-active "$u" 2>/dev/null) # only a definite inactive/failed counts as stopped (a hung systemctl does not)
+    case $st in inactive|failed) ;; *) echo "unit $u is not confirmed stopped (state '${st:-unknown}')" >&2; bad=1;; esac
     SC reset-failed "$u" >/dev/null 2>&1
   done
   UNITS=()
@@ -152,9 +157,13 @@ stop_units() {
 }
 cleanup() {
   trap '' INT TERM HUP
-  stop_units || exit 1 # an unstoppable unit must not end in a success status
+  stop_units || { sync "$OUT"/* 2>/dev/null; exit 1; } # an unstoppable unit must not end in a success status
+  sync "$OUT"/* 2>/dev/null # best effort: the helpers are stopped, keep what they logged
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 command -v systemd-run >/dev/null && command -v systemctl >/dev/null \
   && case $(SC is-system-running 2>/dev/null) in running|degraded) true;; *) false;; esac \
