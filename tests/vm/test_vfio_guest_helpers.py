@@ -631,7 +631,7 @@ class BuildQemuCmdTests(unittest.TestCase):
         self.assertLess(cmd.index("-drive"), cmd.index("-kernel"))
 
     def test_acpi_pr3_and_companions_wire_root_port_and_multifunction(self) -> None:
-        ssdt = Path("/tmp/test-pr3.aml")
+        ssdt = Path("/nonexistent/test-pr3.aml")  # only spelled into the command line, never created
         cmd = self._cmd(
             ["0000:01:00.0"],
             acpi_ssdt=ssdt,
@@ -1632,6 +1632,27 @@ class SignalPolicyTests(unittest.TestCase):
             else:
                 os.kill(child, 9)
                 self.fail("the forked command outlived the timed-out host step")
+
+    def test_unreadable_proc_entries_fail_closed_and_vanished_ones_are_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "100").mkdir()                       # no stat file: the process exited
+            (root / "101/stat").mkdir(parents=True)      # reading it fails with EISDIR, not ENOENT: cannot tell
+            (root / "102").mkdir()
+            (root / "102/stat").write_text("102 (x) S 1 77 77 0")
+            (root / "103").mkdir()
+            (root / "103/stat").write_text("103 (x) S 1 5 5 0")
+            self.assertEqual(sorted(vfio.group_members(77, str(root))), [101, 102])
+            fd = os.open(td, os.O_RDONLY)
+            try:
+                (root / "200/fd").mkdir(parents=True)
+                os.symlink("/no-such-target", root / "200/fd/3")  # ENOENT: closed meanwhile
+                self.assertFalse(vfio.holds_fds(200, [fd], str(root)))
+                (root / "201/fd").mkdir(parents=True)
+                os.symlink("3", root / "201/fd/3")                # points at itself: ELOOP, not ENOENT: cannot tell
+                self.assertTrue(vfio.holds_fds(201, [fd], str(root)))
+            finally:
+                os.close(fd)
 
     def test_group_members_and_lock_holders_are_found_by_process_group(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -910,7 +910,10 @@ def group_members(pgid: int, proc_root: str = "/proc") -> List[int]:
         try:
             with open(f"{proc_root}/{name}/stat") as fh:
                 rest = fh.read().rsplit(")", 1)[1].split()  # after "(comm)": state, ppid, pgrp, ...
-        except (OSError, IndexError):
+        except (FileNotFoundError, ProcessLookupError, IndexError):
+            continue  # exited while we looked (or no "(comm)" yet): gone
+        except OSError:
+            found.append(int(name))  # cannot tell, so count it: a survivor missed here would be a live child nobody lists
             continue
         if len(rest) > 2 and rest[0] != "Z" and rest[2] == str(pgid):
             found.append(int(name))
@@ -927,8 +930,10 @@ def holds_fds(pid: int, fds: Sequence[int], proc_root: str = "/proc") -> bool:
         for ent in os.listdir(f"{proc_root}/{pid}/fd"):
             try:
                 st = os.stat(f"{proc_root}/{pid}/fd/{ent}")
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # that descriptor was closed while we looked
             except OSError:
-                continue
+                return True  # cannot look: assume it holds the lock
             if (st.st_dev, st.st_ino) in ours:
                 return True
     except OSError:
@@ -1882,7 +1887,8 @@ def run_qemu_streaming(
         def _stop(p: subprocess.Popen, drain_output: bool) -> None:
             """TERM, bounded wait, KILL, bounded wait. Never reads the signal flag. Tried once only."""
             stop_tried[0] = True
-            assert p.stdout is not None
+            if p.stdout is None:
+                raise RuntimeError("QEMU was started without a serial pipe")
             if p.poll() is None:
                 try:
                     p.terminate()
