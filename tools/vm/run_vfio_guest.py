@@ -765,6 +765,8 @@ def ensure_all_vfio_bound(
         raise RuntimeError("the binding plan changed after the PCI locks were taken; nothing was unbound")
     if not (sys_root / "bus/pci/drivers/vfio-pci").exists() and any(
             bound_driver(d, sys_root=sys_root) != "vfio-pci" for plan in plans for d in plan):
+        if taint_file is not None:  # validation ran since the caller's check: no module load after an oops
+            check_oops_taint(taint_file, "loading vfio-pci", record)
         sh("modprobe vfio-pci")  # a failure here must leave every card on its host driver, so it comes before the first unbind
     for bindable in plans:
         for dev in bindable:
