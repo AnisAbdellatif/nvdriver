@@ -1885,11 +1885,10 @@ class RunDirectoryDesignTests(unittest.TestCase):
             self.assertLess(time.monotonic() - t0, 20)
 
     def test_fuser_stuck_step_is_reported_not_waited_for(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            with mock.patch.object(vfio, "target_gpu_dev_nodes", lambda *a, **k: ["/dev/nvidia0"]), \
-                    mock.patch.object(vfio, "sh", side_effect=vfio.HostStepStuck(1, "fuser", [])):
-                with self.assertRaises(vfio.HostStepStuck):
-                    vfio.check_no_active_gpu_clients("0000:01:00.0")
+        with mock.patch.object(vfio, "target_gpu_dev_nodes", lambda *a, **k: ["/dev/nvidia0"]), \
+                mock.patch.object(vfio, "sh", side_effect=vfio.HostStepStuck(1, "fuser", [])):
+            with self.assertRaises(vfio.HostStepStuck):
+                vfio.check_no_active_gpu_clients("0000:01:00.0")
 
     def test_the_guest_loads_only_staged_stock_modules(self) -> None:
         import inspect
