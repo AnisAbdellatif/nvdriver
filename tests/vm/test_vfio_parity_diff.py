@@ -259,6 +259,36 @@ class VfioParityDiffTests(unittest.TestCase):
         arm.assert_not_called()
         self.assertIn("default workload exercises only the first GPU", msg)
 
+    def test_the_default_suite_makes_the_stock_arm_require_uvm_a_custom_command_does_not(self) -> None:
+        rvg = vdiff._rvg()
+        for extra, want in (([], True), (["--cmd", "true"], False)):
+            with tempfile.TemporaryDirectory() as td:
+                seen = {}
+
+                def arm(driver, *a, **k):
+                    seen[driver] = k.get("require_uvm")
+                    raise RuntimeError("stop")
+                with mock.patch.object(vdiff, "run_vfio_arm", arm), mock.patch.object(rvg, "root_refusal", return_value=None), \
+                     mock.patch.object(vdiff, "resolve_default_workload_cmd", return_value="x"), \
+                     mock.patch.object(vdiff, "ROOT", Path(td)):
+                    (Path(td) / rvg.USERSPACE_DIR).mkdir(parents=True)
+                    with self.assertRaises(RuntimeError):
+                        vdiff.main(["--bdf", "0000:fe:00.0", *extra, "--out-dir", str(Path(td) / "o")])
+                self.assertIs(seen["stock"], want)
+
+    def test_run_vfio_arm_passes_require_uvm_only_to_the_stock_runner(self) -> None:
+        seen = {}
+
+        def pop(cmd, **k):
+            seen["cmd"] = cmd
+            raise OSError("stop here")
+        for driver, want in (("stock", True), ("rust", False)):
+            with mock.patch.object(vdiff.subprocess, "Popen", pop), self.assertRaises(OSError):
+                vdiff.run_vfio_arm(driver, ["0000:01:00.0"], "true", timeout=1, rombar_off=False, romfile=None,
+                                   stock_kmods_dir=None, acpi_pr3=False, with_companions=False, modparams="",
+                                   arm_dir=Path("/nonexistent/arm"), require_uvm=True)
+            self.assertEqual("--require-uvm" in seen["cmd"], want)
+
     def test_live_mode_runs_each_arm_in_its_own_directory_inside_the_parity_directory(self) -> None:
         rvg = vdiff._rvg()
         with tempfile.TemporaryDirectory() as td:
@@ -813,6 +843,7 @@ class VfioParityDiffTests(unittest.TestCase):
                                    stock_kmods_dir=None, acpi_pr3=False, with_companions=False, modparams="",
                                    arm_dir=Path("/nonexistent/arm"), allow_stock_version=allow)
             self.assertEqual("--expect-stock-version" in seen["cmd"], not allow)
+            self.assertNotIn("--require-uvm", seen["cmd"])  # custom workload: a source without UVM is allowed
             self.assertEqual(seen["cmd"][seen["cmd"].index("--out-dir") + 1], "/nonexistent/arm")
             for gone in ("--run-id", "--report-out", "--log-out"):
                 self.assertNotIn(gone, seen["cmd"])

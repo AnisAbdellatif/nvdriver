@@ -715,6 +715,7 @@ def run_vfio_arm(
     allow_stock_version: bool = False,
     flag: Any = None,
     phase: dict[str, bool] | None = None,
+    require_uvm: bool = False,
 ) -> tuple[dict[str, Any], str]:
     cmd = [
         sys.executable,
@@ -736,6 +737,8 @@ def run_vfio_arm(
         cmd += ["--romfile", romfile]
     if stock_kmods_dir and driver == "stock":
         cmd += ["--stock-kmods-dir", stock_kmods_dir]
+    if require_uvm and driver == "stock":  # the default suite loads UVM: a stock source without it must not pass
+        cmd.append("--require-uvm")
     if acpi_pr3:
         cmd.append("--acpi-pr3")
     if with_companions:
@@ -901,7 +904,8 @@ def _main(argv: list[str] | None, flag: Any) -> int:
                     driver, bdfs, probe_cmd, timeout=args.timeout, rombar_off=args.rombar_off, romfile=args.romfile,
                     stock_kmods_dir=args.stock_kmods_dir if driver == "stock" else None, acpi_pr3=args.acpi_pr3,
                     with_companions=args.with_companions, modparams=args.modparams, arm_dir=run_dir / driver,
-                    allow_stock_version=args.allow_stock_version if driver == "stock" else False, flag=flag, phase=phase)
+                    allow_stock_version=args.allow_stock_version if driver == "stock" else False, flag=flag, phase=phase,
+                    require_uvm=not args.cmd)
             (s_rep, s_log), (r_rep, r_log) = arms["stock"], arms["rust"]
             return {**compare_artifacts(s_rep, s_log, r_rep, r_log, same_invocation=True), **stock_fields(s_rep)}
 
