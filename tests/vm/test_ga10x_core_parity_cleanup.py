@@ -108,6 +108,35 @@ def pm_cycle_cases():
     must(isinstance(e, m.Skip), e)
 
 
+def binding_cases():
+    import tempfile
+    # CUDA ordinal 0 and NVML index 0 must be the same GPU (case/domain-width insensitive)
+    m.require_same_gpu({"busid": "00000000:B3:00.0"}, "0000:b3:00.0")
+    for st, cuda in (({"busid": "00000000:b3:00.0"}, "0000:b4:00.0"), ({}, "0000:b3:00.0")):
+        try:
+            m.require_same_gpu(st, cuda)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"different GPU accepted: {st} {cuda}")
+    # an inherited staging dir must be ours and not group/world-writable
+    d = tempfile.mkdtemp()
+    os.environ["GA10X_PM_TMPDIR"] = d
+    try:
+        os.chmod(d, 0o700)
+        must(m.pm_tmp_dir() == d, "private dir refused")
+        os.chmod(d, 0o777)
+        try:
+            m.pm_tmp_dir()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("world-writable GA10X_PM_TMPDIR accepted")
+    finally:
+        del os.environ["GA10X_PM_TMPDIR"]
+        os.rmdir(d)
+
+
 def main():
     # graph: launch fails after BeginCapture -> capture ended, stream/buffers released, original error kept
     cu = FakeCU(); g = FakeG(cu, launch_fails=True)
@@ -155,6 +184,7 @@ def main():
         raise AssertionError("short IPC handle accepted")
 
     pm_cycle_cases()
+    binding_cases()
     print("ga10x_core_parity cleanup: ok")
 
 

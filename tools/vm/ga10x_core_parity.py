@@ -25,10 +25,12 @@ SKIP means the capability is absent (NOT_SUPPORTED, missing symbol, no PM suppor
 """
 import argparse
 import array
+import atexit
 import ctypes
 import glob
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -51,11 +53,20 @@ class Skip(Exception):
 def pm_tmp_dir(create=False):
     env_dir = os.environ.get("GA10X_PM_TMPDIR")
     if env_dir:
+        # an inherited path is executed from: it must be ours and not writable by anyone else
+        try:
+            stt = os.lstat(env_dir)
+        except OSError as e:
+            raise RuntimeError(f"GA10X_PM_TMPDIR {env_dir}: {e}") from e
+        if not stat.S_ISDIR(stt.st_mode) or stt.st_uid != os.geteuid() or stt.st_mode & 0o022:
+            raise RuntimeError(f"GA10X_PM_TMPDIR {env_dir} is not a private directory owned by uid {os.geteuid()}")
         return env_dir
     if create:
         dst = tempfile.mkdtemp(prefix="ga10x-pm-", dir="/tmp")
         os.chmod(dst, 0o700)
         os.environ["GA10X_PM_TMPDIR"] = dst
+        os.environ["GA10X_PM_TMPDIR_OWNED"] = "1"  # the re-exec'd top-level process removes the tree (see main)
+        atexit.register(shutil.rmtree, dst, True)
         return dst
     return None
 
@@ -898,6 +909,7 @@ def check_nvml_identity(nv, st):
     gb = ctypes.create_string_buffer(80)
     if nv.opt("nvmlDeviceGetGspFirmwareVersion", nv.h, gb):
         gsp = gb.value.decode()
+    os.environ["GA10X_BDF"] = busid  # children (hwmon after a RAM-staged resume) bind to the same device
     st.update(busid=busid, domain=pci.domain, bus=pci.bus, device=pci.device, nvml_name=name)
     return f"{name} {uuid} pci={busid} (dom={pci.domain:#x} bus={pci.bus:#x} dev={pci.device:#x}) drv={drv} vbios={vbios} gsp_fw={gsp}"
 
@@ -972,6 +984,22 @@ def check_nvml_thermal(nv, st):
     return " ".join(parts)
 
 
+def cuda_ordinal0_busid(cu):
+    """PCI address of CUDA device 0 (CUDA and NVML pick their device 0 independently)."""
+    cu.call("cuInit", 0)
+    dev = ctypes.c_int()
+    cu.call("cuDeviceGet", ctypes.byref(dev), 0)
+    buf = ctypes.create_string_buffer(32)
+    cu.call("cuDeviceGetPCIBusId", buf, 32, dev)
+    return buf.value.decode()
+
+
+def require_same_gpu(st, cuda_busid):
+    nvml_busid = st.get("busid", "")
+    if not nvml_busid or bdf_key(cuda_busid) != bdf_key(nvml_busid):
+        raise RuntimeError(f"CUDA device 0 is {cuda_busid!r} but NVML index 0 is {nvml_busid!r}: not the same GPU")
+
+
 def check_nvml_power(nv, st):
     use = nv.uint("nvmlDeviceGetPowerUsage")
     mn, mx = ctypes.c_uint(), ctypes.c_uint()
@@ -990,6 +1018,7 @@ def check_nvml_power(nv, st):
         # the readback tolerance is 1000 mW: a smaller step cannot be told apart from a no-op setter
         reason = "range<=1000mW" if abs(target - orig) <= 1000 else ("no_pm_limit" if lim is None else "read-only")
         return note + f" set=skipped({reason})"
+    require_same_gpu(st, cuda_ordinal0_busid(CU()))  # never mutate a GPU other than the compute target
     rc = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(target))
     if rc == NVML_NOT_SUPPORTED:
         return note + " set=NOT_SUPPORTED"
@@ -1014,20 +1043,29 @@ def check_nvml_power(nv, st):
 
 
 # ----------------------------------------------------------------------------- hwmon / procfs
-def find_hwmon():
+def bdf_key(s):
+    return s.lower()[-12:]
+
+
+def find_hwmon(bdf=""):
+    """The nvdriver hwmon node; when the tested PCI address is known it must be the node of THAT device."""
     for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
         try:
-            if open(os.path.join(d, "name")).read().strip() == "nvdriver":
-                return d
+            if open(os.path.join(d, "name")).read().strip() != "nvdriver":
+                continue
+            if bdf and bdf_key(os.path.basename(os.path.realpath(os.path.join(d, "device")))) != bdf_key(bdf):
+                continue
+            return d
         except OSError:
             pass
     return None
 
 
 def check_hwmon(nv, st):
-    d = find_hwmon()
+    bdf = st.get("busid") or os.environ.get("GA10X_BDF", "")
+    d = find_hwmon(bdf)
     if not d:
-        raise RuntimeError("no /sys/class/hwmon/hwmon* with name == nvdriver")
+        raise RuntimeError(f"no /sys/class/hwmon/hwmon* with name == nvdriver" + (f" bound to {bdf}" if bdf else ""))
 
     def rd(f):
         try:
@@ -1433,6 +1471,9 @@ def main():
     ap.add_argument("--mem-handle", help=argparse.SUPPRESS)
     ap.add_argument("--evt-handle", help=argparse.SUPPRESS)
     args = ap.parse_args()
+    if not args.mode and os.environ.get("GA10X_PM_TMPDIR_OWNED") == "1" and os.environ.get("GA10X_PM_TMPDIR"):
+        # we are the re-exec'd top-level run of a tree the first process staged (its atexit never ran): remove it at the end
+        atexit.register(shutil.rmtree, os.environ["GA10X_PM_TMPDIR"], True)
     if args.allow_power_limit_test:
         os.environ["GA10X_ALLOW_POWER_LIMIT_TEST"] = "1"
     if args.mode == "ipc" and not (args.mem_handle and args.evt_handle):
@@ -1460,6 +1501,12 @@ def main():
     try:
         g = Gpu()
         print(f"CUDA device: {g.name} sm_{g.sm[0]}{g.sm[1]}", flush=True)
+        if nv and st.get("busid"):
+            try:
+                require_same_gpu(st, cuda_ordinal0_busid(g.cu))
+            except Exception as e:
+                r.rows.append(("cuda_nvml_same_gpu", "FAIL", False))
+                print(f"CHECK cuda_nvml_same_gpu: FAIL {e}", flush=True)
         if nv and st.get("nvml_name") and st["nvml_name"] != g.name:
             r.rows.append(("cuda_nvml_name", "FAIL", False))
             print(f"CHECK cuda_nvml_name: FAIL CUDA '{g.name}' != NVML '{st['nvml_name']}'", flush=True)
