@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -136,6 +137,7 @@ def parse_hwmon_block(block: str) -> dict[str, dict[str, str]]:
 def parse_workload_summary(log_text: str) -> dict[str, Any]:
     """Extract JSON suite results and PASS/FAIL/SKIP status lines from a guest serial log."""
     suite_json: dict[str, Any] | None = None
+    suite_jsons: list[dict[str, Any]] = []
     checks: dict[str, dict[str, str]] = {}
     for raw_line in log_text.splitlines():
         s = raw_line.strip()
@@ -144,6 +146,7 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
                 parsed = json.loads(s)
                 if isinstance(parsed, dict):
                     suite_json = parsed
+                    suite_jsons.append(parsed)
             except json.JSONDecodeError:
                 pass
         m = PARITY_LINE_RE.match(s)
@@ -161,6 +164,9 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
     gsp_init_ms = int(gsp_match.group(1), 16) if gsp_match else None
     return {
         "suite_json": suite_json,
+        "suite_jsons": suite_jsons,
+        # Any retained summary with passed=false fails parity (a later suite must not hide it).
+        "suite_failed": any(j.get("passed") is False for j in suite_jsons),
         "checks": checks,
         "gsp_init_ms": gsp_init_ms,
         "counts": {
@@ -263,6 +269,16 @@ def diff_nested(
     return strict, vol_deltas
 
 
+def _generated_artifact(out: Path) -> Path | None:
+    """The generated-artifact root (cached guest kernel, initramfs, staged modules) `out` falls in."""
+    lex = Path(os.path.abspath(out))
+    for root in (ROOT / "target/vm", ROOT / "target/vm-vfio"):
+        for cand in (Path(os.path.abspath(root)), root.resolve()):
+            if lex.is_relative_to(cand) or out.resolve().is_relative_to(cand):
+                return root
+    return None
+
+
 def _aliases(a: Path, b: Path) -> bool:
     """Same resolved path, or the same inode through a hard link (both must exist)."""
     if a.resolve() == b.resolve():
@@ -330,10 +346,11 @@ def compare_artifacts(
         smi_strict = [{"field": "smi", "stock": bool(stock_smi), "rust": bool(rust_smi)}]
         smi_volatile = []
     suite_strict: list[dict[str, Any]] = []
+    multi = len(stock_wl["suite_jsons"]) > 1 or len(rust_wl["suite_jsons"]) > 1
     if stock_wl["suite_json"] is not None or rust_wl["suite_json"] is not None:
         suite_strict, _ = diff_nested(
-            stock_wl["suite_json"] or {},
-            rust_wl["suite_json"] or {},
+            (stock_wl["suite_jsons"] if multi else stock_wl["suite_json"]) or {},
+            (rust_wl["suite_jsons"] if multi else rust_wl["suite_json"]) or {},
             prefix="suite",
             volatile_fields={"elapsed_ms", "duration_ms"},
         )
@@ -345,7 +362,7 @@ def compare_artifacts(
         r_st = rust_wl["checks"].get(chk, {}).get("status")
         if s_st == "PASS" and r_st != "PASS":
             check_regressions.append({"check": chk, "stock": s_st, "rust": r_st})
-        elif r_st == "FAIL":
+        elif "FAIL" in (s_st, r_st):
             check_regressions.append({"check": chk, "stock": s_st, "rust": r_st})
 
     if stock_hwmon and rust_hwmon:
@@ -369,6 +386,8 @@ def compare_artifacts(
         and len(smi_strict) == 0
         and len(suite_strict) == 0
         and len(check_regressions) == 0
+        and not stock_wl["suite_failed"]
+        and not rust_wl["suite_failed"]
     )
     return {
         "passed": passed,
@@ -524,6 +543,8 @@ def main(argv: list[str] | None = None) -> int:
         r_log = r_log_path.read_text(errors="replace")
         tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
         out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
+        if _generated_artifact(out_path):
+            ap.error(f"-o {out_path} lies in generated boot artifacts ({_generated_artifact(out_path)})")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         if any(_aliases(out_path, q) for q in (Path(args.stock_report), Path(args.rust_report), s_log_path, r_log_path)):
             ap.error(f"-o {out_path} would overwrite an input report/log")
@@ -535,6 +556,8 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(f"--stock-kmods-dir not a directory: {args.stock_kmods_dir}")
         tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
         out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
+        if _generated_artifact(out_path):
+            ap.error(f"-o {out_path} lies in generated boot artifacts ({_generated_artifact(out_path)})")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         if not args.cmd and len(bdfs) > 1:
             ap.error("the default workload exercises only the first GPU; pass --cmd for several --bdf")

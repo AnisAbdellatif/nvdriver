@@ -336,6 +336,29 @@ class VfioParityDiffTests(unittest.TestCase):
             arm.assert_not_called()
             self.assertEqual(rom.read_bytes(), b"ROM")
 
+    def test_output_into_generated_boot_artifacts_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "l.log").write_text("x")
+            rep = p / "a.json"
+            rep.write_text(json.dumps({"passed": True, "log": str(p / "l.log")}))
+            for extra in ([], ["--compare-only", "--stock-report", str(rep), "--rust-report", str(rep)]):
+                with mock.patch.object(vdiff, "run_vfio_arm") as arm, self.assertRaises(SystemExit):
+                    vdiff.main([*extra, "-o", str(vdiff.ROOT / "target/vm/vmlinuz")])
+                arm.assert_not_called()
+
+    def test_failed_suite_summary_cannot_be_hidden_by_a_later_one(self) -> None:
+        bad = '{"passed": false, "n": 1}\n{"passed": true, "n": 2}\n'
+        good = '{"passed": true, "n": 1}\n{"passed": true, "n": 2}\n'
+        rep = {"passed": True}
+        res = vdiff.compare_artifacts(rep, good, rep, bad)
+        self.assertFalse(res["passed"])
+
+    def test_explicit_stock_fail_invalidates_result(self) -> None:
+        rep = {"passed": True}
+        res = vdiff.compare_artifacts(rep, "FAIL c bad\n", rep, "PASS c ok\n")
+        self.assertFalse(res["passed"])
+
     def test_run_vfio_arm_ignores_stale_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rep = Path(td) / "r.json"
