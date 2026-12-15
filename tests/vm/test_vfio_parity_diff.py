@@ -1338,6 +1338,27 @@ class ReviewRoundTests(unittest.TestCase):
         self.assertFalse(res["passed"])
         self.assertTrue(any(d["field"] == "smi.rc.stock" and "124" in d["problem"] for d in res["strict_diffs"]))
 
+    def test_a_hung_hwmon_read_is_named_not_dropped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            hw = Path(td) / "hwmon0"
+            hw.mkdir()
+            (hw / "name").write_text("nvdriver\n")
+            os.mkfifo(hw / "temp1_input")  # a read that blocks
+            (hw / "temp2_input").write_text("41000\n")
+            stub = Path(td) / "timeout"  # the real one would wait 5 s
+            stub.write_text('#!/bin/sh\ncase "$3" in *temp1_input) exit 124;; esac\nshift\nexec "$@"\n')
+            stub.chmod(0o755)
+            (Path(td) / "dmesg").write_text("#!/bin/sh\nexit 0\n")  # never change the host console log level
+            (Path(td) / "dmesg").chmod(0o755)
+            env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}"}
+            cmd = _no_host(vdiff.build_guest_probe_command("true").replace("nvidia-smi -q -x", "true"), td)
+            r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
+        self.assertIn("NV_PARITY_HWMON_TIMEOUTS=1", r.stdout)
+        log = "PASS a ok\n" + _smi_block("1 MHz") + _HW + "NV_PARITY_HWMON_TIMEOUTS=1\n"
+        res = _compare(self.OK, log, self.OK, log)
+        self.assertFalse(res["passed"])
+        self.assertIn("hwmon.timeouts.stock", [d["field"] for d in res["strict_diffs"]])
+
     def test_a_missing_hwmon_block_or_a_class_change_is_not_a_pass(self) -> None:
         with_hw = "PASS a ok\n" + _smi_block("1 MHz") + _HW
         no_hw = "PASS a ok\n" + _smi_block("1 MHz")
@@ -1368,6 +1389,8 @@ class ReviewRoundTests(unittest.TestCase):
 
     def test_cli_refuses_an_empty_cmd_bad_bdf_and_options_a_comparison_ignores(self) -> None:
         self.assertIn("--cmd is empty", self._cli(["--cmd", ""]))
+        for opt in ("--romfile", "--stock-kmods-dir", "--out-dir"):
+            self.assertIn(f"{opt} is empty", self._cli([opt, "", "--cmd", "true"]))
         self.assertIn("--bdf", self._cli(["--bdf", "../../x", "--cmd", "true"]))
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)

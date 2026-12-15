@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RUN_VFIO = ROOT / "tools/vm/run_vfio_guest.py"
 
 SMI_XML_START = "NV_PARITY_SMI_XML_START"
+HWMON_TO_RE = re.compile(r"^NV_PARITY_HWMON_TIMEOUTS=(\d+)\s*$", re.MULTILINE)
 SMI_RC_RE = re.compile(r"^NV_PARITY_SMI_RC=(\d+)\s*$", re.MULTILINE)
 SMI_XML_END = "NV_PARITY_SMI_XML_END"
 HWMON_START = "NV_PARITY_HWMON_START"
@@ -230,7 +231,7 @@ def _parse_num_unit(val: Any) -> float | None:
 
 
 def _power_w(pwr: dict[str, Any]) -> float | None:
-    """First numeric power reading; a key that says N/A falls through to the next (the DTD has all three)."""
+    """First numeric power reading; a key that says N/A falls through to the next (older drivers print only `power_draw`)."""
     for key in ("power_draw", "average_power_draw", "instant_power_draw"):
         v = _parse_num_unit(pwr.get(key))
         if v is not None:
@@ -419,11 +420,12 @@ def build_guest_probe_command(workload_cmd: str) -> str:
         'dev_id=$(basename "$(readlink -f "$h/device" 2>/dev/null)" 2>/dev/null || basename "$h"); '
         'for f in "$h"/*_input "$h"/*_average "$h"/*_mhz "$h"/*_pct "$h"/*_cap; do '
         '[ -r "$f" ] || continue; '
-        'val=$(timeout 5 cat "$f" 2>/dev/null) || continue; '
+        'val=$(timeout 5 cat "$f" 2>/dev/null) || { [ $? = 124 ] && hw_to=$((hw_to+1)); continue; }; '
         'echo "$hn@$dev_id:${f##*/}=$val"; '
         'done; '
         'done; '
-        f'echo "{HWMON_END}"'
+        f'echo "{HWMON_END}"; '
+        'echo "NV_PARITY_HWMON_TIMEOUTS=${hw_to:-0}"'
     )
     smi_probe = (
         f'echo "{SMI_XML_START}"; '
@@ -555,6 +557,9 @@ def compare_artifacts(
     stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END, True))
     rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END, True))
     for arm, log in (("stock", stock_log), ("rust", rust_log)):
+        h = HWMON_TO_RE.search(log)
+        if h and int(h.group(1)) != 0:  # a hung read is dropped from the block: name it, never read it as a missing channel
+            block_strict.append({"field": f"hwmon.timeouts.{arm}", "problem": f"{h.group(1)} hwmon read(s) timed out in the guest"})
         m = SMI_RC_RE.search(log)
         if m and int(m.group(1)) != 0:  # nvidia-smi failed or timed out in the guest: say why the XML is empty
             block_strict.append({"field": f"smi.rc.{arm}", "problem": f"nvidia-smi -q -x exited {m.group(1)} in the guest"})
@@ -973,8 +978,10 @@ def _main(argv: list[str] | None, flag: Any) -> int:
     def bdf_ok(b: Any) -> bool:
         return isinstance(b, str) and _rvg()._BDF_RE.fullmatch(b) is not None
 
-    if args.cmd == "":
-        ap.error("--cmd is empty; omit it for the default workload")
+    for opt, val in (("--cmd", args.cmd), ("--romfile", args.romfile), ("--stock-kmods-dir", args.stock_kmods_dir),
+                     ("--out-dir", args.out_dir), ("--stock-dir", args.stock_dir), ("--rust-dir", args.rust_dir)):
+        if val == "":
+            ap.error(f"{opt} is empty; omit it when not needed")
     if args.bdf and not all(bdf_ok(b) for b in args.bdf):
         ap.error(f"--bdf must be domain:bus:device.function, got {list(args.bdf)}")
     bdfs = list(args.bdf) if args.bdf else ["0000:b3:00.0"]
