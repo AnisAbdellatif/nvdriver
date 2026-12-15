@@ -797,8 +797,29 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
     def test_report_records_log_digest_and_config(self) -> None:
         import inspect
         src = inspect.getsource(vfio.main)
-        for key in ('"log_sha256"', '"config"', "lock_exclusive("):
+        for key in ("alias_refusal(", '"log_sha256"', '"config"', "lock_exclusive("):
             self.assertIn(key, src)
+
+    def test_alias_refusal_covers_every_input_class(self) -> None:
+        marker = f"# {vfio.OUTPUT_MARKER}\n"
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            rom, disk, kern = p / "rom", p / "disk.img", p / "vmlinuz"
+            for f in (rom, disk, kern):
+                f.write_text(marker)  # marked, so only the identity rule can protect them
+            kmods = p / "kmods"
+            kmods.mkdir()
+            home = p / "home"
+            home.mkdir()
+            inputs = [rom, disk, kern, kmods, home]
+            rep = p / "rep.json"
+            for target, bad in ((rom, True), (disk, True), (kern, True), (kmods / "nvidia.ko", True),
+                                (home / "x.log", True), (p / "hard", True), (p / "fresh.log", False)):
+                if target.name == "hard":
+                    os.link(rom, target)
+                got = vfio.alias_refusal([("--log-out", target), ("--report-out", rep)], inputs)
+                self.assertEqual(got is not None, bad, (target, got))
+            self.assertIn("same file", vfio.alias_refusal([("a", rep), ("b", rep)], []))
 
     def test_streaming_log_refuses_swapped_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as td:

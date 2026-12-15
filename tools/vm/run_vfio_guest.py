@@ -721,6 +721,27 @@ def open_output(path: Path) -> int:
     return fd
 
 
+def alias_refusal(outputs: Sequence[Tuple[str, Path]], inputs: Sequence[Path]) -> Optional[str]:
+    """The one guard for every written path: each output passes `output_refusal`, differs by
+    identity (samefile, so hard links count) from every other output and from EVERY input
+    (ROM, module files, kernel, disks, shared directories), and does not lie inside an input directory."""
+    for label, out in outputs:
+        why = output_refusal(out)
+        if why:
+            return f"{label} {out}: {why}"
+    for i, (label, out) in enumerate(outputs):
+        for label2, other in outputs[i + 1:]:
+            if os.path.lexists(out) and os.path.lexists(other) and os.path.samefile(out, other) \
+                    or Path(os.path.abspath(out)) == Path(os.path.abspath(other)):
+                return f"{label} and {label2} name the same file ({out})"
+        for inp in inputs:
+            if os.path.lexists(out) and os.path.lexists(inp) and os.path.samefile(out, inp):
+                return f"{label} {out} is also an input ({inp})"
+            if os.path.isdir(inp) and Path(os.path.realpath(out)).is_relative_to(os.path.realpath(inp)):
+                return f"{label} {out} lies inside the input directory {inp}"
+    return None
+
+
 def lock_exclusive(name: str) -> int:
     """Hold an exclusive non-blocking flock named `name` for the life of the process; exit if taken.
 
@@ -1802,12 +1823,11 @@ def main() -> int:
     initramfs_path = out_dir / "initramfs.cpio.gz"
     log_out = Path(args.log_out) if args.log_out else ROOT / f"reports/vfio-guest-{tag}.log"
     report_out = Path(args.report_out) if args.report_out else ROOT / f"reports/vfio-guest-{tag}.json"
-    if log_out.resolve() == report_out.resolve():
-        ap.error("--log-out and --report-out must name different files")
-    for opt, out in (("--log-out", log_out), ("--report-out", report_out)):
-        why = output_refusal(out)
-        if why:
-            ap.error(f"{opt} {out}: {why}")
+    guard_inputs = [VMLINUZ] + [Path(x) for x in (args.romfile, args.stock_kmods_dir, args.home_mount) if x]
+    guard_inputs += [Path(spec.partition(":")[0]) for spec in args.extra_blk]
+    why = alias_refusal([("--log-out", log_out), ("--report-out", report_out)], guard_inputs)
+    if why:
+        ap.error(why)
     log_out.parent.mkdir(parents=True, exist_ok=True)
     report_out.parent.mkdir(parents=True, exist_ok=True)
 
