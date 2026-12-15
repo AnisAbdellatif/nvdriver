@@ -109,19 +109,19 @@ Key kernel-module hygiene invariants enforced automatically by `tools/check_kern
 
 ```bash
 # Example: Volta / Pascal headless card (single-device IOMMU group)
-python3 tools/vm/run_vfio_guest.py \
+sudo python3 tools/vm/run_vfio_guest.py \
   --bdf 0000:b3:00.0 \
   --cmd 'timeout 15 nvidia-smi -q > /tmp/smi.txt; s=$?; head -n 60 /tmp/smi.txt; [ "$s" -eq 0 ]'
 
 # Example: Turing card in an isolated single-device IOMMU group (sm_70 cubin is valid on Volta/Turing;
 # for Ampere/Ada/Blackwell, compile and pass a cubin targeting your GPU's compute capability, e.g. sm_86/sm_89)
-python3 tools/vm/run_vfio_guest.py \
+sudo python3 tools/vm/run_vfio_guest.py \
   --bdf 0000:01:00.0 \
   --modparams 'gsp_abi=580' \
   --cmd 'timeout 15 nvidia-smi && timeout 15 /repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
 ```
 
-Logs and structured JSON results are saved by default under `target/vfio-guest-reports/vfio-guest-<bdf_underscored>-<driver>.{log,json}` (`:` and `.` replaced by `_`; override with `--log-out`/`--report-out`; the tracked `reports/vfio-guest-*` evidence is never a default target). The report is published atomically and carries `state`: `started`, `refused`, `interrupted`, `failed` or `passed`; only the last two are verdicts. The checkout is exported to the guest **read-only**; pass `--repo-rw` only for a `--cmd` that must write under `/repo` (parity comparison refuses such runs).
+Logs and structured JSON results are saved by default under `target/vfio-guest-reports/vfio-guest-<bdf_underscored>-<driver>.{log,json}` (`:` and `.` replaced by `_`; override with `--log-out`/`--report-out`; the tracked `reports/vfio-guest-*` evidence is never a default target). The report is published atomically and carries `state`: `started`, `refused`, `errored`, `interrupted`, `timed_out`, `failed` or `passed`; only the last two are verdicts. The live run must be root (`sudo python3 tools/vm/run_vfio_guest.py ...`; `--self-check` needs no root): QEMU is launched directly, so it holds the per-GPU lock and receives the runner's signals. The checkout is exported to the guest **read-only**; pass `--repo-rw` only for a `--cmd` that must write under `/repo` (parity comparison refuses such runs).
 
 ---
 
