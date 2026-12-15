@@ -962,7 +962,11 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         self.assertLess(src.index("args.expect_stock_version"), src.index("lock_pci("))
         self.assertLess(src.index("lock_pci("), src.index("def do_run"))
         self.assertIn("on_start=_guest_started", src)
-        self.assertIn('"qemu_pid": pid', src)  # F6: the QEMU PID is in the report right after Popen
+        self.assertIn('"live_children": [live_child("qemu", pid, True)]', src)  # the QEMU PID is in the report right after Popen
+        for key in ("cpu_effective", "hole64_gb", "pcie_switch", "kernel_sha256", "romfile_sha256"):
+            self.assertIn(f'"{key}":', src)  # host-derived inputs recorded in the config
+        self.assertLess(src.index('"phase": "prepare"'), src.index("_PREPARE.clear()"))  # prepare report first
+        self.assertLess(src.index('"phase": "hardware", "state": "started"'), src.index("lock_pci(b) for b"))  # hardware report before the lock
         self.assertIn("HOST_STEP_FDS[:] = lock_fds", src)  # guest_started only once Popen succeeded
         for key in ('"log_sha256"', '"config"', '"stock_module_version"'):
             self.assertIn(key, src)
@@ -1357,28 +1361,35 @@ class SignalPolicyTests(unittest.TestCase):
 
     def test_decide_state_table_over_every_combination(self) -> None:
         import itertools
+        hw = lambda c: c["phase"] == "hardware"  # noqa: E731
         rules = [  # ordered: first match wins; written independently of decide_state
-            (lambda c: not c["reaped"], "errored"),
+            (lambda c: c["live_children"], "errored"),
             (lambda c: c["signal_seen"], "interrupted"),
-            (lambda c: c["raised"] and not c["guest_started"], "refused"),
+            (lambda c: c["raised"] and not (c["guest_started"] and hw(c)), "refused"),
             (lambda c: c["raised"], "errored"),
             (lambda c: c["timed_out"], "timed_out"),
             (lambda c: not c["booted"], "errored"),
             (lambda c: c["passed"], "passed"),
             (lambda c: True, "failed"),
         ]
-        keys = ("guest_started", "reaped", "signal_seen", "raised", "timed_out", "booted", "passed")
+        keys = ("guest_started", "live_children", "signal_seen", "raised", "timed_out", "booted", "passed")
         n = 0
-        for vals in itertools.product((False, True), repeat=len(keys)):
-            c = dict(zip(keys, vals, strict=True))
-            want = next(st for pred, st in rules if pred(c))
-            self.assertEqual(vfio.decide_state(**c), want, c)
-            n += 1
-        self.assertEqual(n, 128)
-        # verdicts only from a reaped, unsignalled, booted, finished run
-        verdicts = {vfio.decide_state(**dict(zip(keys, v, strict=True))) for v in itertools.product((False, True), repeat=7)}
-        self.assertEqual(verdicts & set(vfio.FINAL_STATES), set(vfio.FINAL_STATES))
-        self.assertNotIn(vfio.decide_state(guest_started=True, reaped=False, signal_seen=True, raised=False, passed=True), vfio.FINAL_STATES)
+        seen = set()
+        for phase in ("prepare", "hardware"):
+            for vals in itertools.product((False, True), repeat=len(keys)):
+                c = {"phase": phase, **dict(zip(keys, vals, strict=True))}
+                want = next(st for pred, st in rules if pred(c))
+                self.assertEqual(vfio.decide_state(**c), want, c)
+                seen.add(want)
+                n += 1
+        self.assertEqual(n, 256)
+        self.assertEqual(seen & set(vfio.FINAL_STATES), set(vfio.FINAL_STATES))
+        # never a verdict with a live child or a signal; a prepare-phase run never reaches errored by exception
+        for phase in ("prepare", "hardware"):
+            for kw in ({"live_children": True}, {"signal_seen": True}):
+                self.assertNotIn(vfio.decide_state(phase=phase, guest_started=True, **{"live_children": False, "signal_seen": False,
+                                                   "raised": False, "passed": True, **kw}), vfio.FINAL_STATES)
+        self.assertEqual(vfio.decide_state(phase="prepare", guest_started=True, live_children=False, signal_seen=False, raised=True), "refused")
 
     def test_handler_only_records_the_first_signal_and_never_raises(self) -> None:
         import signal as sg
@@ -1525,14 +1536,64 @@ class SignalPolicyTests(unittest.TestCase):
                 vfio.sh(f"sleep 30 & echo $! > {pidf}; wait", timeout=0.5)
             child = int(pidf.read_text())
             for _ in range(50):
-                try:
-                    os.kill(child, 0)
-                except ProcessLookupError:
+                if not self._alive(child):  # a zombie awaiting a reaper is gone for our purposes
                     break
                 time.sleep(0.1)
             else:
                 os.kill(child, 9)
                 self.fail("the forked command outlived the timed-out host step")
+
+    def test_group_members_and_lock_holders_are_found_by_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lockfd = os.open(td, os.O_RDONLY | os.O_DIRECTORY)
+            other = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+            proc = subprocess.Popen("sleep 30 & wait", shell=True, pass_fds=(lockfd,), start_new_session=True)
+            try:
+                for _ in range(50):
+                    kids = vfio.group_members(proc.pid)
+                    if len(kids) >= 2:
+                        break
+                    time.sleep(0.1)
+                self.assertGreaterEqual(len(kids), 2)  # the shell and its forked sleep
+                self.assertTrue(all(vfio.holds_fds(k, [lockfd]) for k in kids))
+                self.assertFalse(any(vfio.holds_fds(k, [other]) for k in kids))
+                self.assertEqual(vfio.group_members(os.getpgrp() + 10_000_000), [])
+            finally:
+                os.killpg(proc.pid, 9)
+                proc.wait(timeout=5)
+                os.close(lockfd)
+                os.close(other)
+
+    def test_every_report_carries_live_children_and_phase(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            for sub in ("a", "b", "c"):
+                (p / sub).mkdir()
+            rep, _exc, _ws = self._life(p / "a", lambda: {"passed": True, "booted": True})
+            self.assertEqual((rep["state"], rep["live_children"], rep["phase"]), ("passed", [], "hardware"))
+
+            def stuck():
+                raise vfio.QemuStillRunning(4242)
+            rep, _exc, _ws = self._life(p / "b", stuck, ph={"guest": True})
+            self.assertEqual(rep["state"], "errored")
+            self.assertEqual(rep["live_children"], [{"role": "qemu", "pid": 4242, "holds_lock": True}])
+
+            def stuck_step():
+                raise vfio.HostStepStuck(77, "modprobe x", [78])
+            rep, _exc, _ws = self._life(p / "c", stuck_step)
+            self.assertEqual(rep["live_children"], [{"role": "host_step", "pid": 78, "holds_lock": False}])
+
+    def test_prepare_exit_is_published_as_its_final_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "r.json"
+            ident = {"run_id": "i", "phase": "prepare", "live_children": []}
+            for state in ("interrupted", "refused"):
+                vfio._PREPARE.update(report=out, ident=ident)
+                vfio._finish_prepare(state, "why")
+                rep = json.loads(out.read_text())
+                self.assertEqual((rep["state"], rep["phase"], rep["live_children"]), (state, "prepare", []))
+                self.assertEqual(vfio._PREPARE, {})  # nothing pending a second time
+            vfio._finish_prepare("refused", "x")  # no pending report: nothing is written, nothing raised
 
     def test_unwritable_stderr_does_not_skip_the_final_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1564,7 +1625,10 @@ class SignalPolicyTests(unittest.TestCase):
                     with self.assertRaises(vfio.HostStepStuck) as cm:
                         vfio.sh("sleep 20", timeout=0.2)
                 self.assertIsInstance(cm.exception, vfio.QemuStillRunning)  # lifecycle: errored, workspace kept
-                self.assertIn(f"PID {made[0].pid}", str(cm.exception))
+                kids = cm.exception.children  # the group's survivors (shell AND its forked sleep), each with the lock verdict
+                self.assertIn(made[0].pid, [k["pid"] for k in kids])
+                self.assertGreaterEqual(len(kids), 2)
+                self.assertTrue(all(k["role"] == "host_step" and k["holds_lock"] for k in kids), kids)
                 self.assertTrue(Path(f"/proc/{made[0].pid}/fd/{lockish}").exists())  # the step holds the lock fd
             finally:
                 for pr in made:

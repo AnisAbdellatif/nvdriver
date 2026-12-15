@@ -129,7 +129,7 @@ def sh(cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedP
         try:
             proc.communicate(timeout=HOST_STEP_KILL_WAIT_S)
         except subprocess.TimeoutExpired:
-            raise HostStepStuck(proc.pid, cmd) from exc
+            raise HostStepStuck(proc.pid, cmd, group_members(proc.pid)) from exc
         raise
     res = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
     if check:
@@ -791,13 +791,16 @@ def lock_pci(bdf: str, sys_root: Path = Path("/sys")) -> int:
 # Report/log lifecycle (one writer per state; a reader may conclude only what is in the last column):
 #   absent       nobody     -- no run reached "started" for this path; nothing is known
 #   started      runner     -- published (valid JSON, passed=false) before the first unbind; a run is
-#                              or was in progress; never a result. Republished with `qemu_pid` right after
-#                              QEMU is spawned: a `started` report that is still last means the runner died
-#                              and that QEMU may still be running
+#                              or was in progress; never a result. Every report carries `phase` ("prepare":
+#                              nothing has touched the lock, an unbind or QEMU yet; "hardware": it may have)
+#                              and `live_children` ([{role: qemu|host_step, pid, holds_lock}], republished
+#                              right after QEMU is spawned). A `started` report that is still last with phase
+#                              "hardware" means the runner died and something may still be running; readers
+#                              decide from state/phase/live_children and the exit status, never from `error`
 #   refused      runner     -- failed before the guest was started (bind/launch); `error` says why; no result
 #   errored      runner     -- an exception after the guest started, or a child (QEMU, or a host step stuck
 #                              in the kernel: HostStepStuck, which keeps the PCI lock fd) could not be
-#                              reaped (`error` names its PID, the workspace is kept); partial log; no result
+#                              reaped (`live_children` lists it, the workspace is kept); partial log; no result
 #   interrupted  runner     -- SIGTERM/SIGINT/SIGHUP, published only after QEMU is confirmed gone; log is
 #                              partial; no result
 #   timed_out    runner     -- the guest hit --timeout and was stopped; log is partial; no result
@@ -854,20 +857,21 @@ class SignalFlag:
         if self.signum is not None:
             raise Interrupted(self.signum)
 
-def decide_state(*, guest_started: bool, reaped: bool, signal_seen: bool, raised: bool,
+def decide_state(*, phase: str, guest_started: bool, live_children: bool, signal_seen: bool, raised: bool,
                  timed_out: bool = False, booted: bool = True, passed: bool = False) -> str:
     """The one place the final state is computed (pure; table-tested over every combination).
 
-    Precedence: a child that is not confirmed gone always wins (`errored`, with its PID in the
-    message); then a seen signal; then an exception (`refused` if the guest/child was never
-    started, else `errored`); then a timeout; a run that ended before the guest boot marker is
-    `errored` (never a verdict); only then passed/failed."""
-    if not reaped:
+    `phase` is "prepare" (nothing has touched the lock, a unbind or QEMU yet) or "hardware".
+    Precedence: a child that is not confirmed gone (`live_children`) always wins (`errored`; the
+    report lists it); then a seen signal; then an exception (`refused` if the guest was never started
+    or the run never left "prepare", else `errored`); then a timeout; a run that ended before the
+    guest boot marker is `errored` (never a verdict); only then passed/failed."""
+    if live_children:
         return "errored"
     if signal_seen:
         return "interrupted"
     if raised:
-        return "errored" if guest_started else "refused"
+        return "errored" if guest_started and phase == "hardware" else "refused"
     if timed_out:
         return "timed_out"
     if not booted:
@@ -877,17 +881,67 @@ def decide_state(*, guest_started: bool, reaped: bool, signal_seen: bool, raised
 class OutputRefused(ValueError):
     """The report path was refused before anything was published (foreign file, link, alias)."""
 
+def live_child(role: str, pid: int, holds_lock: bool) -> Dict[str, Any]:
+    """One entry of the report's `live_children`: a process that may still be running."""
+    return {"role": role, "pid": pid, "holds_lock": holds_lock}
+
+
 class QemuStillRunning(Exception):
-    """QEMU could not be confirmed gone: it may still hold the GPU and the PCI lock."""
-    def __init__(self, pid: int, message: Optional[str] = None) -> None:
+    """A child could not be confirmed gone (QEMU by default): it may still hold the GPU and the PCI lock.
+    `children` is what the report publishes as `live_children`; readers decide from it, never from the message."""
+    def __init__(self, pid: int, message: Optional[str] = None, children: Optional[List[Dict[str, Any]]] = None) -> None:
         super().__init__(message or f"QEMU may still be running, PID {pid}")
         self.pid = pid
+        self.children = children if children is not None else [live_child("qemu", pid, True)]
+
+
+def group_members(pgid: int, proc_root: str = "/proc") -> List[int]:
+    """PIDs of live (not zombie) processes whose process group is `pgid`, read from /proc."""
+    found: List[int] = []
+    try:
+        names = os.listdir(proc_root)
+    except OSError:
+        return found
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"{proc_root}/{name}/stat") as fh:
+                rest = fh.read().rsplit(")", 1)[1].split()  # after "(comm)": state, ppid, pgrp, ...
+        except (OSError, IndexError):
+            continue
+        if len(rest) > 2 and rest[0] != "Z" and rest[2] == str(pgid):
+            found.append(int(name))
+    return found
+
+
+def holds_fds(pid: int, fds: Sequence[int], proc_root: str = "/proc") -> bool:
+    """True when `pid` has an open descriptor onto the same file as one of our `fds` (the lock fds)."""
+    try:
+        ours = {(os.fstat(fd).st_dev, os.fstat(fd).st_ino) for fd in fds}
+    except OSError:
+        return bool(fds)
+    try:
+        for ent in os.listdir(f"{proc_root}/{pid}/fd"):
+            try:
+                st = os.stat(f"{proc_root}/{pid}/fd/{ent}")
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) in ours:
+                return True
+    except OSError:
+        return bool(fds)  # cannot look: assume the worst when a lock was taken
+    return False
+
 
 class HostStepStuck(QemuStillRunning):
     """A host step (unbind/bind write) survived its KILL: it is stuck in the kernel and, holding the
-    lock fds, keeps the PCI lock for as long as it lives."""
-    def __init__(self, pid: int, cmd: str) -> None:
-        super().__init__(pid, f"host step stuck in the kernel, PID {pid} ({cmd[:80]}); its lock fds (if the lock was taken) keep the PCI lock held")
+    lock fds, keeps the PCI lock for as long as it lives. `children` names the surviving members of the
+    step's process group (the shell forks its commands), each with whether it holds the lock fds."""
+    def __init__(self, pid: int, cmd: str, survivors: Optional[Sequence[int]] = None) -> None:
+        pids = list(survivors) if survivors else [pid]
+        children = [live_child("host_step", p, holds_fds(p, HOST_STEP_FDS)) for p in pids]
+        super().__init__(pid, f"host step stuck in the kernel, PIDs {pids} ({cmd[:80]})", children)
 
 class Workspace:
     """The private per-run directory; kept (never removed) while QEMU may still be using it."""
@@ -969,16 +1023,16 @@ def run_lifecycle(
     installed by the caller) is None for a run with no signal handling. Raises only when nothing
     was published as started."""
     phase = phase if phase is not None else {}
-    ident = {"run_id": run_id, **base}
+    ident = {"run_id": run_id, **base, "phase": "hardware"}
     try:
-        publish_json(report_out, {**ident, "state": "started", "passed": False}, tool)
+        publish_json(report_out, {**ident, "state": "started", "passed": False, "live_children": []}, tool)
     except ValueError as exc:
         raise OutputRefused(str(exc)) from exc
     fields: Dict[str, Any] = {}
     error: Optional[str] = None
     exc_to_raise: Optional[BaseException] = None
     signum: Optional[int] = None
-    reaped = True
+    live: List[Dict[str, Any]] = []
     raised = False
     note = ""
     try:
@@ -988,7 +1042,7 @@ def run_lifecycle(
     except Interrupted as exc:
         signum, note = exc.signum, exc.note
     except QemuStillRunning as exc:
-        reaped, error, exc_to_raise = False, str(exc), exc
+        live, error, exc_to_raise = list(exc.children), str(exc), exc
         if workspace is not None:
             workspace.keep = True
     except Exception as exc:
@@ -996,11 +1050,11 @@ def run_lifecycle(
     if signum is None and flag is not None:
         signum = flag.signum  # a signal recorded while another error was in flight still decides the state
     state = decide_state(
-        guest_started=bool(phase.get("guest")), reaped=reaped,
+        phase="hardware", guest_started=bool(phase.get("guest")), live_children=bool(live),
         signal_seen=signum is not None, raised=raised,
         timed_out=bool(fields.get("timed_out")), booted=bool(fields.get("booted", True)),
         passed=bool(fields.get("passed")))
-    out: Dict[str, Any] = {**ident, **fields, "state": state}
+    out: Dict[str, Any] = {**ident, **fields, "state": state, "live_children": live}
     if state not in FINAL_STATES:
         out["passed"] = False
     if signum is not None and state == "interrupted":
@@ -2126,13 +2180,45 @@ def run_self_check() -> int:
     return 0
 
 
+# The pending "prepare" report (set by _main right after its first publish, cleared right before the
+# hardware phase): any exit in between is published as its final state, so a stale "started" never remains.
+_PREPARE: Dict[str, Any] = {}
+
+
+def _finish_prepare(state: str, error: str) -> None:
+    if not _PREPARE:
+        return
+    try:
+        publish_json(_PREPARE["report"], {**_PREPARE["ident"], "state": state, "passed": False, "error": error})
+    except Exception as exc:  # noqa: BLE001 - best effort: the exit status still tells the parent
+        print(f"could not publish the {state} report: {exc}", file=sys.stderr)
+    _PREPARE.clear()
+
+
+def _refuse_hardware(report_out: Path, ident: Dict[str, Any], error: str) -> None:
+    """Final `refused` for a failure after the hardware-phase publish and before run_lifecycle: no lock was
+    held by a child, nothing was unbound, no QEMU exists."""
+    try:
+        publish_json(report_out, {**ident, "phase": "hardware", "state": "refused", "passed": False,
+                                  "live_children": [], "error": error})
+    except Exception as exc:  # noqa: BLE001 - best effort
+        print(f"could not publish the refused report: {exc}", file=sys.stderr)
+
+
 def main() -> int:
     flag = SignalFlag()
     try:
         return _main(flag)
-    except Interrupted as exc:  # before any report was started: nothing to publish, the workspace atexit-removes
+    except Interrupted as exc:  # before the hardware phase: nothing was locked, unbound or started
+        _finish_prepare("interrupted", f"signal {exc.signum}")
         print(f"interrupted by signal {exc.signum} before the run started", file=sys.stderr)
         return 128 + exc.signum
+    except SystemExit as exc:
+        _finish_prepare("refused", str(exc.code) if exc.code not in (None, 0) else "exited")
+        raise
+    except Exception as exc:
+        _finish_prepare("refused", f"{type(exc).__name__}: {exc}")
+        raise
     finally:
         flag.restore()
 
@@ -2233,6 +2319,15 @@ def _main(flag: SignalFlag) -> int:
     if why:
         ap.error(why)
     run_id = args.run_id or uuid.uuid4().hex
+    # First report of the live path: nothing below has touched the lock, a unbind or QEMU, and a reader
+    # may rely on that for as long as phase is "prepare".
+    ident0 = {"run_id": run_id, "driver": args.driver, "bdfs": bdfs, "log": str(log_out), "phase": "prepare",
+              "live_children": []}
+    try:
+        publish_json(report_out, {**ident0, "state": "started", "passed": False})
+    except ValueError as exc:
+        raise SystemExit(f"output refused: {exc}") from exc
+    _PREPARE.update(report=report_out, ident=ident0)
     flag.check()
     # Private per-run workspace (0700, outside the 9p-exported checkout): the initramfs, the
     # staged stock modules and the PR3 table live here only for this run, so nothing is
@@ -2321,16 +2416,6 @@ def _main(flag: SignalFlag) -> int:
         raise SystemExit(why)
     flag.check()
     # Host-wide per-device lock, taken on a read-only fd of the sysfs directory and handed to QEMU.
-    try:
-        lock_fds = [lock_pci(b) for b in sorted(bdfs)]
-        HOST_STEP_FDS[:] = lock_fds
-    except ValueError as exc:
-        ap.error(str(exc))
-    try:
-        log_fd = open_output(log_out)  # checked and flocked before the unbind; truncated when the guest starts
-    except ValueError as exc:
-        raise SystemExit(f"output refused: {exc}") from exc
-
     base = {
         "bdf": bdfs[0] if len(bdfs) == 1 else ",".join(bdfs),
         "bdfs": bdfs,
@@ -2351,15 +2436,40 @@ def _main(flag: SignalFlag) -> int:
             "ram_mb": ram_mb,
             "repo_rw": bool(args.repo_rw),
             "cpu": os.environ.get("NV_RS_VM_CPU"),
+            # Host-derived inputs of the effective experiment (the workload script bytes under /repo are not compared).
+            "cpu_effective": os.environ.get("NV_RS_VM_CPU") or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb),
+            "hole64_gb": hole64_gb,
+            "pcie_switch": bool(use_pcie_switch(bdfs)),
+            "kernel_sha256": file_sha256(str(VMLINUZ)),
         },
     }
+
+    # Last step of "prepare": from the next line on, the lock, the unbinds and QEMU may be touched.
+    try:
+        publish_json(report_out, {"run_id": run_id, **base, "phase": "hardware", "state": "started", "passed": False,
+                                  "live_children": []})
+    except ValueError as exc:
+        raise SystemExit(f"output refused: {exc}") from exc
+    _PREPARE.clear()
+    try:
+        lock_fds = [lock_pci(b) for b in sorted(bdfs)]
+        HOST_STEP_FDS[:] = lock_fds
+    except ValueError as exc:
+        _refuse_hardware(report_out, {"run_id": run_id, **base}, str(exc))
+        ap.error(str(exc))
+    try:
+        log_fd = open_output(log_out)  # checked and flocked before the unbind; truncated when the guest starts
+    except ValueError as exc:
+        _refuse_hardware(report_out, {"run_id": run_id, **base}, f"output refused: {exc}")
+        raise SystemExit(f"output refused: {exc}") from exc
 
     phase: Dict[str, bool] = {}
 
     def _guest_started(pid: int) -> None:
         phase["guest"] = True
         # One publish right after Popen: a runner that later dies leaves its QEMU PID in the report.
-        publish_json(report_out, {"run_id": run_id, **base, "state": "started", "passed": False, "qemu_pid": pid})
+        publish_json(report_out, {"run_id": run_id, **base, "phase": "hardware", "state": "started", "passed": False,
+                                  "live_children": [live_child("qemu", pid, True)]})
 
     def do_run() -> Dict[str, Any]:
         flag.check()
