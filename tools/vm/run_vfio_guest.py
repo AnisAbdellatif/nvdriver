@@ -3016,6 +3016,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                  f"{'; unreadable: ' + ', '.join(names) if names else ''}); "
                  "such a run could not pass, so nothing was locked or unbound")
 
+    live_ko = base["config"]["ignored_inputs"].get(LIVE_RUST_MODULE)
+    if rust_module and live_ko != rust_module["sha256"]:  # rebuilt between staging and the digest: the guest would load another module
+        ap.error(f"the staged nvidia_rs.ko ({rust_module['sha256']}) is not the live {LIVE_RUST_MODULE} ({live_ko}); "
+                 "it was rebuilt while the run was prepared, nothing was locked or unbound")
+
     # Last step of "prepare": from the next line on, the lock, the unbinds and QEMU may be touched.
     publish_json(report_out, {"run_id": run_id, **base, "phase": "hardware", "state": "started", "passed": False,
                               "live_children": []})
