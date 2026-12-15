@@ -986,6 +986,17 @@ def _hash_files(root: Path, names: Sequence[str]) -> str:
         d.update(b"\n")
     return d.hexdigest()
 
+# `git rev-parse --local-env-vars`: an inherited GIT_DIR (e.g. from a git hook) would make git read another repository.
+GIT_LOCAL_ENV = ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+                 "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+                 "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE",
+                 "GIT_COMMON_DIR")
+
+def git_cmd(repo: Path, *a: str, extra: Sequence[str] = ()) -> str:
+    """Shell text for `git -C repo a...` that ignores git's repository-local environment and takes no optional locks."""
+    unset = [x for v in GIT_LOCAL_ENV for x in ("-u", v)]
+    return shlex.join(["env", *unset, "git", "--no-optional-locks", "-c", f"safe.directory={repo}", *extra, "-C", str(repo), *a])
+
 def tree_identity(repo: Optional[Path] = None) -> Any:
     """What the guest sees of the checkout (it is exported read-only): HEAD; a SHA-256 over `git diff --binary
     HEAD`; one over the content and exec bit of every tracked file as it is on disk (so skip-worktree or
@@ -994,8 +1005,7 @@ def tree_identity(repo: Optional[Path] = None) -> Any:
     which the parity comparison refuses."""
     repo = repo or ROOT
     def git(*a: str) -> bytes:
-        r = sh(shlex.join(["git", "--no-optional-locks", "-c", f"safe.directory={repo}", "-c", "core.filemode=true",
-                           "-C", str(repo), *a]), timeout=120, binary=True)
+        r = sh(git_cmd(repo, *a, extra=("-c", "core.filemode=true")), timeout=120, binary=True)
         return r.stdout
     def names(*a: str) -> List[str]:
         return [os.fsdecode(n) for n in git(*a).split(b"\0") if n]
@@ -1094,7 +1104,7 @@ def make_out_dir(arg: Optional[str], tag: str) -> Path:
     except ValueError:
         inside = None
     if inside is not None:  # a run directory in the tree would change the tree identity it is compared by
-        r = sh(shlex.join(["git", "--no-optional-locks", "-c", f"safe.directory={ROOT}", "-C", str(ROOT), "check-ignore", "-q", str(inside)]),
+        r = sh(git_cmd(ROOT, "check-ignore", "-q", str(inside)),
                check=False, timeout=60)
         if r.returncode == 1:
             raise ValueError(f"--out-dir {d} is inside the checkout and not git-ignored; use a directory under target/ or outside the checkout")

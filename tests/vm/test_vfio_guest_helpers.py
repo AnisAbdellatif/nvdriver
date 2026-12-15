@@ -1855,10 +1855,14 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 rec = vfio.stage_stock_modules(None, "no-such-kernel", root / "dst")
             self.assertEqual((rec["source"], rec["dir"], list(rec["modules"])), ("default", str(d), ["nvidia.ko"]))
 
+    @staticmethod
+    def _GIT_ENV(td: str) -> dict:  # a scrubbed environment: never GIT_DIR & co. from a hook
+        return {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                "GIT_COMMITTER_EMAIL": "t@t", "PATH": os.environ["PATH"], "HOME": td}
+
     def _git_repo(self, td: str) -> Path:
         repo = Path(td)
-        env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
-               "GIT_COMMITTER_EMAIL": "t@t", "PATH": os.environ["PATH"], "HOME": td}
+        env = self._GIT_ENV(td)
         for cmd in (["init", "-q", "-b", "main"], ["add", "a.txt", ".gitignore"], ["commit", "-qm", "c"]):
             if cmd[0] == "add":
                 (repo / "a.txt").write_text("A")
@@ -1887,11 +1891,25 @@ class RunDirectoryDesignTests(unittest.TestCase):
             (repo / "new.py").chmod(0o755)  # an exec bit of an untracked file is part of what the guest sees
             self.assertNotEqual(vfio.tree_identity(repo)["untracked_sha256"], after_content["untracked_sha256"])
 
+    def test_tree_identity_ignores_git_environment_inherited_from_a_hook(self) -> None:
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            repo, other = self._git_repo(a), self._git_repo(b)
+            (other / "only-in-other.txt").write_text("x")
+            subprocess.run(["git", "-C", b, "add", "."], check=True, env=self._GIT_ENV(b))
+            subprocess.run(["git", "-C", b, "commit", "-qm", "o"], check=True, env=self._GIT_ENV(b))
+            want = vfio.tree_identity(repo)
+            self.assertIsInstance(want, dict)
+            hostile = {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": b, "GIT_INDEX_FILE": str(other / ".git" / "index")}
+            with mock.patch.dict(os.environ, hostile):
+                self.assertEqual(vfio.tree_identity(repo), want)  # not the other repository's HEAD or files
+                self.assertTrue(vfio.git_cmd(repo, "status").startswith("env -u GIT_ALTERNATE_OBJECT_DIRECTORIES "))
+            self.assertNotEqual(want["head"], vfio.tree_identity(other)["head"])
+
     def test_tree_identity_sees_hidden_edits_and_survives_odd_names(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = self._git_repo(td)
             base = vfio.tree_identity(repo)
-            subprocess.run(["git", "-C", td, "update-index", "--skip-worktree", "a.txt"], check=True)
+            subprocess.run(["git", "-C", td, "update-index", "--skip-worktree", "a.txt"], check=True, env=self._GIT_ENV(td))
             (repo / "a.txt").write_text("hidden edit")  # git diff does not see a skip-worktree edit
             hidden = vfio.tree_identity(repo)
             self.assertEqual(hidden["diff_sha256"], base["diff_sha256"])
