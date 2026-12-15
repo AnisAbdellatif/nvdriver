@@ -3700,6 +3700,17 @@ pub unsafe extern "C" fn nv_rs_nvkms_state_rel_file(file_id: u64) {
     }
 }
 
+/// Clears what the state tables hold for a number that no device has, before a GPU gets it.
+/// The caller holds `nv_rs_modeset_owner_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_state_reset_gpu(table_index: u32) {
+    unsafe {
+        (*core::ptr::addr_of_mut!(NVKMS_OWNERSHIP)).reset_gpu(table_index);
+        (*core::ptr::addr_of_mut!(NVKMS_PERMS)).reset_gpu(table_index);
+        (*core::ptr::addr_of_mut!(NVKMS_DISP_CTRL)).reset_gpu(table_index);
+    }
+}
+
 /// Mode & sink descriptor passed to [`nv_rs_modeset_plan_dp_dsc`].
 /// Layout matches `struct nv_rs_dp_dsc_mode` in `kernel-open/nvidia-modeset/nvidia_rs_modeset.c`.
 #[repr(C)]

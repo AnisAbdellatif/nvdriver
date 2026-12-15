@@ -118,6 +118,21 @@ and `nv_rs_modeset_gpu_of_instance` read it from the RM API's GPU table. Before,
 used: a removal moves the last entry into the gap, so class `0x80`, ALLOC_DEVICE and permission grants could name another GPU.
 One difference stays: an ALLOC_DEVICE id that no GPU has opens the virtual display device, if that is enabled.
 
+### Number of a GPU in the NVKMS state tables `[S]`
+The owner, permission and setting tables are indexed by a number the modeset module gives a GPU
+(`nv_rs_kms_table_indexes`), not by the instance above. It is this driver's own: stock keeps that state in its device
+object. Reasoned from the source and tested in `tests/vm/test_modeset_dp_dsc.py`; not run on hardware.
+
+| state | owner | number |
+|---|---|---|
+| never opened since this module was loaded | nobody | none; given at the first open, which clears what the tables hold for it |
+| open, or closed and still present | the GPU | stays the same, with the settings |
+| removed, a device still open | that device | kept; the next GPU gets another one |
+| removed, last device closed | nobody | free; cleared when it is given out again |
+| all 32 numbers taken | - | a GPU without one gets -ENOSPC, and the open is undone |
+
+An ALLOC_DEVICE reply without a device behind it (`virtual_display=0`) has no number, so it holds none of that state.
+
 ## GPUs that never have a display: matches `[A]`
 
 `_nv005980rm` in `nv-kernel.o_binary` (sha256 5269a23f…) picks the HAL slot `+0x368` (`gpuFuseSupportsDisplay`) per chip:
