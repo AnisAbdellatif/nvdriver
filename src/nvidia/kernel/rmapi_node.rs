@@ -6682,6 +6682,28 @@ pub(crate) unsafe fn query_object_gpu_id(client: u32, handle: u32) -> Option<u32
     node.classes.find(client, handle).map(|e| e.gpu_id)
 }
 
+/// `f` on the attached GPUs. The caller holds `nv_rs_rmapi_lock`.
+unsafe fn with_attached_gpus(f: impl FnOnce(&nv_rs_core::rmapi::system::GpuTable) -> Option<u32>) -> Option<u32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    let node = unsafe { RMAPI_NODE_PTR };
+    #[cfg(nv_rs_edu_guest)]
+    let node: *mut Node = ptr::null_mut();
+    if !valid(node) {
+        return None;
+    }
+    f(unsafe { &(*node).gpus })
+}
+
+/// Device instance RM gave the attached GPU `gpu_id`. The caller holds `nv_rs_rmapi_lock`.
+pub(crate) unsafe fn device_instance_of(gpu_id: u32) -> Option<u32> {
+    unsafe { with_attached_gpus(|gpus| gpus.device_instance_of(gpu_id)) }
+}
+
+/// GPU id of the attached GPU with this device instance. The caller holds `nv_rs_rmapi_lock`.
+pub(crate) unsafe fn gpu_of_device_instance(instance: u32) -> Option<u32> {
+    unsafe { with_attached_gpus(|gpus| gpus.attached_device(instance)) }
+}
+
 /// Invalidates the C fast non-stall snapshot before an RMAPI operation or teardown that may
 /// mutate event registrations, action masks, or async waiters, and re-syncs it on every return
 /// path while the caller still holds `nv_rs_rmapi_lock`.

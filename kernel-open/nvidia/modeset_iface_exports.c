@@ -42,6 +42,9 @@ extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
+extern int nv_rs_modeset_device_instance(u32 gpu_id, u32 *instance);
+extern int nv_rs_modeset_gpu_of_instance(u32 instance, u32 *gpu_id);
+extern bool nv_rs_modeset_gsp_session(u32 gpu_id);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
 extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
                                                u32 head_or_dpy_mask,
@@ -820,9 +823,15 @@ void nv_rs_modeset_dma_drain(void)
 }
 
 /* An open of a GPU whose removed predecessor still has modeset opens (modeset_ffi.rs). */
+/* `opens` 0: no open of this GPU is left to close, but too many removed GPUs have some. */
 void nv_rs_modeset_open_refused_log(u32 gpu_id, u32 opens);
 void nv_rs_modeset_open_refused_log(u32 gpu_id, u32 opens)
 {
+	if (opens == 0) {
+		pr_warn_ratelimited("nvidia_rs: modeset open of GPU %04x:%02x:%02x refused: too many removed GPUs are still open; close their DRM and modeset clients\n",
+				    gpu_id >> 16, (gpu_id >> 8) & 0xffU, gpu_id & 0xffU);
+		return;
+	}
 	pr_warn_ratelimited("nvidia_rs: modeset open of GPU %04x:%02x:%02x refused: %u open(s) of the GPU removed from that address remain; close its DRM and modeset clients, then unbind and bind the GPU again\n",
 			    gpu_id >> 16, (gpu_id >> 8) & 0xffU, gpu_id & 0xffU, opens);
 }
@@ -841,6 +850,9 @@ EXPORT_SYMBOL(nv_rs_modeset_close_gpu);
 EXPORT_SYMBOL(nv_rs_modeset_op);
 EXPORT_SYMBOL(nv_rs_modeset_set_callbacks);
 EXPORT_SYMBOL(nv_rs_modeset_query_gpu_caps);
+EXPORT_SYMBOL(nv_rs_modeset_device_instance);
+EXPORT_SYMBOL(nv_rs_modeset_gpu_of_instance);
+EXPORT_SYMBOL(nv_rs_modeset_gsp_session);
 EXPORT_SYMBOL(nv_rs_modeset_register_irq_callback);
 EXPORT_SYMBOL(nv_rs_modeset_unregister_irq_callback);
 EXPORT_SYMBOL(nv_rs_modeset_dispatch_irq);

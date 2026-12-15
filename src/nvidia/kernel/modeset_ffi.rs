@@ -659,6 +659,9 @@ pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, _sp: *mut core::ffi
         match open_res {
             Ok(_) => 0,
             Err(errno) => {
+                if errno == -28 {
+                    nv_rs_modeset_open_refused_log(gpu_id, 0);
+                }
                 nv_rs_rmapi_kernel_close_gpu(attachment);
                 errno
             }
@@ -676,6 +679,57 @@ pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, _sp: *mut core::ff
         if let Ok(attachment) = closed {
             nv_rs_rmapi_kernel_close_gpu(attachment);
         }
+    }
+}
+
+/// Device instance RM gave `gpu_id` when an open attached it: the `deviceId` of class `0x80`. The
+/// caller holds an open from [`nv_rs_modeset_open_gpu`]; `-ENODEV` once that GPU was removed or
+/// replaced.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_device_instance(gpu_id: u32, instance: *mut u32) -> i32 {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        if !reg_mut().opened_gpu_present(gpu_id) {
+            return -19; // -ENODEV
+        }
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        match crate::rmapi_node::device_instance_of(gpu_id) {
+            Some(i) => {
+                *instance = i;
+                0
+            }
+            None => -19, // -ENODEV
+        }
+    }
+}
+
+/// GPU id of the attached GPU with this device instance, or `-ENODEV`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_gpu_of_instance(instance: u32, gpu_id: *mut u32) -> i32 {
+    unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        match crate::rmapi_node::gpu_of_device_instance(instance) {
+            Some(id) => {
+                *gpu_id = id;
+                0
+            }
+            None => -19, // -ENODEV
+        }
+    }
+}
+
+/// Whether GSP-RM runs `gpu_id` here. Only then can display channels be allocated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_gsp_session(gpu_id: u32) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::ga10x::get(gpu_id).is_some()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        false
     }
 }
 

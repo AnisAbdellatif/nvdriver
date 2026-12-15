@@ -59,6 +59,9 @@ extern void nv_rs_modeset_open_refused_log(u32 gpu_id, u32 opens);
 extern bool nv_rs_rmapi_kernel_gpu_starts(u32 gpu_id);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
+extern int nv_rs_modeset_device_instance(u32 gpu_id, u32 *instance);
+extern int nv_rs_modeset_gpu_of_instance(u32 instance, u32 *gpu_id);
+extern bool nv_rs_modeset_gsp_session(u32 gpu_id);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
 extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
 					       u32 head_or_dpy_mask,
@@ -1420,42 +1423,21 @@ static int kms_set_drm_callbacks(const struct nv_rs_kms_drm_callbacks *cb)
 	return 0;
 }
 
-static int kms_find_device_instance_strict(u32 gpu_id, u32 *out_inst)
+/* The deviceId RM knows an open GPU by.  RM assigns it at attach, so it is not the position of the GPU
+ * in the enumeration.  -ENODEV when the GPU was removed since, or never was an RM device. */
+static int kms_find_device_instance(u32 gpu_id, u32 *out_inst)
 {
-	struct nv_rs_modeset_gpu_info *infos;
-	u32 count, i;
-	int rc = -ENODEV;
+	u32 first;
 
 	if (!out_inst)
 		return -EINVAL;
-	infos = kcalloc(NV_RS_KMS_MAX_GPUS, sizeof(*infos), GFP_KERNEL);
-	if (!infos)
-		return -ENOMEM;
-	count = nv_rs_modeset_enumerate_gpus(infos);
-	if (count > NV_RS_KMS_MAX_GPUS)
-		count = NV_RS_KMS_MAX_GPUS;
-	if (count == 0 && gpu_id == 0) {
-		*out_inst = 0;
-		rc = 0;
-	} else {
-		for (i = 0; i < count; i++) {
-			if (infos[i].gpu_id == gpu_id) {
-				*out_inst = i;
-				rc = 0;
-				break;
-			}
-		}
-	}
-	kfree(infos);
-	return rc;
-}
-
-static u32 kms_find_device_instance(u32 gpu_id)
-{
-	u32 inst = 0;
-
-	(void)kms_find_device_instance_strict(gpu_id, &inst);
-	return inst;
+	if (gpu_id != 0)
+		return nv_rs_modeset_device_instance(gpu_id, out_inst);
+	/* The virtual device stands for instance 0 while there is no GPU. */
+	if (kms_enumerate_gpus(&first, 1) != 0)
+		return -ENODEV;
+	*out_inst = 0;
+	return 0;
 }
 
 static u32 kms_get_boot_displays(u32 h_client)
@@ -1496,10 +1478,10 @@ static bool kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 {
 	u32 h_client = 0;
 	u8 dev_params[56];
-	u32 dev_inst = kms_find_device_instance(dev->gpu_id);
+	u32 dev_inst = 0;
 	u32 sub_params = 0;
 	u32 disp_params = 0;
-	u32 st, h, head_count;
+	u32 st = 0, h, head_count;
 	bool base_ready = false;
 	struct nv0073_get_num_heads_params heads_p;
 	ktime_t t_start = ktime_get(), t_mark = t_start;
@@ -1514,6 +1496,11 @@ static bool kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 		ktime_to_ms(ktime_sub(kms_now, t_start)));			\
 	t_mark = kms_now;							\
 } while (0)
+
+	if (kms_find_device_instance(dev->gpu_id, &dev_inst) != 0) {
+		pr_warn("nvidia_rs_modeset: gpu_id=%u has no RM device instance\n", dev->gpu_id);
+		goto done;
+	}
 
 	/* One line at entry: without it a silent early return in this function is
 	 * indistinguishable from "channels were never attempted" in dmesg, which
@@ -2163,14 +2150,22 @@ static bool kms_has_retiring_session(u32 gpu_id)
 	return found;
 }
 
-static bool kms_has_unquiesced_retained_session_locked(u32 gpu_id)
+/* Sessions of one GPU that RM did not free.  Each keeps its buffers, and every open that fails on a
+ * hung firmware adds one. */
+#define NV_RS_KMS_MAX_RETAINED_SESSIONS 8U
+
+/* Whether retained sessions keep this GPU from being opened: unquiesced displays, or too many. */
+static bool kms_retained_sessions_block_open_locked(u32 gpu_id)
 {
 	struct nv_rs_kms_retained_session *s;
+	u32 count = 0;
 
 	list_for_each_entry(s, &nv_rs_retained_session_list, link) {
-		if (s->gpu_id == gpu_id &&
-		    (s->unquiesced_sink_mask | s->unquiesced_fec_mask |
-		     s->unquiesced_fec_ready_mask | s->unquiesced_power_off_mask) != 0U)
+		if (s->gpu_id != gpu_id)
+			continue;
+		if ((s->unquiesced_sink_mask | s->unquiesced_fec_mask |
+		     s->unquiesced_fec_ready_mask | s->unquiesced_power_off_mask) != 0U ||
+		    ++count >= NV_RS_KMS_MAX_RETAINED_SESSIONS)
 			return true;
 	}
 	return false;
@@ -2231,30 +2226,16 @@ static bool kms_has_closing_device(u32 gpu_id)
 	return found;
 }
 
-/* Frees the RM client of an open that fails.  A client RM does not free is retained, so the next
- * open of this GPU retries it.  Nothing of it can own a DMA buffer yet. */
-static void kms_abandon_open_client(struct nv_rs_kms_device *dev)
+/* Core channels exist only where GSP-RM runs the display.  There a device without Core is a failed
+ * open.  Elsewhere (native GPUs, ga10x_gsp=0, a GPU that did not start) no retry could give it one, and
+ * the device is published without scanout. */
+static bool kms_open_needs_core(const struct nv_rs_kms_device *dev)
 {
-	struct nv_rs_kms_retained_session *ret = dev->session_retention;
-	u32 tries, st;
-
-	if (dev->h_client == 0U)
-		return;
-	st = kms_rm_free_client(dev->h_client, &tries);
-	if (st == 0U || st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */)
-		return;
-	pr_warn("nvidia_rs_modeset: client 0x%x of a failed open not freed (0x%x), retained\n",
-		dev->h_client, st);
-	dev->session_retention = NULL;
-	INIT_LIST_HEAD(&ret->link);
-	INIT_LIST_HEAD(&ret->retiring_link);
-	ret->seq = (u64)atomic64_inc_return(&nv_rs_retire_seq_gen);
-	ret->gpu_id = dev->gpu_id;
-	ret->h_client = dev->h_client;
-	mutex_lock(&nv_rs_kms_lock);
-	list_add_tail(&ret->link, &nv_rs_retained_session_list);
-	mutex_unlock(&nv_rs_kms_lock);
+	return dev->caps.display_present && dev->caps.core_channel_class != 0 &&
+	       dev->caps.window_channel_class != 0 && nv_rs_modeset_gsp_session(dev->gpu_id);
 }
+
+static void kms_teardown_device(struct nv_rs_kms_device *dev);
 
 /* `unbound`: gpu_id may name a PCI device nvidia_rs is not bound to; it gets a device without RM. */
 static int kms_open_device_as(u32 gpu_id, bool unbound, struct nv_rs_kms_device **out_dev)
@@ -2331,7 +2312,7 @@ static int kms_open_device_as(u32 gpu_id, bool unbound, struct nv_rs_kms_device 
 				   !kms_has_retiring_session(gpu_id));
 			continue;
 		}
-		if (kms_has_unquiesced_retained_session_locked(gpu_id)) {
+		if (kms_retained_sessions_block_open_locked(gpu_id)) {
 			mutex_unlock(&nv_rs_kms_lock);
 			mutex_unlock(&nv_rs_kms_open_lock);
 			return -EBUSY;
@@ -2431,12 +2412,17 @@ static int kms_open_device_as(u32 gpu_id, bool unbound, struct nv_rs_kms_device 
 			    dev->caps.display_present &&
 			    nv_rs_rmapi_kernel_gpu_starts(gpu_id))
 				rc = -EIO;
+			/* Later opens reuse a published device and never retry Core. */
+			if (rc == 0 && !dev->hw_channels_ready && kms_open_needs_core(dev))
+				rc = -EIO;
 			if (rc != 0) {
 				pr_warn("nvidia_rs_modeset: no display session for gpu_id=%u (%d)\n",
 					gpu_id, rc);
-				kms_abandon_open_client(dev);
-				nv_rs_modeset_close_gpu(gpu_id, NULL);
-				goto err_free;
+				/* Channels and buffers may exist: released like those of a
+				 * closed device, GPU open included. */
+				kms_teardown_device(dev);
+				mutex_unlock(&nv_rs_kms_open_lock);
+				return rc;
 			}
 		} else if (!unbound) {
 			/* Enumerated, then removed: never a device under its id. */
@@ -2708,11 +2694,6 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 
 static void kms_close_device(struct nv_rs_kms_device *dev)
 {
-	struct nv_rs_kms_mem_entry *entry, *tmp;
-	bool client_freed = true;
-	u32 client_h = 0;
-	int i;
-
 	if (!dev)
 		return;
 
@@ -2741,6 +2722,19 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 	}
 	mutex_unlock(&nv_rs_kms_lock);
+
+	kms_teardown_device(dev);
+	mutex_unlock(&nv_rs_kms_open_lock);
+}
+
+/* Releases everything a device holds and frees it.  The caller holds nv_rs_kms_open_lock, and no list
+ * of live devices has `dev`: it was closed for the last time, or its open failed. */
+static void kms_teardown_device(struct nv_rs_kms_device *dev)
+{
+	struct nv_rs_kms_mem_entry *entry, *tmp;
+	bool client_freed = true;
+	u32 client_h = 0;
+	int i;
 
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		atomic_set(&dev->heads[i].vblank_enabled, 0);
@@ -3041,62 +3035,52 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
 			kms_release_retained_mem_list(&retained_mem);
 		} else {
+			struct nv_rs_kms_retained_session *ret = dev->session_retention;
 			LIST_HEAD(retained_mem);
 			unsigned long flags;
-			bool has_unconfirmed;
 
 			spin_lock_irqsave(&dev->retained_mem_lock, flags);
 			list_splice_init(&dev->retained_mem_list, &retained_mem);
 			spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
 
-			has_unconfirmed = (unquiesced_mask != 0U) ||
-					  (dev->core_pb.os_handle != NULL) ||
-					  !list_empty(&retained_mem);
-
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 				dev->heads[i].crc_notifier_ready = false;
 				dev->heads[i].crc_notifier_ctxdma = 0;
-				if (dev->heads[i].crc_notifier_buf.os_handle ||
-				    dev->win_pb[i].os_handle)
-					has_unconfirmed = true;
 			}
-			if (has_unconfirmed) {
-				struct nv_rs_kms_retained_session *ret = dev->session_retention;
-
-				dev->session_retention = NULL;
-				pr_warn("nvidia_rs_modeset: root RM FREE failed for client 0x%x; retaining channel DMA and unquiesced DSC mask 0x%x\n",
-					h_client, unquiesced_mask);
-				if (ret) {
-					INIT_LIST_HEAD(&ret->link);
-					INIT_LIST_HEAD(&ret->retiring_link);
-					INIT_LIST_HEAD(&ret->retained_mem_list);
-					list_splice_init(&retained_mem, &ret->retained_mem_list);
-					ret->seq = (u64)atomic64_inc_return(&nv_rs_retire_seq_gen);
-					ret->gpu_id = dev->gpu_id;
-					ret->h_client = h_client;
-					ret->unquiesced_sink_mask =
-						dev->dsc_teardown_sink_mask & unquiesced_mask;
-					ret->unquiesced_fec_mask =
-						dev->dsc_teardown_fec_mask & unquiesced_mask;
-					ret->unquiesced_fec_ready_mask =
-						dev->dsc_teardown_fec_ready_mask & unquiesced_mask;
-					ret->unquiesced_power_off_mask =
-						dev->dsc_pending_power_off_mask & unquiesced_mask;
-					ret->core_pb = dev->core_pb;
-					memset(&dev->core_pb, 0, sizeof(dev->core_pb));
-					for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-						ret->crc_notifier_buf[i] =
-							dev->heads[i].crc_notifier_buf;
-						memset(&dev->heads[i].crc_notifier_buf, 0,
-						       sizeof(dev->heads[i].crc_notifier_buf));
-						ret->win_pb[i] = dev->win_pb[i];
-						memset(&dev->win_pb[i], 0,
-						       sizeof(dev->win_pb[i]));
-					}
-					mutex_lock(&nv_rs_kms_lock);
-					list_add_tail(&ret->link, &nv_rs_retained_session_list);
-					mutex_unlock(&nv_rs_kms_lock);
+			/* Also without buffers: the next open of this GPU retries the free. */
+			dev->session_retention = NULL;
+			pr_warn("nvidia_rs_modeset: root RM FREE failed for client 0x%x; retaining channel DMA and unquiesced DSC mask 0x%x\n",
+				h_client, unquiesced_mask);
+			if (ret) {
+				INIT_LIST_HEAD(&ret->link);
+				INIT_LIST_HEAD(&ret->retiring_link);
+				INIT_LIST_HEAD(&ret->retained_mem_list);
+				list_splice_init(&retained_mem, &ret->retained_mem_list);
+				ret->seq = (u64)atomic64_inc_return(&nv_rs_retire_seq_gen);
+				ret->gpu_id = dev->gpu_id;
+				ret->h_client = h_client;
+				ret->unquiesced_sink_mask =
+					dev->dsc_teardown_sink_mask & unquiesced_mask;
+				ret->unquiesced_fec_mask =
+					dev->dsc_teardown_fec_mask & unquiesced_mask;
+				ret->unquiesced_fec_ready_mask =
+					dev->dsc_teardown_fec_ready_mask & unquiesced_mask;
+				ret->unquiesced_power_off_mask =
+					dev->dsc_pending_power_off_mask & unquiesced_mask;
+				ret->core_pb = dev->core_pb;
+				memset(&dev->core_pb, 0, sizeof(dev->core_pb));
+				for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+					ret->crc_notifier_buf[i] =
+						dev->heads[i].crc_notifier_buf;
+					memset(&dev->heads[i].crc_notifier_buf, 0,
+					       sizeof(dev->heads[i].crc_notifier_buf));
+					ret->win_pb[i] = dev->win_pb[i];
+					memset(&dev->win_pb[i], 0,
+					       sizeof(dev->win_pb[i]));
 				}
+				mutex_lock(&nv_rs_kms_lock);
+				list_add_tail(&ret->link, &nv_rs_retained_session_list);
+				mutex_unlock(&nv_rs_kms_lock);
 			}
 			dev->dsc_teardown_sink_mask = 0U;
 			dev->dsc_teardown_fec_mask = 0U;
@@ -3125,7 +3109,6 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	ida_destroy(&dev->fb_slot_ida);
 	mutex_destroy(&dev->scanout_bind_lock);
 	kfree(dev);
-	mutex_unlock(&nv_rs_kms_open_lock);
 }
 
 static int kms_get_gpu_caps(struct nv_rs_kms_device *dev,
@@ -7492,18 +7475,28 @@ static int kms_open_for_rm_device(u32 rm_device_id,
 				  struct nv_rs_kms_device **out_dev)
 {
 	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
-	u32 count;
-	u32 gpu_id = 0;
+	u32 gpu_id = 0, inst;
+	int rc;
 
 	if (!out_dev)
 		return -EINVAL;
 	*out_dev = NULL;
 
-	count = kms_enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
-	if (rm_device_id < count) {
-		gpu_id = gpu_ids[rm_device_id];
-		return kms_open_device(gpu_id, out_dev);
+	if (nv_rs_modeset_gpu_of_instance(rm_device_id, &gpu_id) == 0) {
+		rc = kms_open_device(gpu_id, out_dev);
+		if (rc != 0)
+			return rc;
+		/* The last user of the GPU may have left before this open, and the open have
+		 * attached it under another instance. */
+		if (kms_find_device_instance(gpu_id, &inst) == 0 && inst == rm_device_id)
+			return 0;
+		kms_close_device(*out_dev);
+		*out_dev = NULL;
+		return -ENODEV;
 	}
+	/* Stock looks at attached GPUs only. */
+	if (rm_device_id < kms_enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS))
+		return -ENODEV;
 	if (!virtual_display)
 		return 0;
 
@@ -7528,7 +7521,7 @@ static int kms_grant_permissions(struct nv_rs_kms_device *dev, u64 issuer_id,
 	 * on DRM_IOCTL_NVIDIA_GRANT_PERMISSIONS (NV_DRM_PERMISSIONS_TYPE_MODESET/SUB_OWNER). */
 	if (!dev || issuer_id == 0 || fd < 0 || (type != 2U && type != 3U))
 		return -EINVAL;
-	rc = kms_find_device_instance_strict(dev->gpu_id, &rm_inst);
+	rc = kms_find_device_instance(dev->gpu_id, &rm_inst);
 	if (rc != 0)
 		return rc;
 	memset(payload, 0, sizeof(payload));
@@ -7544,7 +7537,7 @@ static int kms_revoke_permissions(struct nv_rs_kms_device *dev, u64 issuer_id,
 
 	if (!dev || issuer_id == 0 || (type != 2U && type != 3U))
 		return -EINVAL;
-	rc = kms_find_device_instance_strict(dev->gpu_id, &rm_inst);
+	rc = kms_find_device_instance(dev->gpu_id, &rm_inst);
 	if (rc != 0)
 		return rc;
 	mutex_lock(&nv_rs_modeset_owner_lock);

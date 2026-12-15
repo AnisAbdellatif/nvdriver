@@ -85,6 +85,39 @@ to free the KMS device in the DRM remove path, as stock does; that is a known li
 After a removal the retained DSC cleanups and unquiesced session masks of that `gpu_id` are dropped too. They describe
 work on hardware that is gone, and the next GPU at the same address must not run them.
 
+### States of a GPU and of its modeset opens
+| state | owner | registry place | close debt | RM device instance |
+|---|---|---|---|---|
+| live, no open | RM API node (`rmapi_node.c`), until remove | live entry (32, one per minor) | none | none, unless a user file attached the GPU |
+| live, opened | the KMS device, one open each | live entry with a count; it reserves a retired record | none | the one RM gave at attach, fixed while any open remains |
+| removed or replaced while open (retired) | the KMS devices still open | retired record (64), no live entry | the open count; each close takes one off | none: the lookup answers -ENODEV, also when the number went to another GPU |
+| new GPU at the id of a retired one | RM API node | its own live entry | an open gets -EBUSY until the old count is 0 | none until its first open |
+| new GPU while all 64 records are used or reserved | RM API node | live entry: it registers | its first open gets -ENOSPC; the RM open is undone | none |
+| registration refused (a driver bug: more live GPUs than minors) | RM API node, compute only | none, error in the log | none | not affected |
+| refused open (-EBUSY, -ENOSPC, RM open error) | nobody | unchanged | none added | none kept |
+| failed open (no session, or no Core under GSP-RM) | the opener, under `nv_rs_kms_open_lock`; never on a device list | the count goes back in the same teardown as a last close | none left | released with the RM open |
+| client of a failed open or a close that RM does not free | retained session; the next open of the GPU retries it | not a registry matter | none: the GPU open is closed anyway | none |
+
+At most one of the two counts of a `gpu_id`, live or retired, is not zero, so a close needs no more than the id. The
+record for a removal is reserved by the first open, so a removal never fails and never drops a count. A GPU has at
+most 8 retained sessions; then its opens get -EBUSY until RM frees one or its firmware is confirmed stopped.
+
+## Device instance of a GPU: matches `[A]`
+`nv-modeset-kernel.o_binary` of 580.178.04, SHA-256 prefix `9a8640a8f49c88cf`, opened in REA; the instructions were
+read with objdump, because the pseudo-code garbles relocated constants. Addresses are `.text` offsets.
+
+- kapi AllocateDevice `_nv000013kms` (0xd2cd0): `nvkms_open_gpu(gpuId)` (d2d18), then root client control `0x205`
+  (`GPU_GET_ID_INFO_V2`) with the GPU id (d2e01). `deviceInstance` at +0x08 of the reply goes to `dev+0x1c` (d2e52,
+  d2e65). It is the `deviceId` of class `0x80` (d2eaf) and of the NVKMS ALLOC_DEVICE request (+0x20, d2fcc).
+  Any failure tears everything down and calls `nvkms_close_gpu` (d2dc4): stock publishes no device either.
+- NVKMS open device `_nv003166kms` (0x62d30): for each attached GPU it compares `deviceInstance` (+8) of control
+  `0x202` with the requested device id (62f24), opens the GPU that matches (62f3a) and allocates class `0x80` with that id (62fb6).
+
+So the number is RM's, given at attach, and only attached GPUs are looked at. Here `nv_rs_modeset_device_instance`
+and `nv_rs_modeset_gpu_of_instance` read it from the RM API's GPU table. Before, the position in the registry was
+used: a removal moves the last entry into the gap, so class `0x80`, ALLOC_DEVICE and permission grants could name another GPU.
+One difference stays: an ALLOC_DEVICE id that no GPU has opens the virtual display device, if that is enabled.
+
 ## GPUs that never have a display: matches `[A]`
 
 `_nv005980rm` in `nv-kernel.o_binary` (sha256 5269a23f…) picks the HAL slot `+0x368` (`gpuFuseSupportsDisplay`) per chip:

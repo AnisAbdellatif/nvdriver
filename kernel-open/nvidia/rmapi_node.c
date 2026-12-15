@@ -10804,9 +10804,13 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
             pr_warn("nvidia_rs: compat /dev/nvidia%d device_create failed (%ld)\n",
                     minor, PTR_ERR(cdev_dev));
     }
-    nv_rs_modeset_register_gpu(((gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot,
-                               gpu.domain, gpu.bus, gpu.slot, gpu.function, desc->dev,
-                               nv_rs_rmapi_attachment(minor));
+    /* The registry has an entry per minor, so this fails only on a driver bug. Compute works
+     * without it; removal of an unregistered GPU makes no display callback. */
+    if (!nv_rs_modeset_register_gpu(((gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot,
+                                    gpu.domain, gpu.bus, gpu.slot, gpu.function, desc->dev,
+                                    nv_rs_rmapi_attachment(minor)))
+        pr_err("nvidia_rs: GPU %04x:%02x:%02x not registered for display, it gets no DRM device\n",
+               gpu.domain, gpu.bus, gpu.slot);
 #ifdef CONFIG_PROC_FS
     if (nv_rs_proc_gpus) {
         snprintf(node->bdf, sizeof(node->bdf), "%04x:%02x:%02x.%u",

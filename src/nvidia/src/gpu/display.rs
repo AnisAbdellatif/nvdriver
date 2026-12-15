@@ -730,35 +730,51 @@ const _: () = {
     assert!(core::mem::size_of::<NvModesetRmOps>() == 72);
 };
 
+/// Opens of a GPU that was removed or replaced, still to be closed.
+#[derive(Clone, Copy, Debug)]
+struct RetiredOpens {
+    gpu_id: u32,
+    /// 0: the record is free.
+    open_refs: u32,
+    attachment: u64,
+}
+
 /// Zero-allocation `nvidia-modeset` RM-side GPU registry matching `nv-modeset-interface.c`.
 ///
 /// `close_gpu` of the stock interface names only the GPU id. Stock `nv_pci_remove` waits until every
 /// open is closed, so opens of a removed GPU and of its replacement never coexist there. Removal
-/// here does not wait: the entry stays, hidden, until the old opens are closed, and the replacement
-/// cannot be opened before that. Every close is therefore one of `opened_on`.
+/// here does not wait: it moves the open count to `retired`, and a GPU at the same id cannot be
+/// opened before those opens are closed. So at most one of the two counts of an id is not zero, and
+/// every close belongs to that one.
+///
+/// `retired` never overflows: an open is refused unless a record is left for every GPU with opens.
 #[derive(Clone, Copy, Debug)]
 pub struct ModesetRegistry {
     gpus: [NvGpuInfo; NV_MAX_GPUS],
+    /// Opens taken on `attachments`.
     open_refs: [u32; NV_MAX_GPUS],
-    /// The RM API attachment `open_refs` were taken on.
-    opened_on: [u64; NV_MAX_GPUS],
     /// The RM API attachment each GPU was registered with; 0 when only the live runtime named it.
     attachments: [u64; NV_MAX_GPUS],
-    /// False once the GPU is unregistered; the entry then only counts opens still to be closed.
-    present: [bool; NV_MAX_GPUS],
     count: usize,
+    retired: [RetiredOpens; MAX_RETIRED_GPUS],
     callbacks: Option<NvModesetCallbacks>,
 }
+
+/// GPU ids with opens, removed ones included: every live GPU, and as many removed ones.
+const MAX_RETIRED_GPUS: usize = 2 * NV_MAX_GPUS;
 
 impl ModesetRegistry {
     pub const fn new() -> Self {
         Self {
             gpus: [NvGpuInfo::zeroed(); NV_MAX_GPUS],
             open_refs: [0; NV_MAX_GPUS],
-            opened_on: [0; NV_MAX_GPUS],
             attachments: [0; NV_MAX_GPUS],
-            present: [false; NV_MAX_GPUS],
             count: 0,
+            retired: [RetiredOpens {
+                gpu_id: 0,
+                open_refs: 0,
+                attachment: 0,
+            }; MAX_RETIRED_GPUS],
             callbacks: None,
         }
     }
@@ -767,22 +783,43 @@ impl ModesetRegistry {
         (0..self.count).find(|&i| self.gpus[i].gpu_id == gpu_id)
     }
 
-    fn present_slot(&self, gpu_id: u32) -> Option<usize> {
-        self.slot(gpu_id).filter(|&i| self.present[i])
+    fn retired_slot(&self, gpu_id: u32) -> Option<usize> {
+        self.retired
+            .iter()
+            .position(|r| r.open_refs != 0 && r.gpu_id == gpu_id)
     }
 
+    /// Whether one more GPU may get its first open: its count needs a place when it is removed.
+    fn can_retire_one_more(&self) -> bool {
+        let opened = self.open_refs[..self.count].iter().filter(|&&n| n != 0);
+        let retired = self.retired.iter().filter(|r| r.open_refs != 0);
+        opened.count() + retired.count() < MAX_RETIRED_GPUS
+    }
+
+    /// Moves the opens of entry `i` to a free record. The entry has opens only while its id has no
+    /// record, and [`Self::can_retire_one_more`] held before the first of them.
+    fn retire_opens(&mut self, i: usize) {
+        if self.open_refs[i] == 0 {
+            return;
+        }
+        if let Some(record) = self.retired.iter_mut().find(|r| r.open_refs == 0) {
+            *record = RetiredOpens {
+                gpu_id: self.gpus[i].gpu_id,
+                open_refs: self.open_refs[i],
+                attachment: self.attachments[i],
+            };
+            self.open_refs[i] = 0;
+        }
+    }
+
+    /// `false`: [`NV_MAX_GPUS`] other GPUs are registered.
     pub fn register_gpu(&mut self, info: NvGpuInfo, attachment: u64) -> bool {
         if let Some(i) = self.slot(info.gpu_id) {
-            if !self.present[i] {
-                self.gpus[i] = info;
-                self.attachments[i] = attachment;
-                self.present[i] = true;
-                return true;
-            }
             if info.os_device_ptr != 0 || self.gpus[i].os_device_ptr == 0 {
                 self.gpus[i] = info;
             }
-            if attachment != 0 {
+            if attachment != 0 && attachment != self.attachments[i] {
+                self.retire_opens(i);
                 self.attachments[i] = attachment;
             }
             return true;
@@ -793,43 +830,32 @@ impl ModesetRegistry {
         }
         self.gpus[i] = info;
         self.open_refs[i] = 0;
-        self.opened_on[i] = 0;
         self.attachments[i] = attachment;
-        self.present[i] = true;
         self.count += 1;
         true
     }
 
     pub fn unregister_gpu(&mut self, gpu_id: u32) -> bool {
-        let Some(i) = self.present_slot(gpu_id) else {
+        let Some(i) = self.slot(gpu_id) else {
             return false;
         };
-        self.present[i] = false;
-        self.drop_if_unused(i);
-        true
-    }
-
-    fn drop_if_unused(&mut self, i: usize) {
-        if self.present[i] || self.open_refs[i] != 0 {
-            return;
-        }
+        self.retire_opens(i);
         let last = self.count - 1;
         self.gpus[i] = self.gpus[last];
         self.open_refs[i] = self.open_refs[last];
-        self.opened_on[i] = self.opened_on[last];
         self.attachments[i] = self.attachments[last];
-        self.present[i] = self.present[last];
         self.gpus[last] = NvGpuInfo::zeroed();
         self.count = last;
+        true
     }
 
+    /// The GPUs in no defined order: a position is not an RM device instance.
     pub fn enumerate_gpus(&self, out: &mut [NvGpuInfo]) -> u32 {
-        let mut n = 0;
-        for i in 0..self.count {
-            if self.present[i] && n < out.len() {
-                out[n] = self.gpus[i];
-                n += 1;
-            }
+        let n = self.count.min(out.len());
+        // Entry by entry with an opaque index: the kernel object may not call memcpy.
+        for i in 0..n {
+            let i = core::hint::black_box(i);
+            out[i] = self.gpus[i];
         }
         n as u32
     }
@@ -840,11 +866,7 @@ impl ModesetRegistry {
     pub fn open_gpus(&self, out: &mut [u32]) -> usize {
         let mut n = 0usize;
         for i in 0..self.count {
-            if self.present[i]
-                && self.open_refs[i] != 0
-                && self.opened_on[i] == self.attachments[i]
-                && n < out.len()
-            {
+            if self.open_refs[i] != 0 && n < out.len() {
                 out[n] = self.gpus[i].gpu_id;
                 n += 1;
             }
@@ -854,23 +876,22 @@ impl ModesetRegistry {
 
     /// Opens of a removed GPU at `gpu_id` that are still to be closed; no open is possible before.
     pub fn close_debt(&self, gpu_id: u32) -> u32 {
-        match self.slot(gpu_id) {
-            Some(i) if !self.present[i] || self.opened_on[i] != self.attachments[i] => {
-                self.open_refs[i]
-            }
-            _ => 0,
-        }
+        self.retired_slot(gpu_id)
+            .map_or(0, |i| self.retired[i].open_refs)
     }
 
     /// `Err(-ENODEV)` when the GPU was replaced since the RM API open that returned `attachment`,
-    /// `Err(-EBUSY)` while `close_debt` is not zero.
+    /// `Err(-EBUSY)` while `close_debt` is not zero, `Err(-ENOSPC)` when too many removed GPUs
+    /// still have opens.
     pub fn open_gpu(&mut self, gpu_id: u32, attachment: u64) -> Result<u32, i32> {
         if self.close_debt(gpu_id) != 0 {
             return Err(-16); // -EBUSY
         }
-        match self.present_slot(gpu_id) {
+        match self.slot(gpu_id) {
             Some(i) if self.attachments[i] == attachment => {
-                self.opened_on[i] = attachment;
+                if self.open_refs[i] == 0 && !self.can_retire_one_more() {
+                    return Err(-28); // -ENOSPC
+                }
                 self.open_refs[i] = self.open_refs[i].saturating_add(1);
                 Ok(self.open_refs[i])
             }
@@ -881,19 +902,26 @@ impl ModesetRegistry {
     /// The attachment the closed open was taken on, which may be gone. `Err(-ENODEV)` without a
     /// matching open.
     pub fn close_gpu(&mut self, gpu_id: u32) -> Result<u64, i32> {
+        if let Some(i) = self.retired_slot(gpu_id) {
+            self.retired[i].open_refs -= 1;
+            return Ok(self.retired[i].attachment);
+        }
         match self.slot(gpu_id) {
             Some(i) if self.open_refs[i] != 0 => {
-                let attachment = self.opened_on[i];
                 self.open_refs[i] -= 1;
-                self.drop_if_unused(i);
-                Ok(attachment)
+                Ok(self.attachments[i])
             }
             _ => Err(-19), // -ENODEV
         }
     }
 
     pub fn attachment(&self, gpu_id: u32) -> Option<u64> {
-        self.present_slot(gpu_id).map(|i| self.attachments[i])
+        self.slot(gpu_id).map(|i| self.attachments[i])
+    }
+
+    /// Whether `gpu_id` is the GPU its opens were taken on: not removed or replaced since.
+    pub fn opened_gpu_present(&self, gpu_id: u32) -> bool {
+        self.slot(gpu_id).is_some_and(|i| self.open_refs[i] != 0)
     }
 
     pub fn set_callbacks(&mut self, cb: Option<NvModesetCallbacks>) -> i32 {
@@ -910,7 +938,7 @@ impl ModesetRegistry {
     }
 
     pub fn gpu_info(&self, gpu_id: u32) -> Option<NvGpuInfo> {
-        self.present_slot(gpu_id).map(|i| self.gpus[i])
+        self.slot(gpu_id).map(|i| self.gpus[i])
     }
 
     pub fn validate_version(version: &str) -> bool {
@@ -1152,19 +1180,54 @@ mod tests {
         assert!(reg.unregister_gpu(ID));
         assert_eq!(reg.close_gpu(ID), Ok(7));
         assert_eq!(reg.close_gpu(ID), Err(-19));
-        // entries held only by old opens are freed by their closes, the others stay intact
+        // a removed GPU takes no registry entry: 31 live GPUs, one removed with an open, a new one
         let mut reg = ModesetRegistry::new();
         for id in 1..=NV_MAX_GPUS as u32 {
             assert!(reg.register_gpu(gpu(id), u64::from(id)));
-            assert_eq!(reg.open_gpu(id, u64::from(id)), Ok(1));
         }
-        assert!(reg.unregister_gpu(1));
+        assert_eq!(reg.open_gpu(1, 1), Ok(1));
         assert!(!reg.register_gpu(gpu(0x100), 1));
-        assert_eq!(reg.close_gpu(1), Ok(1));
+        assert!(reg.unregister_gpu(1));
         assert!(reg.register_gpu(gpu(0x100), 1));
-        for id in 2..=NV_MAX_GPUS as u32 {
-            assert_eq!(reg.close_gpu(id), Ok(u64::from(id)));
+        assert_eq!(reg.close_debt(1), 1);
+        assert_eq!(reg.close_gpu(1), Ok(1));
+        assert_eq!(reg.close_debt(1), 0);
+    }
+
+    #[test]
+    fn modeset_registry_refuses_an_open_it_could_not_keep_after_a_removal() {
+        let gpu = |gpu_id| NvGpuInfo {
+            gpu_id,
+            ..NvGpuInfo::zeroed()
+        };
+        let max = MAX_RETIRED_GPUS as u32;
+        let mut reg = ModesetRegistry::new();
+        // all but one record in use, by removed GPUs
+        for id in 1..max {
+            assert!(reg.register_gpu(gpu(id), 1));
+            assert_eq!(reg.open_gpu(id, 1), Ok(1));
+            assert!(reg.unregister_gpu(id));
         }
+        // a live GPU reserves the last one; the next GPU registers and is refused at its open
+        assert!(reg.register_gpu(gpu(max), 1));
+        assert!(reg.register_gpu(gpu(max + 1), 1));
+        assert_eq!(reg.open_gpu(max, 1), Ok(1));
+        assert_eq!(reg.open_gpu(max, 1), Ok(2));
+        assert_eq!(reg.open_gpu(max + 1, 1), Err(-28));
+        assert_eq!(reg.close_gpu(max + 1), Err(-19));
+        // the reservation holds: a replacement of the live GPU keeps its two opens
+        assert!(reg.register_gpu(gpu(max), 2));
+        assert_eq!(reg.close_debt(max), 2);
+        assert_eq!(reg.open_gpu(max + 1, 1), Err(-28));
+        // no count was lost, and the last close of one GPU makes room
+        for id in 1..max {
+            assert_eq!(reg.close_gpu(id), Ok(1));
+            assert_eq!(reg.close_gpu(id), Err(-19));
+        }
+        assert_eq!(reg.open_gpu(max + 1, 1), Ok(1));
+        assert_eq!(reg.close_gpu(max), Ok(1));
+        assert_eq!(reg.close_gpu(max), Ok(1));
+        assert_eq!(reg.open_gpu(max, 2), Ok(1));
     }
 
     #[test]
