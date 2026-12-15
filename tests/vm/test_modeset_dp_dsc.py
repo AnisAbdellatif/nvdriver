@@ -1786,7 +1786,6 @@ struct nv_rs_kms_head_state {
     bool hw_hdmi_packets_ok;
     u32  hw_hdmi_pkt_tries;
     bool hw_scanout_live;
-    u32  hw_max_px;
     bool hw_active;
     bool hw_detach_pending;
     bool hw_disable_cleanup_pending;
@@ -2108,7 +2107,6 @@ fn main() {{
             source, "static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t    u32 head, u32 new_dpy_id)\n{"
         )
         commit_fn = extract_function(source, "static int kms_hw_commit_head(")
-        max_px_fn = extract_function(source, "static u32 kms_c67d_max_px(")
         disable_block = extract_block(commit_fn, "\tif (!commit->enable) {", "\t\t\treturn 0;\n\t\t}\n\t}")
         needs_modeset_stmt = extract_block(
             commit_fn,
@@ -2130,7 +2128,6 @@ static int run_disable(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state
 {disable_block}
     return 0;
 }}
-{max_px_fn}
 static bool eval_needs_modeset(const struct nv_rs_kms_device *dev,
                                const struct nv_rs_kms_head_state *hs,
                                const struct nv_rs_kms_head_commit *commit) {{
@@ -2154,7 +2151,6 @@ int main(void) {{
     dev.heads[0].hw_dpy_id = 0x2000U;
     dev.heads[0].hw_fb_format = 10U;
     dev.heads[0].hw_mode.dummy = 42U;
-    dev.heads[0].hw_max_px = kms_c67d_max_px(re_commit.fb_width, re_commit.mode.hdisplay);
     dev.heads[0].hw_dsc_enabled = true;
     dev.heads[0].hw_dsc_plan.dsc_enabled = 1U;
     kms_dp_mark_dsc_cleanup(&dev, 0x2000U, 0x2000U, 0x2000U);
@@ -3796,7 +3792,7 @@ struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
     bool hw_hdmi_packets_ok, hw_scanout_live;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
-    u32 hw_hdmi_pkt_tries, hw_max_px;
+    u32 hw_hdmi_pkt_tries;
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings hw_mode;
     struct nv_rs_kms_accepted_mode accepted;
@@ -3873,7 +3869,8 @@ static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
         return false;
     return mock_idle_ok;
 }}
-static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *d) {{ (void)d; return true; }}
+static bool mock_rm_idle_ok = true;
+static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *d) {{ (void)d; return mock_rm_idle_ok; }}
 static bool kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 head) {{ (void)d; (void)dpy; (void)head; return true; }}
 static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb) {{ (void)d; (void)dpy; return fb; }}
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{
@@ -3933,7 +3930,6 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 
 {drain_fn}
 {rollback_fn}
 {quiesce_enable_fn}
-{extract_function(source, "static u32 kms_c67d_max_px(")}
 {extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
 {commit_fn}
 
@@ -4176,13 +4172,12 @@ int main(void) {{
         assert(kms_hw_commit_head(&dev, &c) == -EINVAL && link_train_calls == lt_before + how);
         c.sink_epoch--;
         assert(kms_hw_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && !dev.heads[0].hw_detach_pending);
-        u32 max_px = dev.heads[0].hw_max_px;
-        dev.heads[0].hw_max_px = max_px + 1U; /* forces a modeset on the lit head */
+        dev.heads[0].hw_mode.vtotal++; /* forces a modeset on the lit head */
         ko_before = detach_kickoff_calls;
         assert(kms_hw_commit_head(&dev, &c) == -EINVAL && dev.heads[0].hw_active);
         assert(detach_kickoff_calls == ko_before);
         /* A same-depth format flip is no modeset; the head comes back with that format too. */
-        dev.heads[0].hw_max_px = max_px;
+        dev.heads[0].hw_mode.vtotal--;
         c.fb_format++;
         assert(kms_hw_commit_head(&dev, &c) == 0);
         dev.heads[0].hw_active = false;
@@ -4190,6 +4185,33 @@ int main(void) {{
         c.fb_format--;
     }}
     mock_validate_mode_rc = 0;
+
+    /* 7d. At the same mode a framebuffer of another width, wider or narrower, is a flip on the
+     * lit head, not a modeset: no link training, nothing sent to Core. */
+    for (u32 w = 0U; w < 5U; w++) {{
+        static const u32 widths[] = {{ 3840U, 5120U, 3840U, 7680U, 1920U }};
+        c.fb_width = widths[w];
+        if (w == 0U)
+            assert(kms_hw_commit_head(&dev, &c) == 0);
+        lt_before = link_train_calls;
+        ko_before = detach_kickoff_calls;
+        assert(kms_hw_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active);
+        assert(link_train_calls == lt_before && detach_kickoff_calls == ko_before);
+    }}
+    c.fb_width = 0U;
+
+    /* 7e. GET == PUT is not enough: with RM not reporting Core idle, the enable and the disable
+     * both fail and the head stays marked for another detach. */
+    memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+    mock_rm_idle_ok = false;
+    assert(kms_hw_commit_head(&dev, &c) == -EBUSY && !dev.heads[0].hw_active && dev.heads[0].hw_detach_pending);
+    mock_rm_idle_ok = true;
+    assert(kms_hw_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && !dev.heads[0].hw_detach_pending);
+    mock_rm_idle_ok = false;
+    c.enable = 0U;
+    assert(kms_hw_commit_head(&dev, &c) == -EBUSY && dev.heads[0].hw_detach_pending);
+    mock_rm_idle_ok = true;
+    assert(kms_hw_commit_head(&dev, &c) == 0 && !dev.heads[0].hw_detach_pending);
 
     /* 8. Arch Minor: Authorized DPMS ON cancels A's pending power-off while keeping DSC cleanup
      * pending; subsequent reassignment of Head 0 to B (OR cleanup-only disable retry on Head 0)

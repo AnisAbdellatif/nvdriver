@@ -817,7 +817,6 @@ struct nv_rs_kms_head_state {
 	u64  hw_cursor_handle_id;
 	u32  hw_cursor_w;
 	u32  hw_fb_format;
-	u32  hw_max_px;		/* C57D+ Window usage bound last programmed; 0 = none */
 	struct nv_rs_kms_mode_timings hw_mode;
 	struct nv_rs_kms_accepted_mode accepted; /* last one that passed; all zero = none */
 	bool accepted_warned;	/* its later validation failure was logged */
@@ -5310,15 +5309,6 @@ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 	}
 }
 
-/* C57D+ unscaled Window usage bound: nvGetMaxPixelsFetchedPerLine = width + 14 + 8, clamped to the 15-bit field.
- * Earlier classes program a fixed bound, so only C57D+ must re-modeset when this value changes. */
-static u32 kms_c67d_max_px(u32 fb_width, u32 hdisplay)
-{
-	u32 w = fb_width > hdisplay ? fb_width : hdisplay;
-
-	return w > 0x7fffU - 22U ? 0x7fffU : w + 22U;
-}
-
 /* Emits EVO3/EVO4 Core channel per-head DSC methods matching EvoSetDscParamsC5
  * (nvkms-evo3.c:7312-7398) and EvoSetDscParamsC9 (nvkms-evo4.c:1450-1535).
  * Guarded by core_channel_class >= 0xc57d so Volta (C37D) never receives DSC methods.
@@ -5359,9 +5349,6 @@ static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)
 	return hs->hw_dsc_enabled || hs->hw_detach_pending;
 }
 
-/* Submits Core channel head detach (window detach, cursor off, CRC off, DISPLAY_ID0=0,
- * CORE_UPDATE) and waits for Core idle so scanout is confirmed quiesced before touching
- * DP sink DSC / GPU FEC link controls. */
 /* NVC67E disable: null the Window ISO surface and UPDATE before the Core detach (stock 580
  * nvkms-evo3 window disable).  True only once the Window channel drained it; a Window that
  * cannot be queued or does not drain may still read the old surface. */
@@ -5387,6 +5374,9 @@ static bool kms_hw_detach_head_window(struct nv_rs_kms_device *dev, u32 head)
 	return nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]);
 }
 
+/* Submits Core channel head detach (window detach, cursor off, CRC off, DISPLAY_ID0=0,
+ * CORE_UPDATE) and waits for Core idle so scanout is confirmed quiesced before touching
+ * DP sink DSC / GPU FEC link controls. */
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 {
 	u32 head_stride, hbase, win = head;
@@ -6019,7 +6009,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_hdmi_packets_ok = false;
 			hs->hw_hdmi_pkt_tries = 0;
 			hs->hw_scanout_live = false;
-			hs->hw_max_px = 0;
 			memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
 			drain_ok = kms_dp_drain_head_pending_mask(dev, hs, prev_dpy);
 			if (!power_off_ok || !drain_ok)
@@ -6033,8 +6022,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_detach_pending ||
 			hs->hw_dpy_id != commit->dpy_id ||
 			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
-			(dev->caps.core_channel_class >= 0xc57dU &&
-			 hs->hw_max_px != kms_c67d_max_px(commit->fb_width, commit->mode.hdisplay)) ||
 			(nvdisp_fourcc_is_10bpc(commit->fb_format) !=
 			 nvdisp_fourcc_is_10bpc(hs->hw_fb_format));
 	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
@@ -6227,14 +6214,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					win * 0x80U, NVDISP_SCALE_FACTOR_1X_XY);
 		}
 		/* C57D+ unscaled viewport: allow ILUT/TMO LUT and two input taps.
-		 * At unity scale nvGetMaxPixelsFetchedPerLine is width + 14 + 8. */
-		{
-			u32 max_px = kms_c67d_max_px(commit->fb_width, m->hdisplay);
-
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF +
-					win * 0x80U, is_c57d_plus ? (0x10110000U | max_px) : 0x00120000U);
-		}
+		 * At unity scale nvGetMaxPixelsFetchedPerLine is width + 14 + 8.  Stock 580 uses the
+		 * input viewport's width: the Window is clipped to it, so the framebuffer's does not count. */
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF +
+				win * 0x80U, is_c57d_plus ? 0x10110000U | ((m->hdisplay + 22U) & 0x7fffU)
+							  : 0x00120000U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_SOR_SET_CTRL_BASE + sor * 0x20U,
 				((sor_proto & 0xfU) << 8) | (1U << head));
@@ -6384,7 +6369,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_dsc_plan = hs->pending_dsc_plan;
 		hs->hw_mode = commit->mode;
 		hs->hw_fb_format = commit->fb_format;
-		hs->hw_max_px = kms_c67d_max_px(commit->fb_width, commit->mode.hdisplay);
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
 	} else if (cursor_changed) {
@@ -6615,8 +6599,8 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 }
 
 /* Last-resort scanout stop for DRM teardown after commit_head(enable=0) failed:
- * retry the Core-only head detach kms_close_device uses (window detached from the
- * head, cursor/CRC off, CORE_UPDATE, Core idle confirmed). The RM root, channels and
+ * drain the Window, then detach the head from Core (cursor/CRC off, CORE_UPDATE, Core idle
+ * confirmed); a Window that does not drain skips the Core detach. The RM root, channels and
  * DSC state stay for kms_close_device's ordered teardown; nothing is freed here. */
 static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 {
@@ -6645,7 +6629,6 @@ static int kms_quiesce_scanout(struct nv_rs_kms_device *dev)
 		hs->hw_active = false;
 		hs->hw_detach_pending = false;
 		hs->hw_scanout_live = false;
-		hs->hw_max_px = 0U;
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 	return ret;

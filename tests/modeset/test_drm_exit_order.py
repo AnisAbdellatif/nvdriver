@@ -142,7 +142,7 @@ static int locked;
 static void *nv_rs_kms_lock;
 #define mutex_lock(l) ((void)(l), locked++)
 #define mutex_unlock(l) ((void)(l), locked--)
-struct nv_rs_kms_head_state { bool hw_active, hw_detach_pending, hw_scanout_live, hw_dsc_enabled; u32 hw_max_px; };
+struct nv_rs_kms_head_state { bool hw_active, hw_detach_pending, hw_scanout_live, hw_dsc_enabled; };
 struct nv_rs_kms_device { u32 h_client; bool gpu_removed; struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS]; };
 static u32 detach_ok_mask, detach_calls, win_ok_mask = ~0U, win_calls;
 static bool kms_hw_detach_head_window(struct nv_rs_kms_device *d, u32 h) {
@@ -154,14 +154,14 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {
 %s
 int main(void) {
     struct nv_rs_kms_device d = { .h_client = 0x55 };
-    d.heads[0].hw_active = true; d.heads[0].hw_dsc_enabled = true; d.heads[0].hw_max_px = 9;
+    d.heads[0].hw_active = true; d.heads[0].hw_dsc_enabled = true;
     d.heads[1].hw_detach_pending = true;
     d.heads[2].hw_scanout_live = true;
     /* Head 1 detach unconfirmed: -EBUSY, its state kept, others cleared, root untouched. */
     detach_ok_mask = 0x5U;
     assert(kms_quiesce_scanout(&d) == -16);
     assert(detach_calls == 0x7U && win_calls == 0x7U && locked == 0);
-    assert(!d.heads[0].hw_active && d.heads[0].hw_max_px == 0 && d.heads[0].hw_dsc_enabled);
+    assert(!d.heads[0].hw_active && d.heads[0].hw_dsc_enabled);
     assert(d.heads[1].hw_detach_pending);
     assert(!d.heads[2].hw_scanout_live);
     assert(d.h_client == 0x55);
@@ -812,6 +812,48 @@ class KmsCloseOrdering(unittest.TestCase):
         self.assertNotIn("nv_rs_kms_pending_roots", self.src)
 
 
+CORE_IDLE_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef uint8_t u8;
+#define NV_KMS_H_NVDISPLAY 1U
+#define NVC370_CMD_GET_CHANNEL_INFO 0xc3700104U
+#define NVC370_CHANNEL_STATE_IDLE 1U
+struct nv_rs_kms_device { u32 h_client; struct { u32 core_channel_class; } caps; };
+%s
+static u32 queries, sleeps, busy_for, busy_state, status;
+static u32 kms_rm_control(u32 c, u32 o, u32 cmd, void *params, u32 size) {
+    struct nvc370_get_channel_info_params *p = params;
+    (void)c; (void)o;
+    assert(cmd == NVC370_CMD_GET_CHANNEL_INFO && size == sizeof(*p) && p->channel_class == 0xc77dU);
+    p->channel_state = queries++ < busy_for ? busy_state : NVC370_CHANNEL_STATE_IDLE;
+    return status;
+}
+static void usleep_range(u32 a, u32 b) { (void)a; (void)b; sleeps++; }
+%s
+int main(void) {
+    struct nv_rs_kms_device d = { 1U, { 0xc77dU } };
+    static const u32 not_idle[] = { 0U, 2U, 3U, 4U }; /* 3: IDLE with another bit is not IDLE */
+    for (u32 i = 0; i < 4U; i++) {
+        busy_state = not_idle[i];
+        /* Not idle yet: keeps asking, and is idle at the first query that says so. */
+        queries = sleeps = 0; busy_for = 7U;
+        assert(kms_wait_core_idle_gsp(&d) && queries == 8U && sleeps == 7U);
+        /* Never idle: gives up after a bounded wait and does not report idle. */
+        queries = sleeps = 0; busy_for = ~0U;
+        assert(!kms_wait_core_idle_gsp(&d) && queries > 8U && sleeps == queries);
+    }
+    /* A failed query is not idle, whatever the state field holds. */
+    queries = busy_for = 0; status = 0x56U;
+    assert(!kms_wait_core_idle_gsp(&d) && queries == 1U);
+    return 0;
+}
+"""
+
+
 class KmsIdleQueryAndAbi(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -824,6 +866,18 @@ class KmsIdleQueryAndAbi(unittest.TestCase):
         self.assertRegex(idle, r"if \(st != 0\)\s*return false;")
         self.assertNotIn("0x56U", idle)
         self.assertIn("p.channel_state == NVC370_CHANNEL_STATE_IDLE", idle)
+
+    def test_core_is_idle_only_when_rm_says_so(self):
+        import subprocess
+        import tempfile
+
+        idle = func(self.src, "kms_wait_core_idle_gsp")
+        params = re.search(r"struct nvc370_get_channel_info_params \{.*?\n\};", self.src, re.S).group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "idle"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
+                           input=CORE_IDLE_HARNESS % (params, idle), text=True, check=True)
+            subprocess.run([str(probe)], check=True, timeout=10)
 
     def test_hdmi_packet_resends_are_bounded(self):
         self.assertIn("hs->hw_hdmi_pkt_tries < 3U", self.src)
@@ -840,12 +894,6 @@ class KmsIdleQueryAndAbi(unittest.TestCase):
         self.assertEqual(self.src.count("HDMI AVI/GCP"), 2)
 
 class KmsCommitCacheContract(unittest.TestCase):
-    def test_modeset_trigger_follows_the_programmed_bound_not_fb_width(self):
-        c = func(MODESET.read_text(), "kms_hw_commit_head")
-        self.assertNotIn("hw_fb_width", c)
-        self.assertIn("hs->hw_max_px != kms_c67d_max_px(commit->fb_width, commit->mode.hdisplay)", c)
-        self.assertIn("core_channel_class >= 0xc57dU &&", c[:c.index("cursor_changed =")])
-
     def test_unconfirmed_cursor_core_update_invalidates_the_cache(self):
         c = func(MODESET.read_text(), "kms_hw_commit_head")
         fast = c[c.index("} else if (cursor_changed)"):]
