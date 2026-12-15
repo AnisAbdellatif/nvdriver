@@ -231,6 +231,49 @@ class TestVfioGuestHelpers(unittest.TestCase):
             self.assertIn("refusing to unbind 0000:01:00.0", str(ctx.exception))
             self.assertIn("proc", str(ctx.exception))
 
+    def test_fuser_exit_1_is_clean_only_without_any_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dev = Path(td) / "dev"
+            dev.mkdir()
+            node = dev / "nvidia0"
+            node.write_text("")
+
+            def run(rc, out=b"", err=b""):
+                res = subprocess.CompletedProcess(["fuser"], rc, out, err)
+                with mock.patch.object(vfio, "target_gpu_dev_nodes", return_value=[str(node)]), \
+                        mock.patch.object(vfio, "sh", return_value=res):
+                    vfio.check_no_active_gpu_clients("0000:01:00.0", dev_root=dev)
+            run(1)  # psmisc 23.7: no holder = exit 1, no output
+            for err in (b"Specified filename /dev/nvidia0 does not exist.\n", b"Cannot open /proc\n"):
+                with self.assertRaisesRegex(RuntimeError, "complete GPU client visibility"):
+                    run(1, err=err)
+            with self.assertRaisesRegex(RuntimeError, "complete GPU client visibility"):
+                run(1, out=b"nvidia0: 1")
+
+    def test_an_oops_taint_after_the_first_switch_stops_before_the_next_device(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td) / "sys"
+            sysfs.mkdir()
+            RunDirectoryDesignTests._two_gpus(self, sysfs)
+            taint = Path(td) / "tainted"
+            taint.write_text("0\n")
+            record: list = []
+            calls: list = []
+
+            def fake_sh(cmd, *a, **k):
+                calls.append(cmd)
+                taint.write_text("128\n")  # the first device's switch oopsed
+            with mock.patch.object(vfio, "sh", fake_sh):
+                with self.assertRaisesRegex(RuntimeError, r"oops taint.*0000:27:00\.0.*already switched: 0000:26:00\.0") as ctx:
+                    vfio.ensure_all_vfio_bound(["0000:26:00.0", "0000:27:00.0"], sys_root=sysfs, record=record, taint_file=taint)
+            self.assertEqual([r["bdf"] for r in record], ["0000:26:00.0"])
+            self.assertFalse(any("0000:27:00.0" in c for c in calls), ctx.exception)
+            taint.write_text("junk")  # an unreadable taint stops too, before the first device
+            with mock.patch.object(vfio, "sh") as m:
+                with self.assertRaisesRegex(RuntimeError, "cannot read the host taint"):
+                    vfio.ensure_all_vfio_bound(["0000:26:00.0"], sys_root=sysfs, taint_file=taint)
+                m.assert_not_called()
+
     def test_fuser_runs_directly_and_live_run_requires_root(self) -> None:
         with mock.patch.object(vfio.os, "geteuid", return_value=1000):
             why = vfio.root_refusal()
@@ -1709,6 +1752,7 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertIsNotNone(self.calls["lifecycle"][1]["workspace"])      # kept while QEMU may still use it
         self._run(extra_argv=("--force-unbind",))
         self.assertEqual(self.calls["ensure"][1]["force_unbind"], True)
+        self.assertEqual(self.calls["ensure"][1]["taint_file"], self.calls["td"] / "taint")  # the per-device taint check is wired
 
     def test_a_wrong_expected_stock_version_refuses_before_any_lock_or_unbind(self) -> None:
         rc, report, drivers, qemu_ran, steps = self._run(stock_module=True, extra_argv=("--driver", "stock", "--expect-stock-version", "999.0"))

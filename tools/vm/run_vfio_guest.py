@@ -559,8 +559,10 @@ def check_no_active_gpu_clients(
         raise RuntimeError(
             f"refusing to unbind {bdf} from stock nvidia while processes hold GPU nodes:\n{detail}"
         )
-    if res.returncode != clean_rc:
-        detail = (_as_text(res.stdout) + _as_text(res.stderr)).strip()
+    detail = (_as_text(res.stdout) + _as_text(res.stderr)).strip()
+    # psmisc 23.7 (checked): no holder = exit 1 and no output; a missing path = exit 1 and an error on stderr.
+    # Exit 1 with any text is an unknown scan, never "no holders".
+    if res.returncode != clean_rc or detail:
         raise RuntimeError(
             f"cannot guarantee complete GPU client visibility before unbinding {bdf} "
             f"(exit code {res.returncode}): {detail}"
@@ -697,6 +699,7 @@ def ensure_all_vfio_bound(
     flag: Optional["SignalFlag"] = None,
     record: Optional[List[Dict[str, Any]]] = None,
     expect_plans: Optional[List[List[str]]] = None,
+    taint_file: Optional[Path] = None,
 ) -> None:
     """Bind every validated same-slot member to vfio-pci so VFIO group ownership succeeds.
 
@@ -712,6 +715,15 @@ def ensure_all_vfio_bound(
         for dev in bindable:
             if flag is not None:
                 flag.check()
+            if taint_file is not None:  # an earlier switch may have oopsed: no GPU work after that (AGENTS.md section 2)
+                try:
+                    taint = int(taint_file.read_text().strip())
+                except (OSError, ValueError) as exc:
+                    raise RuntimeError(f"cannot read the host taint before touching {dev}: {exc}; no further device was touched") from exc
+                if taint & 128:
+                    done = [f"{r['bdf']} ({r['before']} -> {r['after']})" for r in (record or [])]
+                    raise RuntimeError(f"host kernel has oops taint bit set ({taint}) before touching {dev}; "
+                                       f"no further device was touched; devices already switched: {', '.join(done) or 'none'}")
             drv = bound_driver(dev, sys_root=sys_root)
             entry = {"bdf": dev, "before": drv, "after": drv}
             if record is not None:
@@ -2889,7 +2901,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         if late_taint & 128:
             raise RuntimeError(f"host kernel has oops taint bit set ({late_taint}); nothing was unbound")
         ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, flag=flag,
-                              record=phase["bindings"], expect_plans=plans)
+                              record=phase["bindings"], expect_plans=plans, taint_file=taint_file)
         t0 = time.monotonic()
         log_digest = hashlib.sha256()
         out, rc, timed_out = run_qemu_streaming(
