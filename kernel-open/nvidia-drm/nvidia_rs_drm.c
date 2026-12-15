@@ -4119,12 +4119,14 @@ static void nv_rs_drm_retire_leaked_revokers(struct nv_rs_drm_device *nv_dev)
 		mutex_unlock(&nv_crtc->pending_lock);
 	}
 	/* Unplugged, so nv_rs_atomic_commit() refuses commits and waited out any that had
-	 * entered; the plane locks order the walk after the last swap. */
-	drm_modeset_lock_all(nv_dev->dev);
-	drm_for_each_plane(plane, nv_dev->dev)
+	 * entered; the swap holds each plane's lock, so taking it orders the read after the
+	 * last swap.  A NULL acquire context makes this a plain wait that cannot fail. */
+	drm_for_each_plane(plane, nv_dev->dev) {
+		(void)drm_modeset_lock(&plane->mutex, NULL);
 		if (plane->state)
 			nv_rs_gem_retire_bar1_revoker(plane->state->fb);
-	drm_modeset_unlock_all(nv_dev->dev);
+		drm_modeset_unlock(&plane->mutex);
+	}
 }
 
 static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
@@ -4413,7 +4415,14 @@ static void __exit nv_rs_drm_exit(void)
 		}
 		mutex_unlock(&nv_rs_drm_list_lock);
 		for (i = 0; i < n; i++) {
-			drm_atomic_helper_shutdown(devs[i]);
+			int idx;
+
+			/* A GPU remove that already unplugged it runs its own teardown shutdown;
+			 * inside the section a concurrent drm_dev_unplug() waits for this one. */
+			if (drm_dev_enter(devs[i], &idx)) {
+				drm_atomic_helper_shutdown(devs[i]);
+				drm_dev_exit(idx);
+			}
 			drm_dev_put(devs[i]);
 		}
 	}

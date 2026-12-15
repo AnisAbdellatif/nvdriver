@@ -535,8 +535,8 @@ typedef uint32_t u32;
 static int locked, cancels, schedules, revokes;
 #define mutex_lock(m) (locked++)
 #define mutex_unlock(m) (locked--)
-#define drm_modeset_lock_all(d) (locked++)
-#define drm_modeset_unlock_all(d) (locked--)
+#define drm_modeset_lock(l, c) (locked++, 0)
+#define drm_modeset_unlock(l) (locked--)
 #define cancel_delayed_work_sync(w) (assert(locked == 0), cancels++)
 #define schedule_delayed_work(w, d) (assert(locked == 0 && (d) == 0), schedules++)
 #define list_del_init(l) ((void)0)
@@ -553,7 +553,7 @@ struct nv_rs_drm_fb { struct drm_framebuffer base; struct nv_rs_gem_object *nv_g
     for (pos = container_of((head)->next, __typeof__(*pos), member); &pos->member != (head); \
          pos = container_of(pos->member.next, __typeof__(*pos), member))
 struct drm_plane_state { struct drm_framebuffer *fb; };
-struct drm_plane { struct drm_plane_state *state; };
+struct drm_plane { struct drm_plane_state *state; int mutex; };
 struct drm_device { struct drm_plane planes[3]; };
 #define drm_for_each_plane(p, d) for ((p) = (d)->planes; (p) < (d)->planes + 3; (p)++)
 struct nv_rs_inflight_fb { struct list_head link; struct drm_framebuffer *fb; };
@@ -876,8 +876,14 @@ class DrmTeardownBlocksLateCommits(unittest.TestCase):
         self.assertRegex(shut, r"WRITE_ONCE\(nv_dev->shutdown_task, current\);\s*drm_atomic_helper_shutdown\("
                                r"nv_dev->dev\);\s*WRITE_ONCE\(nv_dev->shutdown_task, NULL\);")
         walk = func(drm, "nv_rs_drm_retire_leaked_revokers")
-        self.assertLess(walk.index("drm_modeset_lock_all("), walk.index("drm_for_each_plane("))
-        self.assertLess(walk.index("drm_for_each_plane("), walk.index("drm_modeset_unlock_all("))
+        self.assertRegex(walk, r"drm_for_each_plane\(plane, nv_dev->dev\) \{\s*\(void\)drm_modeset_lock\("
+                               r"&plane->mutex, NULL\);\s*if \(plane->state\)")
+        self.assertNotIn("drm_modeset_lock_all", walk)
+        # Module exit's pre-unplug shutdown runs inside drm_dev_enter(): an unplugged device is
+        # left to the remover's teardown shutdown instead of failing with -ENODEV (r9-F1).
+        ex = function_body(drm, "nv_rs_drm_exit")
+        self.assertRegex(ex, r"if \(drm_dev_enter\(devs\[i\], &idx\)\) \{\s*drm_atomic_helper_shutdown\("
+                             r"devs\[i\]\);\s*drm_dev_exit\(idx\);")
 
     def test_cancelled_event_sent_now_not_armed(self):
         # CodeRabbit EKBi8: a cancelled flip must not wait for a vblank that may never come.
