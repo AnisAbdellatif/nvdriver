@@ -598,6 +598,7 @@ fn gpu_cacheable_release_frees_only_after_a_completed_l2_flush() {
             pte_kind: 0,
         },
         p2p: 0,
+        device_read_only: false,
         duped: false,
     };
     for (fails, shared, event) in [
