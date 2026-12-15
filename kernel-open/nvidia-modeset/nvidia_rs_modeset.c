@@ -7822,9 +7822,10 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 				dev->conns_valid = true;
 				if (num_conns > 0)
 					memcpy(dev->conns, conns, num_conns * sizeof(*conns));
-			} else if (dev->conns_valid) {
+			} else if (dev->conns_valid && qrc != -ENODEV) {
 				/* Keep previously cached connectors (including a confirmed empty
-				 * result) on transient RM probe failure. */
+				 * result) on transient RM probe failure; a removed GPU is not
+				 * transient and gets no replay of its last state. */
 				num_conns = dev->num_conns;
 				if (num_conns > 0)
 					memcpy(conns, dev->conns, num_conns * sizeof(*conns));

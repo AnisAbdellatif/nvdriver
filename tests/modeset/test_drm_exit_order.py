@@ -499,6 +499,8 @@ class GpuRemovalLeak(unittest.TestCase):
             self.assertLess(helper.index("if (READ_ONCE(dev->gpu_removed))\n\t\treturn -ENODEV;"),
                             helper.index(first_rm), sig)
         self.assertIn("if (READ_ONCE(dev->gpu_removed) || !dev->disp_bar0", fn("static int kms_get_crc32("))
+        # QUERY_DISP replays its connector cache only for a transient failure, not a removed GPU.
+        self.assertIn("} else if (dev->conns_valid && qrc != -ENODEV) {", self.src)
 
     def test_close_of_a_removed_gpu_session_touches_no_hardware(self):
         close = func(self.src, "kms_close_device")
