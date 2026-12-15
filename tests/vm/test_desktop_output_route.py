@@ -226,7 +226,9 @@ int main(void) {
             assert(count_nvidia_display_functions(root) == -1);               /* NVIDIA without a class file */
             snprintf(p, sizeof(p), "%s/0000:03:00.0/class", root);
             { FILE *f = fopen(p, "w"); assert(f); fputs("0x038000", f); fclose(f); }
-            assert(count_nvidia_display_functions(root) == 2);                /* 3D controller counts */
+            assert(count_nvidia_display_functions(root) == 2);                /* display controller (other) counts */
+            { FILE *f = fopen(p, "w"); assert(f); fputs("0x030200", f); fclose(f); }
+            assert(count_nvidia_display_functions(root) == 2);                /* 3D controller (V100, many dGPUs) counts */
             { FILE *f = fopen(p, "w"); assert(f); fputs("junk", f); fclose(f); }
             assert(count_nvidia_display_functions(root) == -1);
             { FILE *f = fopen(p, "w"); assert(f); fputs("0x038000", f); fclose(f); }
