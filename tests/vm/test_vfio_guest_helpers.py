@@ -1451,6 +1451,21 @@ class MainEndToEndTests(unittest.TestCase):
             companions = self.calls["qemu_build"][1]["companions"]
         self.assertEqual(companions, {b0: ["0000:01:00.1"], b1: []})
 
+    def test_the_guest_device_layout_is_recorded_from_the_qemu_arguments(self) -> None:
+        b0, b1 = self.BDFS
+        cmd = vfio.build_qemu_cmd([b0, b1], ram_mb=4096, hole64_gb=64, root=Path("/r"), extra_args=[],
+                                  vmlinuz=Path("/k"), initramfs=Path("/i"), cpu="host", pidfile=Path("/x/q.pid"))
+        dev = vfio.guest_devices(cmd)
+        self.assertTrue(dev[0].startswith("q35"))
+        self.assertTrue(any(f"host={b0}" in d and "bus=sw_dn0" in d for d in dev), dev)
+        self.assertTrue(any(f"host={b1}" in d and "bus=sw_dn1" in d for d in dev), dev)
+        self.assertFalse(any("/x/q.pid" in d or "/k" == d for d in dev))  # run-specific paths are not part of it
+        swapped = vfio.guest_devices(vfio.build_qemu_cmd([b1, b0], ram_mb=4096, hole64_gb=64, root=Path("/r"), extra_args=[],
+                                                         vmlinuz=Path("/k"), initramfs=Path("/i"), cpu="host"))
+        self.assertNotEqual(dev, swapped)  # a different card order is a different layout
+        _, report, _, _, _ = self._run()
+        self.assertIn("guest_devices", report["config"])
+
     def test_qemu_args_pidfile_is_part_of_the_command(self) -> None:
         cmd = vfio.build_qemu_cmd(["0000:01:00.0"], ram_mb=4096, hole64_gb=64, root=Path("/r"), extra_args=[],
                                   vmlinuz=Path("/k"), initramfs=Path("/i"), cpu="host", pidfile=Path("/run/x/qemu.pid"))

@@ -1916,6 +1916,13 @@ def build_qemu_cmd(
     return qemu_cmd
 
 
+def guest_devices(qemu_cmd: Sequence[str]) -> List[str]:
+    """The -machine and -device values of a QEMU command: which host card sits at which slot of which virtual
+    root port or switch port, i.e. what fixes the guest PCI addresses. Recorded in `config` so a comparison can
+    tell that two arms gave the same guest address to the same card."""
+    return [v for a, v in zip(qemu_cmd, qemu_cmd[1:]) if a in ("-machine", "-device")]
+
+
 def run_qemu_streaming(
     cmd: Sequence[str],
     log_out: Path,
@@ -2604,6 +2611,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "cpu_effective": os.environ.get("NV_RS_VM_CPU") or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb),
             "hole64_gb": hole64_gb,
             "pcie_switch": bool(use_pcie_switch(bdfs)),
+            "guest_devices": guest_devices(qemu_cmd),
             "kernel_sha256": file_sha256(str(vmlinuz_path)),
             "tree": tree_identity(),
             "ignored_inputs": ignored_inputs(),
