@@ -11150,6 +11150,25 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
                                     PCI_SLOT(pdev->devfn), pdev);
 }
 
+/* False between node registration and the end of probe, when an open cannot start the GPU yet. */
+bool nv_rs_rmapi_kernel_gpu_attached(u32 gpu_id);
+bool nv_rs_rmapi_kernel_gpu_attached(u32 gpu_id)
+{
+    bool attached = false;
+    int minor;
+
+    if (!nv_rs_rmapi_state)
+        return false;
+    mutex_lock(&nv_rs_rmapi_lock);
+    minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, (gpu_id >> 16) & 0xffffU,
+                                  (u8)((gpu_id >> 8) & 0xffU), (u8)(gpu_id & 0xffU));
+    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live)
+        attached = nv_rs_rmapi_gpu_nodes[minor].owner != NULL;
+    mutex_unlock(&nv_rs_rmapi_lock);
+    return attached;
+}
+EXPORT_SYMBOL(nv_rs_rmapi_kernel_gpu_attached);
+
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, u64 *attachment);
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, u64 *attachment)
 {

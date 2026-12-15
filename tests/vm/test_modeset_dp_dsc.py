@@ -1897,7 +1897,7 @@ CLOSE_CHANNEL_FIELDS = r"""
     void __iomem *disp_bar0, *disp_fe;
     struct nv_rs_modeset_dma_buf core_pb, notify_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
-    bool rm_disp_ready, core_ch_ready;
+    bool rm_disp_ready, core_ch_ready, gpu_left;
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
 """
 
@@ -1921,13 +1921,15 @@ def close_dependencies(source):
 #define usleep_range(lo, hi) ((void)(lo), (void)(hi))
 #define pr_warn_ratelimited pr_info
 static void pr_info(const char *fmt, ...) { (void)fmt; }
-static u32 readl(const void *p) { return *(const u32 *)p; }
+static u32 mmio_reads;
+static u32 readl(const void *p) { mmio_reads++; return *(const u32 *)p; }
 static u32 released_client;
 static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
     assert(gpu == 0x10U);
     released_client = client;
 }
 """ + "\n".join((
+        extract_function(source, "static u32 kms_rm_free_client("),
         extract_function(source, "static void kms_dma_release("),
         extract_function(source, "static void kms_retained_session_release("),
         extract_function(source, "static void kms_retire_retained_sessions("),
@@ -3022,7 +3024,10 @@ int main(void) {{
         adopt_fn = extract_function(source, "static void kms_dp_adopt_retained_cleanups_locked(")
         cancel_pwr_fn = extract_function(source, "static void kms_dp_cancel_pending_power_off_locked(")
         has_closing_fn = extract_function(source, "static bool kms_has_closing_device(")
-        open_fn = extract_function(source, "static int kms_open_device(")
+        open_fn = "\n".join(extract_function(source, name) for name in (
+            "static void kms_abandon_open_client(", "static int kms_open_device_as(",
+            "static int kms_open_device(", "static int kms_open_unbound_device(",
+            "static struct nv_rs_kms_device *kms_dev_get("))
         close_fn = extract_function(source, "static void kms_close_device(")
         set_dpy_attr_fn = extract_function(source, "static long nv_rs_modeset_set_dpy_attribute(")
         harness = f"""
@@ -3166,6 +3171,7 @@ static spinlock_t nv_rs_kms_closing_lock = PTHREAD_MUTEX_INITIALIZER;
 static LIST_HEAD(nv_rs_kms_devices);
 static LIST_HEAD(nv_rs_kms_closing_devices);
 static LIST_HEAD(nv_rs_retained_session_list);
+static inline bool list_empty(const struct list_head *l) {{ return l->next == l; }}
 static LIST_HEAD(nv_rs_kms_retiring_sessions);
 static wq_t nv_rs_kms_close_wq = {{ PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER }};
 static atomic_uint_fast64_t nv_rs_retire_seq_gen = 0;
@@ -3184,9 +3190,15 @@ static int live_maps;
 static void *ioremap(u64 a, unsigned long s) {{ (void)a; (void)s; live_maps++; return calloc(1, 16); }}
 static void iounmap(void *p) {{ live_maps--; free(p); }}
 static bool mock_display_present;
-static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{ (void)g; memset(c, 0, sizeof(*c)); c->max_heads = 2; c->display_present = mock_display_present; c->bar0_phys = 0x1000; c->bar0_size = 0x1000000; return 0; }}
-static int mock_gpu_open_rc, gpu_opens;
-static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; gpu_opens += mock_gpu_open_rc == 0; return mock_gpu_open_rc; }}
+static bool mock_fuse_read_by_open;     /* display_present turns false with the first GPU open */
+static int mock_caps_rc, caps_queries;
+static int mock_gpu_open_rc, gpu_opens, gpu_open_calls;
+static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{ (void)g; caps_queries++; if (mock_caps_rc) return mock_caps_rc; memset(c, 0, sizeof(*c)); c->max_heads = 2; c->display_present = mock_display_present && !(mock_fuse_read_by_open && gpu_open_calls); c->bar0_phys = 0x1000; c->bar0_size = 0x1000000; return 0; }}
+static bool mock_attached = true;
+static bool nv_rs_rmapi_kernel_gpu_attached(u32 g) {{ (void)g; return mock_attached; }}
+static u32 refused_gpu, refused_opens;
+static void nv_rs_modeset_open_refused_log(u32 g, u32 n) {{ refused_gpu = g; refused_opens = n; }}
+static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; gpu_open_calls++; gpu_opens += mock_gpu_open_rc == 0; return mock_gpu_open_rc; }}
 static void nv_rs_modeset_close_gpu(u32 g, void *p) {{ (void)g; (void)p; gpu_opens--; }}
 static bool mock_init_rm_ok = true;
 static bool mock_init_rm_half;
@@ -3235,6 +3247,7 @@ static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_km
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return true; }}
 static u32 mock_free_client_st = 0U;
 static u32 mock_pause_free_client = 0U;
+static u32 kms_rm_frees;
 static bool entered_retire_free = false;
 static bool allow_retire_free_finish = false;
 static pthread_mutex_t sync_m = PTHREAD_MUTEX_INITIALIZER;
@@ -3242,6 +3255,7 @@ static pthread_cond_t sync_c = PTHREAD_COND_INITIALIZER;
 
 static u32 kms_rm_free_status(u32 r, u32 p, u32 o) {{
     (void)r; (void)p;
+    kms_rm_frees++;
     if (mock_pause_free_client != 0U && o == mock_pause_free_client) {{
         pthread_mutex_lock(&sync_m);
         entered_retire_free = true;
@@ -3394,16 +3408,69 @@ int main(void) {{
     mock_init_rm_ok = true;
     mock_init_rm_half = true;                       /* a client without its device objects */
     assert(kms_open_device(0x10U, &unopened_dev) == -EIO && unopened_dev == NULL);
+    assert(list_empty(&nv_rs_retained_session_list));
+    kms_rm_frees = 0U;
+    mock_free_client_st = 0xffffU;                  /* RM does not free that client either */
+    assert(kms_open_device(0x10U, &unopened_dev) == -EIO && !list_empty(&nv_rs_retained_session_list));
+    assert(kms_rm_frees == 1U);
+    mock_free_client_st = 0x65U;                    /* the client free times out: retried */
+    kms_rm_frees = 0U;
+    mock_init_rm_ok = true;
+    assert(kms_open_device(0x10U, &unopened_dev) == -EIO && kms_rm_frees == 1U + 40U);
+    mock_free_client_st = 0U;                       /* the next open retires what was left */
+    assert(kms_open_device(0x10U, &unopened_dev) == -EIO && list_empty(&nv_rs_retained_session_list));
+    /* The GPU has no owner yet, as in the DRM probe callback of a hot bind: it did not start, so the
+     * missing session is expected and the device is published. A failed open still is a failure. */
+    mock_attached = false;
+    mock_gpu_open_rc = -EIO;
+    assert(kms_open_device(0x10U, &unopened_dev) == -EIO && unopened_dev == NULL);
+    mock_gpu_open_rc = 0;
+    assert(kms_open_device(0x10U, &unopened_dev) == 0 && unopened_dev->rm_open);
+    kms_close_device(unopened_dev);
+    unopened_dev = NULL;
+    mock_attached = true;
+    /* Only the GPU open reads the display fuse: a GPU without a display opens without a session. */
+    mock_fuse_read_by_open = true;
+    gpu_open_calls = 0;
+    assert(kms_open_device(0x10U, &unopened_dev) == 0 && !unopened_dev->caps.display_present);
+    kms_close_device(unopened_dev);
+    unopened_dev = NULL;
+    mock_fuse_read_by_open = false;
     mock_init_rm_half = false;
+    /* A GPU removed after it was enumerated gets no device; a PCI device nvidia_rs is not bound to
+     * gets one without RM, on request only. */
+    mock_caps_rc = -ENODEV;
+    assert(kms_open_device(0x10U, &unopened_dev) == -ENODEV && unopened_dev == NULL);
+    assert(kms_open_unbound_device(0x10U, &unopened_dev) == 0 && !unopened_dev->rm_open &&
+           unopened_dev->caps.display_present);
+    kms_close_device(unopened_dev);
+    unopened_dev = NULL;
+    mock_caps_rc = 0;
     mock_display_present = false;
     assert(gpu_opens == opens_before && live_maps == maps_before);
     /* A device of a removed GPU is not handed to the GPU bound next at the same address. */
     struct nv_rs_kms_device *gone_dev = NULL, *next_dev = NULL;
     assert(kms_open_device(0x40U, &gone_dev) == 0);
-    kms_mark_gpu_gone(0x40U);
-    assert(kms_open_device(0x40U, &next_dev) == -EBUSY && next_dev == NULL && gone_dev->refcount == 1U);
+    assert(kms_dev_get(gone_dev) == gone_dev);
+    kms_mark_gpu_gone(0x40U, false);
+    assert(kms_open_device(0x40U, &next_dev) == -EBUSY && next_dev == NULL && gone_dev->refcount == 2U);
+    assert(refused_gpu == 0x40U && refused_opens == 2U);
     kms_close_device(gone_dev);
-    assert(kms_open_device(0x40U, &next_dev) == 0 && next_dev != NULL);
+    /* Once the removal callbacks are done its registers may be another driver's: the close touches
+     * none (a write or a push-buffer detach aborts) and hands no sink state to the next GPU. */
+    kms_mark_gpu_gone(0x40U, true);
+    assert(kms_dev_get(gone_dev) == NULL);
+    gone_dev->disp_bar0 = ioremap(0, 0);
+    gone_dev->disp_fe = ioremap(0, 0);
+    gone_dev->rm_disp_ready = gone_dev->hw_channels_ready = gone_dev->core_ch_ready = true;
+    gone_dev->win_ready[0] = gone_dev->heads[0].hw_dsc_enabled = true;
+    gone_dev->heads[0].hw_dpy_id = gone_dev->dsc_teardown_sink_mask = 0x800U;
+    gone_dev->dsc_pending_power_off_mask = 0x800U;
+    mmio_reads = 0U;
+    kms_close_device(gone_dev);
+    assert(mmio_reads == 0U && live_maps == maps_before);
+    assert(kms_open_device(0x40U, &next_dev) == 0 && next_dev != NULL && !next_dev->gpu_gone);
+    assert(next_dev->dsc_teardown_sink_mask == 0U && next_dev->dsc_pending_power_off_mask == 0U);
     kms_close_device(next_dev);
     struct nv_rs_kms_device *healthy_dev = NULL;
     assert(kms_open_device(0x10U, &healthy_dev) == 0 && healthy_dev != NULL && healthy_dev->h_client != 0U);

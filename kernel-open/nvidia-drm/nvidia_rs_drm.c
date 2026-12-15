@@ -4235,7 +4235,8 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	INIT_LIST_HEAD(&nv_dev->link);
 
 	nv_dev->gpu_id = gpu_id;
-	ret = nv_kms.open_device(gpu_id, &nv_dev->kms_dev);
+	ret = (fallback_pdev ? nv_kms.open_unbound_device : nv_kms.open_device)(gpu_id,
+										&nv_dev->kms_dev);
 	if (ret)
 		goto err_free;
 	ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);

@@ -18,6 +18,7 @@ NAMES = [
     "static void nv_rs_rmapi_pm_adopt_kernel_opens(struct nv_rs_rmapi_gpu_node *node)\n{",
     "int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)\n{",
     "static u64 nv_rs_rmapi_attachment(int minor)\n{",
+    "bool nv_rs_rmapi_kernel_gpu_attached(u32 gpu_id)\n{",
     "int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, u64 *attachment)\n{",
     "void nv_rs_rmapi_kernel_close_gpu(u64 attachment)\n{",
     "static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file *file)\n{",
@@ -222,12 +223,14 @@ static void run(u32 mode)
     u64 at = 0;
 
     *node = (struct nv_rs_rmapi_gpu_node){ .live = true, .pdev = &gpu };
+    assert(!nv_rs_rmapi_kernel_gpu_attached(0x100));
     assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &at));    /* stays open over the attach */
     assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &at));    /* closed before the attach */
     nv_rs_rmapi_kernel_close_gpu(at);
     assert(gpu.dev.usage == 0);
     assert(!nv_rs_rmapi_node_gpu_runtime(&gpu, &owner));
     assert(gpu.dev.usage == held);                  /* RTD3 on: the early open now holds D0 */
+    assert(nv_rs_rmapi_kernel_gpu_attached(0x100));
     assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &at));
     assert(gpu.dev.usage == 2 * held);
     nv_rs_rmapi_kernel_close_gpu(at);
@@ -259,6 +262,16 @@ static void run(u32 mode)
     nv_rs_rmapi_kernel_close_gpu(at);
     assert(gpu.dev.usage == 0 && gpu.dev.refs == 0 && pci.refs == 0);
     assert(node->pm_refs == 0 && node->runtime_start_users == 0);
+
+    /* an open taken before the attach and still held at removal is released there, and only there */
+    *node = (struct nv_rs_rmapi_gpu_node){ .live = true, .pdev = &gpu, .dev = &gpu.dev };
+    removal_releases_file = 0;
+    assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &at));
+    assert(!nv_rs_rmapi_node_gpu_runtime(&gpu, &owner) && gpu.dev.usage == held);
+    nv_rs_rmapi_node_gpu_remove_dev(0, 1, 0, &gpu);
+    assert(gpu.dev.usage == 0 && !nv_rs_rmapi_kernel_gpu_attached(0x100));
+    nv_rs_rmapi_kernel_close_gpu(at);
+    assert(gpu.dev.usage == 0 && node->pm_refs == 0);
 }
 
 int main(void) { run(0); run(1); run(2); for (u32 m = 0; m < 3; m++) { rebind(m, 0); rebind(m, 1); } return 0; }
