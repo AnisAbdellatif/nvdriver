@@ -3521,8 +3521,10 @@ static bool nv_rs_head_is_off(int disable_rc)
 	return disable_rc == 0 || disable_rc == -EINPROGRESS;
 }
 
-/* Everything that can fail comes before the forced disable, so a refusal never leaves the
- * head dark. The caller unreserves `spare` on failure too. */
+/* Allocation and mode validation come before the forced disable, so failing them leaves the head
+ * on. Two later failures can leave it dark until the next flip retries: a disable that times out
+ * after queuing the detach, and link training when the head is lit again. Neither can be tested
+ * before the disable. The caller unreserves `spare` on failure too. */
 static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
 					 const struct nv_rs_kms_head_commit *next,
 					 struct drm_framebuffer *primary,

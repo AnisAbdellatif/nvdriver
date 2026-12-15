@@ -1278,6 +1278,13 @@ int main(int argc, char **argv)
                     nv_rs_crtc_complete_event(&c.base, &ev); /* a late tail cannot arm again */
                     assert(armed == 0 && sent == 2 && c.pending_lock == 0 && dev.event_lock == 0);
                 }
+        reset(true, 0); /* a CRTC with no fb has nothing to quiesce, but still an event to send */
+        ps.fb = cs.fb = NULL; cs.visible = false;
+        nv_rs_crtc_atomic_enable(&c.base, &state);
+        nv_rs_crtc_atomic_flush(&c.base, &state);
+        assert(armed == 1 && !c.active_primary_fb && !c.active_cursor_fb);
+        dev.unplugged = true;
+        assert(nv_rs_drm_quiesce_crtcs(&nd) && armed == 0 && sent == 1 && vblank_offs == 1 && offs == 0);
         break;
     }
     default:
