@@ -5,6 +5,14 @@ disassembly (objdump; the REA bridge did not start in this session), `[S]` the 5
 (compiled into the stock module), `[N]` open-gpu-kernel-modules 580.95.05, used only to name things. Nothing here was
 observed on hardware. `nvp` is the RM private state; offsets are into it.
 
+## Scope: only a GPU that was never opened suspends
+The first open starts the runtime worker (`runtime_engines=1`, the default), which parks inside `GpuLease::with_open_power`
+(`adapter_start.rs`, `gpu.rs`) and so holds a runtime-PM usage reference and a lease until remove, system suspend or
+shutdown. From then on the GPU stays in D0, with or without clients. Stock 580 drops its reference on the last close
+and powers the GPU down again. Everything below, and every test of it, concerns a GPU before its first open, unless it
+says otherwise. Suspending after use needs: the reference dropped while the worker is parked, GSP-RM unloaded and
+booted again around each suspend (which also zeroes the client heap again), and validation on hardware.
+
 ## Default mode (`rm_init_dynamic_power_management`, 0xd74380) `[A]`: matches
 
 - regkey 3 (default): chip = `(pmc_boot_42 >> 20) & 0x3ff`; above 0x171 and (`nv_is_chassis_notebook` or
@@ -47,9 +55,8 @@ the VRAM copy exists. With no VRAM in use the GPU suspends.
   (`$0xbebc200` ns at d73876) before idle is indicated.
 - The 500 ms autosuspend in `nv.c` is in `nv_pci_tegra_pm_init`, Tegra only `[S]`.
 
-This driver uses a 1000 ms autosuspend delay after the last close. It is a debounce, not a stock value: a suspend here
-stops the whole runtime, and a tool that opens and closes the device each second would otherwise restart it each time.
-The effect is at most one more second in D0. A refused suspend (busy lock, VRAM in use, lease held) is retried on the
+This driver uses a 1000 ms autosuspend delay, counted from probe or from the last refused suspend or failed open. It is
+a debounce, not a stock value. The effect is at most one more second in D0. A refused suspend (busy lock, VRAM in use, lease held) is retried on the
 same delay, where stock re-checks every 5 s.
 
 ## Fine and coarse

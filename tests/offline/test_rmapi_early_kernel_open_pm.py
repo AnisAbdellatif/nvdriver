@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The modeset probe can open a GPU in the kernel before PCI probe attaches the owner. Such an open must hold an RTD3
-usage reference from owner attach until close. Compiles the real open/attach/close functions from rmapi_node.c."""
+usage reference from owner attach until close. Compiles the real open/attach/close functions from rmapi_node.c.
+State exercised: the open's own usage reference only; the runtime worker, which keeps an opened GPU in D0, is stubbed."""
 
 from pathlib import Path
 import re

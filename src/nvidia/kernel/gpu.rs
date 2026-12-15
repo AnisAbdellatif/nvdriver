@@ -2932,6 +2932,7 @@ mod pm_tests {
         assert!(!pm.is_runtime_suspended());
     }
 
+    /// State exercised: a GPU that was never opened (one lease, runtime worker not started).
     #[test]
     fn rtd3_init_status_and_threshold_policy() {
         let pm = PmState::new();
