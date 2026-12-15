@@ -585,7 +585,7 @@ class VfioParityDiffTests(unittest.TestCase):
                             if answer:
                                 rep.write_text(json.dumps({"run_id": self.run_id, **answer}))
                             self.returncode = 130
-                        return "", ""
+                        return "", "runner stderr: boom"
 
                     def poll(self):
                         return self.returncode
@@ -594,8 +594,7 @@ class VfioParityDiffTests(unittest.TestCase):
                         calls.append(("sig", n))
 
                     def kill(self):
-                        calls.append(("kill",))
-                        self.returncode = -9
+                        calls.append(("kill",))  # the parent must never call this
                 return Child
             ph: dict[str, bool] = {}
             for name, answer, stuck, exc_type, needle in (
@@ -603,7 +602,12 @@ class VfioParityDiffTests(unittest.TestCase):
                 ("runner says errored with a PID", {"state": "errored", "error": "QEMU may still be running, PID 99"}, False,
                  RuntimeError, "PID 99"),
                 ("runner wrote nothing", None, False, RuntimeError, "no report"),
-                ("runner KILLed by the parent", None, True, rvg.QemuStillRunning, "KILLed"),
+                ("runner still alive after the wait", None, True, rvg.QemuStillRunning,
+                 "runner PID 7 is still running and holds the GPU lock"),
+                ("runner died with only a started report (F6)", {"state": "started", "qemu_pid": 555}, False,
+                 RuntimeError, "its QEMU may still be running (QEMU PID 555)"),
+                ("runner message and stderr are carried over (F8)", {"state": "errored", "error": "bind failed"}, False,
+                 RuntimeError, "bind failed"),
             ):
                 with self.subTest(name):
                     calls.clear()
@@ -614,7 +618,11 @@ class VfioParityDiffTests(unittest.TestCase):
                         with self.assertRaises(exc_type) as cm:
                             vdiff.run_vfio_arm("rust", ["0000:01:00.0"], "true", flag=flag, phase=ph, **args)
                     self.assertEqual(calls[0], ("sig", sg.SIGINT))
-                    self.assertEqual(("kill",) in calls, stuck)
+                    self.assertNotIn(("kill",), calls)  # no parent KILL, ever
+                    self.assertEqual(calls.count(("sig", sg.SIGINT)), 1)
+                    self.assertEqual(len(calls), 1)  # and no second signal after a spent stop wait
+                    if not stuck:
+                        self.assertIn("boom", str(cm.exception) if exc_type is RuntimeError else "boom")
                     self.assertTrue(ph["guest"])
                     self.assertIn(needle, str(cm.exception))
             # a signal already recorded before the runner exists: no runner is started at all

@@ -520,26 +520,35 @@ def _read_report(path: Path, run_id: str | None) -> dict[str, Any] | None:
     return rep
 
 
-def _stop_runner(proc: subprocess.Popen[str], signum: int) -> None:
-    """Forward `signum`, wait the runner's worst-case stop time, then KILL. Raises QemuStillRunning
-    when the runner had to be KILLed (QEMU may outlive it) or cannot be reaped."""
+def _stop_runner(proc: subprocess.Popen[str], signum: int) -> tuple[str, str]:
+    """Forward `signum` and wait the runner's worst-case stop time. The parent never KILLs the runner: it
+    holds the GPU lock and owns QEMU, so a runner that is still alive keeps both. Returns its (stdout,
+    stderr); raises QemuStillRunning naming the runner PID when it is still alive."""
     rvg = _rvg()
     try:
         proc.send_signal(signum)
     except OSError:
         pass
     try:
-        proc.communicate(timeout=rvg.RUNNER_STOP_MAX_S)
-        return
+        return proc.communicate(timeout=rvg.RUNNER_STOP_MAX_S)
     except subprocess.TimeoutExpired:
-        pass
-    proc.kill()
-    try:
-        proc.communicate(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
-    raise rvg.QemuStillRunning(
-        proc.pid, f"runner KILLed by the parent after {rvg.RUNNER_STOP_MAX_S:.0f}s; QEMU may still be running (runner PID {proc.pid})")
+        raise rvg.QemuStillRunning(
+            proc.pid, f"runner PID {proc.pid} is still running and holds the GPU lock") from None
+
+
+def _runner_gone_message(driver: str, proc: subprocess.Popen[str], runner: Any, err_text: str) -> str:
+    """Why an exited runner left no final report; a `started` report left last means its QEMU may live."""
+    state = runner.get("state") if isinstance(runner, dict) else None
+    text = f"{driver} runner exited (rc={proc.returncode}) with report state {state!r}" + (
+        "" if isinstance(runner, dict) else " (no report for this run)")
+    if isinstance(runner, dict):
+        if runner.get("error"):
+            text += f": {runner['error']}"
+        if state == "started":
+            pid = runner.get("qemu_pid")
+            text += "; its QEMU may still be running" + (f" (QEMU PID {pid})" if pid else "")
+    tail = (err_text or "").strip()
+    return text + (f"\nrunner stderr: {tail}" if tail else "")
 
 
 def run_vfio_arm(
@@ -596,10 +605,11 @@ def run_vfio_arm(
     run_id = uuid.uuid4().hex
     cmd += ["--run-id", run_id]
     # Own session: a terminal Ctrl-C then reaches only this parent, which forwards the first signal and
-    # gives the runner its full stop time (it stops QEMU and publishes its own state) before any KILL.
+    # gives the runner its full stop time (it stops QEMU and publishes its own state); it never KILLs the runner.
     # The flag is read right before Popen and once per 0.25 s wait pass; the stop path never reads it.
     rvg = _rvg()
     proc: subprocess.Popen[str] | None = None
+    stopped = False  # the stop wait is spent once; a runner that outlived it is reported, not re-signalled
     try:
         if flag is not None:
             flag.check()
@@ -617,23 +627,23 @@ def run_vfio_arm(
     except rvg.Interrupted as exc:
         if proc is None:
             raise
-        _stop_runner(proc, exc.signum)
+        stopped = True
+        _out, err_text = _stop_runner(proc, exc.signum)
         runner = _read_report(report_out, run_id)
         if isinstance(runner, dict) and runner.get("state") == "interrupted":
             raise
-        raise RuntimeError(
-            f"{driver} runner answered the interrupt with state {runner.get('state') if isinstance(runner, dict) else None!r}: "
-            f"{(runner or {}).get('error') if isinstance(runner, dict) else 'no report for this run'}") from None
+        raise RuntimeError(_runner_gone_message(driver, proc, runner, err_text)) from None
     finally:
-        if proc is not None and proc.poll() is None:  # any other way out: never leave the runner behind
+        if proc is not None and not stopped and proc.poll() is None:  # any other way out: ask the runner to stop, never KILL it
             _stop_runner(proc, signal.SIGTERM)
     report = _read_report(report_out, None)
     if not isinstance(report, dict) or report.get("run_id") != run_id or report.get("state") not in _rvg().FINAL_STATES:
-        why = report.get("error") if isinstance(report, dict) and report.get("run_id") == run_id else None
-        raise RuntimeError(
-            f"run_vfio_guest.py ({driver}) produced no final report for run {run_id} (rc={proc.returncode}"
-            f"{', ' + why if why else ''}):\n{out_text}\n{err_text}"
-        )
+        mine = report if isinstance(report, dict) and report.get("run_id") == run_id else None
+        if mine is None:
+            raise RuntimeError(
+                f"run_vfio_guest.py ({driver}) produced no final report for run {run_id} "
+                f"(rc={proc.returncode}):\n{out_text}\n{err_text}")
+        raise RuntimeError(_runner_gone_message(driver, proc, mine, err_text))
     log_bytes = log_out.read_bytes() if log_out.is_file() else b""
     try:
         check_report_binding(report, log_bytes, driver, allow_stock_version)
