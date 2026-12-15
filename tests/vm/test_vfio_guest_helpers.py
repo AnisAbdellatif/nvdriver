@@ -264,10 +264,12 @@ class TestVfioGuestHelpers(unittest.TestCase):
                 calls.append(cmd)
                 taint.write_text("128\n")  # the first device's switch oopsed
             with mock.patch.object(vfio, "sh", fake_sh):
-                with self.assertRaisesRegex(RuntimeError, r"oops taint.*0000:27:00\.0.*already switched: 0000:26:00\.0") as ctx:
+                with self.assertRaisesRegex(RuntimeError, r"oops taint.*already switched: 0000:26:00\.0") as ctx:
                     vfio.ensure_all_vfio_bound(["0000:26:00.0", "0000:27:00.0"], sys_root=sysfs, record=record, taint_file=taint)
             self.assertEqual([r["bdf"] for r in record], ["0000:26:00.0"])
             self.assertFalse(any("0000:27:00.0" in c for c in calls), ctx.exception)
+            # the oops came from the very first write: not even the next step of that device (driver_override, bind) ran
+            self.assertEqual(len(calls), 1, calls)
             taint.write_text("junk")  # an unreadable taint stops too, before the first device
             with mock.patch.object(vfio, "sh") as m:
                 with self.assertRaisesRegex(RuntimeError, "cannot read the host taint"):
@@ -1278,6 +1280,23 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                     )
                 mock_sh.assert_not_called()
 
+    def test_pass_audio_for_an_audio_function_already_in_the_gpu_group_binds_it_once(self) -> None:
+        gpu, aud = "0000:2b:00.0", "0000:2b:00.1"
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(sysfs, gpu, "0x10de", "0x030000", iommu_members=[gpu, aud])
+            self._mkdev(sysfs, aud, "0x10de", "0x040300", iommu_members=[gpu, aud])
+            (sysfs / "bus/pci/drivers/vfio-pci").mkdir(parents=True)
+            plans = vfio.validate_vfio_targets([gpu], sys_root=sysfs, audio_bdfs={gpu: aud})
+            self.assertEqual(plans, [[gpu, aud]])  # one entry, not appended a second time
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                vfio.ensure_all_vfio_bound([gpu], sys_root=sysfs, audio_bdfs={gpu: aud}, expect_plans=plans)
+            binds = [c.args[0] for c in mock_sh.call_args_list if c.args[0].endswith("/vfio-pci/bind")]
+            self.assertEqual(sorted(b.split()[1] for b in binds), [gpu, aud])  # each function bound exactly once
+            cmd = vfio.build_qemu_cmd([gpu], ram_mb=4096, hole64_gb=64, root=Path("/repo"), extra_args=[],
+                                      vmlinuz=Path("/k"), initramfs=Path("/i"), companions={gpu: [m for m in plans[0] if m != gpu]})
+            self.assertEqual(sum(f"host={aud}" in x for x in cmd), 1)  # and attached once
+
     def test_accepts_nvidia_vga_and_3d_controller_with_nvidia_audio_sibling(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sysfs = Path(td)
@@ -1947,6 +1966,17 @@ class MainEndToEndTests(unittest.TestCase):
                 return real(p, *a, **k)
             with mock.patch.object(vfio.os, "lstat", deny):
                 self.assertEqual(vfio.host_userspace_digests([lit]), {lit: None})
+
+    def test_a_symlink_to_an_executable_outside_the_tree_changes_the_digest_with_the_exec_bit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root, out = Path(td) / "tree", Path(td) / "tool"
+            root.mkdir()
+            out.write_text("#!/bin/sh\n")
+            out.chmod(0o755)
+            (root / "run").symlink_to(out)
+            before = vfio._hash_files(root, ["run"])
+            out.chmod(0o644)  # the target is no longer executable: the input is not the same
+            self.assertNotEqual(before, vfio._hash_files(root, ["run"]))
 
     def test_a_failed_symlink_target_lookup_is_unknown_not_dangling(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2931,14 +2961,55 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 if "unbind" in cmd:
                     (dev / "driver").unlink()
                     return subprocess.CompletedProcess(cmd, 0, "", "")
-                raise subprocess.CalledProcessError(1, cmd)  # modprobe fails after the unbind
+                raise subprocess.CalledProcessError(1, cmd)  # the driver_override write fails after the unbind
 
+            (sysfs / "bus/pci/drivers/vfio-pci").mkdir()
             rec: list = []
             with mock.patch.object(vfio, "sh", fake_sh), mock.patch.object(
                     vfio, "validate_vfio_targets", lambda *a, **k: [[bdf]]):
                 with self.assertRaises(subprocess.CalledProcessError):
                     vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, record=rec)
             self.assertEqual(rec, [{"bdf": bdf, "before": "nouveau", "after": None}])
+
+    def test_a_failing_modprobe_leaves_every_card_on_its_host_driver(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            bdf = "0000:01:00.0"
+            dev = sysfs / "bus/pci/devices" / bdf
+            dev.mkdir(parents=True)
+            drv = sysfs / "bus/pci/drivers/nouveau"
+            drv.mkdir(parents=True)
+            (dev / "driver").symlink_to(drv)
+            calls: list = []
+
+            def fake_sh(cmd, **_k):
+                calls.append(cmd)
+                raise subprocess.CalledProcessError(1, cmd)
+            rec: list = []
+            with mock.patch.object(vfio, "sh", fake_sh), mock.patch.object(vfio, "validate_vfio_targets", lambda *a, **k: [[bdf]]):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, record=rec)
+            self.assertEqual((calls, rec), (["modprobe vfio-pci"], []))  # nothing was unbound or recorded as switched
+            self.assertEqual(os.readlink(dev / "driver"), str(drv))
+
+    def test_an_unbind_that_oopses_stops_before_the_driver_override_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td) / "sys"
+            sysfs.mkdir()
+            RunDirectoryDesignTests._two_gpus(self, sysfs)
+            (sysfs / "bus/pci/drivers/vfio-pci").mkdir(parents=True, exist_ok=True)
+            taint = Path(td) / "tainted"
+            taint.write_text("0\n")
+            calls: list = []
+
+            def fake_sh(cmd, *a, **k):
+                calls.append(cmd)
+                if "unbind" in cmd:
+                    taint.write_text("128\n")
+            with mock.patch.object(vfio, "sh", fake_sh):
+                with self.assertRaisesRegex(RuntimeError, "oops taint.*driver_override"):
+                    vfio.ensure_all_vfio_bound(["0000:26:00.0"], sys_root=sysfs, taint_file=taint)
+            self.assertEqual(len(calls), 1, calls)  # the unbind only
 
     def test_timeout_after_serial_eof_still_gives_qemu_the_term_grace(self) -> None:
         with tempfile.TemporaryDirectory() as td:
