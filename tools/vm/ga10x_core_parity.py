@@ -1373,6 +1373,9 @@ def child_main(args):
             opened_mem = True
             c.lib.cuIpcOpenEventHandle.argtypes = [ctypes.POINTER(ctypes.c_void_p), IpcHandle]
             c.call("cuIpcOpenEventHandle", ctypes.byref(ev), eh)
+            # the wait only proves ordering if the event is still pending when we get here
+            if c.raw("cuEventQuery", ev) == 0:
+                raise RuntimeError("child: INCONCLUSIVE, imported event already complete before the wait (child start outlasted IPC_SPIN_CYCLES); raise it")
             c.call("cuEventSynchronize", ev)  # must order this process after the parent's queued increments
             want = [i * 7 + 3 + IPC_PRE_INCS for i in range(n)]
             if list(struct.unpack(f"<{n}I", g.d2h(p, n * 4))) != want:
