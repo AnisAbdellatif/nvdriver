@@ -1346,7 +1346,8 @@ class MainEndToEndTests(unittest.TestCase):
         def fake_initramfs(guest_cmd, extra, driver, work, initramfs_path, vmlinuz_path, *a, rust_ko=None, **k):
             vmlinuz_path.write_bytes(b"K")
             initramfs_path.write_bytes(b"I")
-            assert driver != "rust" or (rust_ko is not None and rust_ko.read_bytes() == b"KO")
+            if driver == "rust" and not (rust_ko is not None and rust_ko.read_bytes() == b"KO"):
+                raise AssertionError("the Rust driver must be staged from the copied module")  # not `assert`: survives -O
             return {"source": "default", "dir": "d", "modules": {}, "uvm_loaded": True, "version": "580.1"} if driver == "stock" else None
 
         stub = stub or self.STUB_OK
@@ -1369,8 +1370,13 @@ class MainEndToEndTests(unittest.TestCase):
                 mock.patch.object(vfio, "module_version", lambda ko: "580.178.04"), \
                 mock.patch.dict(os.environ, {"NV_RS_VM_CPU": "host", "SUDO_UID": str(os.getuid())}), mock.patch.object(sys, "argv", argv), \
                 contextlib.redirect_stdout(out):
-            if signal_after:
-                threading.Timer(signal_after, lambda: setattr(flag, "signum", signal.SIGTERM)).start()
+            if signal_after:  # event driven: signal once the guest process has really started, not after a guessed delay
+                def _when_started() -> None:
+                    end = time.monotonic() + 30
+                    while not ran.exists() and time.monotonic() < end:
+                        time.sleep(0.02)
+                    flag.signum = signal.SIGTERM
+                threading.Thread(target=_when_started, daemon=True).start()
             try:
                 rc = vfio._main(flag, sysfs, td / "taint")
             except SystemExit as exc:
@@ -1743,7 +1749,7 @@ class SignalPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             pidf = Path(td) / "child.pid"
             with self.assertRaises(subprocess.TimeoutExpired):
-                vfio.sh(f"sleep 30 & echo $! > {pidf}; wait", timeout=0.5)
+                vfio.sh(f"sleep 30 & echo $! > {shlex.quote(str(pidf))}; wait", timeout=0.5)
             child = int(pidf.read_text())
             for _ in range(50):
                 if not self._alive(child):  # a zombie awaiting a reaper is gone for our purposes
@@ -1862,8 +1868,11 @@ class SignalPolicyTests(unittest.TestCase):
                 self.assertTrue(all(k["role"] == "host_step" and k["holds_lock"] for k in kids), kids)
                 self.assertTrue(Path(f"/proc/{made[0].pid}/fd/{lockish}").exists())  # the step holds the lock fd
             finally:
-                for pr in made:
-                    pr.kill()
+                for pr in made:  # the test owns this process group: kill all of it (the shell AND its sleep), then reap
+                    try:
+                        os.killpg(pr.pid, 9)
+                    except ProcessLookupError:
+                        pass
                     pr.wait(timeout=5)
                 os.close(lockish)
 
