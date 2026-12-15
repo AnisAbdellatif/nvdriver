@@ -265,7 +265,7 @@ class VfioParityDiffTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 seen = {}
 
-                def arm(driver, *a, **k):
+                def arm(driver, *a, seen=seen, **k):
                     seen[driver] = k.get("require_uvm")
                     raise RuntimeError("stop")
                 with mock.patch.object(vdiff, "run_vfio_arm", arm), mock.patch.object(rvg, "root_refusal", return_value=None), \
