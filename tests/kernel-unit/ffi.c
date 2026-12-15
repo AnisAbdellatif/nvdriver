@@ -31,17 +31,20 @@ void nv_rs_gpu_registry_unlock(size_t flags)
 // reads all ones, and the clock only moves by 1 ms with each read of it. The tests run on one thread.
 static bool test_regs_on;
 static struct { u32 reg, reads; } test_regs_busy[2];
-static u32 test_regs_stuck, test_l2_evicts, test_tlb_invalidates;
+static u32 test_regs_stuck, test_regs_word, test_l2_evicts, test_tlb_invalidates;
 static u64 test_clock_ns;
 
 void nv_rs_test_regs(bool on, u32 stuck)
 {
     test_regs_on = on;
     test_regs_stuck = stuck;
+    test_regs_word = 0xffffffff;
     test_regs_busy[0].reads = test_regs_busy[1].reads = 0;
     test_l2_evicts = 0;
     test_tlb_invalidates = 0;
 }
+// What a stuck or busy register reads, until the next nv_rs_test_regs().
+void nv_rs_test_regs_word(u32 word) { test_regs_word = word; }
 void nv_rs_test_regs_busy(u32 reg, u32 reads)
 {
     const int i = test_regs_busy[0].reads != 0;
@@ -491,7 +494,7 @@ static u32 *gsp_reg(u64 offset)
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
     if (!pci && test_regs_on) {
-        *value = test_reg_busy(offset) ? 0xffffffff : 0;
+        *value = test_reg_busy(offset) ? test_regs_word : 0;
         return 0;
     }
     if (pci || !gsp_regs_on) {

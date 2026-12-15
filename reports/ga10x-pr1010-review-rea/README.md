@@ -118,7 +118,7 @@ Tags: [A] objdump of `nv-kernel.o_binary` 580.178.04, [S] open source of the sam
 - nvdriver now: every place that installs a `VOL = 0` system-memory PTE on a GSP GPU goes through
   `Ga10xMem::prepare_cached_sysmem_map`; every downgrade invalidate then evicts L2 after the TLB invalidate, and its
   failure is a failed unmap (pages kept). The bridge returns the stock flag.
-- Differences from stock, all on the safe side: the map-side evict also runs on GA100 and later; the unmap-side evict
+- Differences from stock: the map-side evict also runs on GA100 and later; the unmap-side evict
   is decided per GPU (any such PTE since boot), not per mapping, and also runs on Turing; after an L2 operation
   timed out, the next ones wait 10 ms for L2 instead of 4 s until one succeeds. The FB flush before it has its own limit
   (100 ms) and neither counts against the L2 limit nor marks L2 as stuck.
@@ -131,18 +131,20 @@ Tags: [A] objdump of `nv-kernel.o_binary` 580.178.04, [S] open source of the sam
 
 ## UVM managed ranges: what this PR changes for them
 
-Managed ranges themselves are as on master: their pages are freed after the TLB flush whether or not it succeeded, so a
-GPU that did not drop the translation can reach freed memory. Found in this review, not fixed here. The PTEs of managed
-ranges are `VOL = 1`, so no L2 line can hold their data.
+Managed ranges themselves are as on master (`66414447a`): a range whose flush failed keeps its host pages
+(`pending_free`) until a later flush of its trees succeeds. Two paths there do not wait for that: the failed-mmap path of
+`managed_map_cpu_gpu` frees its pages before it flushes, and `managed_unmap_gpu` drops the flush result. Both are master's
+and not changed here. The PTEs of managed ranges are `VOL = 1`, so no L2 line can hold their data.
 
-Every call in `uvm_node.rs` that reaches changed code for a managed range, on a GSP GPU (native GPUs: nothing changed):
+Every call in `uvm_node.rs` that reaches changed code and can affect a managed range. The first four rows are GSP GPUs only:
 
 | call | before (master) | after (this PR) | on failure before / after |
 |---|---|---|---|
-| `flush_gpu_tlb`, `flush_gpu_tlb_trylock` in `free_managed_range_slot`, the drain, the mmap flush, the failed-mmap flush, `managed_unmap_gpu`, prefetch | invalidate, upgrade form | FB flush, invalidate in downgrade form (also when the FB flush failed), L2 evict if GPU-cached sysmem was ever mapped | result dropped, pages freed / the same. The invalidate is issued in the same cases (the wait before it keeps its 200 ms here), and the downgrade form also waits for the GPU's outstanding writes. Not worse |
-| the same calls, time under the locks on a stuck GPU | up to 200 ms | plus up to 100 ms (FB flush), and, once GPU-cached sysmem was mapped, 10 to 100 ms for the FB flush before the L2 evict and 4 s for the first stuck evict, then 10 ms each | longer wait, **worse** for latency only |
-| `flush_gpu_tlb_completed` in a 2 MiB split during an eager mmap, a prefetch or a migrate | fails if the invalidate timed out | also fails if the FB flush or the L2 evict timed out | mmap fails with `NO_MEMORY`, its pages are freed before the flush / the same. Fails **more often**; the pages were mapped only inside that mmap. Prefetch and migrate return `NO_MEMORY` and free no page |
-| `flush_tlb_checked`, `ensure_tlb_clean` (external maps and unmaps mark the tree; prefetch, migrate and `set_page_directory` check the mark) | fails if the invalidate timed out | also fails if the FB flush or the L2 evict timed out | eager mmap refused (`BUSY_RETRY`) and faults of that tree cancelled, prefetch, migrate and page-directory registration refused, until a checked flush completes / the same. Happens **more often**; no page is freed |
+| `flush_gpu_tlb`, `flush_gpu_tlb_trylock` in `free_managed_range_slot`, the drain, the mmap flush, the failed-mmap flush, `managed_unmap_gpu`, prefetch | FB flush, invalidate in upgrade form | FB flush, invalidate in downgrade form, L2 evict if GPU-cached sysmem was ever mapped | `free_managed_range_slot` and the drain keep the pages and retry; the mmap flush sets `TLB_FLUSH_PENDING`; the others as above / the same. A failed L2 evict counts as a failure too, so pages are kept **more often**. The downgrade form also waits for the GPU's outstanding writes |
+| the same calls, time under the locks on a stuck GPU | up to 300 ms | plus, once GPU-cached sysmem was mapped, 10 to 100 ms for the FB flush before the L2 evict and 4 s for the first stuck evict, then 10 ms each | longer wait, **worse** for latency only |
+| `flush_gpu_tlb_completed` in a 2 MiB split during an eager mmap, a prefetch or a migrate | fails if the FB flush or the invalidate timed out | also fails if the L2 evict timed out | mmap fails with `NO_MEMORY`, its pages are freed before the flush / the same. Fails **more often**; the pages were mapped only inside that mmap. Prefetch and migrate return `NO_MEMORY` and free no page |
+| `flush_tlb_checked`, `ensure_tlb_clean` (external maps and unmaps mark the tree; prefetch, migrate and `set_page_directory` check the mark) | fails if the FB flush or the invalidate timed out | also fails if the L2 evict timed out | eager mmap refused (`BUSY_RETRY`) and faults of that tree cancelled, prefetch, migrate and page-directory registration refused, until a checked flush completes / the same. Happens **more often**; no page is freed |
+| `unmap_channel_resource`, on **every** GPU, native ones included | no flush | a checked flush (`flush_tlb_for_release`) | none / the tree is marked (`tlb_rollback_pending`), with the effects of the row above. New on native GPUs as well; no page is freed by UVM |
 
 ## Context buffers: when their memory is freed
 
@@ -164,12 +166,15 @@ Every call in `uvm_node.rs` that reaches changed code for a managed range, on a 
   its memory stays pinned and nothing tries the unmap again.
 - A register that reads as a bus-loss or PRI-fault word does not count as idle in the FB flush and L2 waits: the wait runs
   to its limit and fails, and the memory is kept. Stock only tests the busy bits, so this is stricter than stock.
+  Exception: the FB flush (`0x70000`) on MMU v3 tests only the busy bits, as on master. Stock does not use that register
+  there (issue #1680, `reports/ga10x-v3-l2-flush-rea/`), so it may answer with a fault word, and refusing it could keep
+  such a GPU from starting. On those chips a completed wait therefore does not show that the flush happened.
 - The RM unmap of one mapping (`ga10x_unmap_root` and the pre-unmap of `NV_ESC_RM_UNMAP_MEMORY_DMA`) still pays the full
   limits for each call, as on master. New there is the L2 evict once GPU-cached system memory was mapped.
 - The total for a GPU that never answers is still long. Calculated upper bounds at 20 ms each, not measured: 256 channel
   groups and 256 spaces about 10 s, 2048 channels with a Falcon context buffer about 41 s, and each UVM channel resource (up
-  to 10 per channel) 20 ms. Each external mapping of a UVM file costs about 300 ms while the GPU stays bound, against
-  200 ms on master: 100 mappings about 30 s, the maximum of 16384 about 82 minutes, against about 55 on master.
+  to 10 per channel) 20 ms. Each external mapping of a UVM file costs about 300 ms while the GPU stays bound, as on
+  master: 100 mappings about 30 s, the maximum of 16384 about 82 minutes.
 
 Buffers kept after a failure (`free_or_leak`) are a known limit. At most one Falcon buffer or three GR buffers stay per
 failed release. They are in the kernel-side area, which is fixed at boot:

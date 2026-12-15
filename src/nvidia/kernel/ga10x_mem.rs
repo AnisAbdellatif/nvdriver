@@ -367,6 +367,7 @@ impl Ga10xMem {
         self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
         let stuck = retry && self.fb_stuck.load(Ordering::Relaxed);
         let done = fw::fb_flush_wait(
+            self.v3,
             fw::retry_limit_us(stuck, fw::FB_FLUSH_TIMEOUT_US),
             || self.regs.rd(fw::UFLUSH_FB_FLUSH),
             crate::ga10x_gsp::now_ns,
@@ -386,8 +387,9 @@ impl Ga10xMem {
     /// `_nv041574rm` (the v3 `kmemsysCacheOp`, evict sysmem) via `fw::flush_l2_sysmem_gh100`, waiting
     /// the `0x10f810` clean ticket then the `0xb80f10` sysmem-invalidate ticket after `fb_flush()`
     /// (evidence: `reports/ga10x-v3-l2-flush-rea/`, static objdump only, no hardware oracle).
-    /// Caveat: the original v3 pre-flush is kbus vfunc +0x398 (GSP control `0x20800a70` on most
-    /// Hopper/Blackwell), which `fb_flush()` (BAR0 `0x70000`) is not proven equal to.
+    /// Not derived from 580 (issue #1680): stock's v3 pre-flush is kbus vfunc +0x398, the GSP control
+    /// `0x20800a70` on GH100, GB100 and GB102 and the ticket pair `0x10f800`/`0x10f804` on the other chips.
+    /// `fb_flush()` (BAR0 `0x70000`) is not shown to equal either, so stale L2 data may survive this call there.
     #[inline(never)]
     pub fn flush_l2_sysmem(&self) -> Result<(), i32> {
         // The FB flush has its own limit: a slow one must not use up the L2 limit, and a failed one
@@ -2026,6 +2028,7 @@ pub(crate) mod test_regs {
     unsafe extern "C" {
         fn nv_rs_test_regs(on: bool, stuck: u32);
         fn nv_rs_test_regs_busy(reg: u32, reads: u32);
+        fn nv_rs_test_regs_word(word: u32);
         fn nv_rs_test_l2_evicts() -> u32;
         fn nv_rs_test_tlb_invalidates() -> u32;
     }
@@ -2046,6 +2049,12 @@ pub(crate) mod test_regs {
     /// Makes `reg` read all ones (0: none) and zeroes the evict count.
     pub(crate) fn set_stuck(reg: u32) {
         unsafe { nv_rs_test_regs(true, reg) };
+    }
+
+    /// Makes `reg` read the PRI fault word `0xbadf1100`.
+    pub(crate) fn set_fault(reg: u32) {
+        set_stuck(reg);
+        unsafe { nv_rs_test_regs_word(0xbadf_1100) };
     }
 
     /// Makes the next `reads` reads of `reg` all ones, until the next [`set_stuck`]. At most two registers.
@@ -2200,6 +2209,24 @@ mod tests {
                 set_busy(fw::VF_MMU_INVALIDATE, reads);
                 assert_eq!(invalidate().is_ok(), issued == 1);
                 assert_eq!(invalidates(), issued);
+            }
+        });
+    }
+
+    /// A PRI fault word on an FB flush or L2 register fails the wait, except `0x70000` on MMU v3, which stock does not
+    /// use there (issue #1680).
+    #[test]
+    fn a_fault_word_fails_a_flush_except_the_fb_flush_on_mmu_v3() {
+        with_regs(|| {
+            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
+            let mem = mem.get();
+            for v3 in [false, true] {
+                mem.v3 = v3;
+                set_fault(fw::UFLUSH_FB_FLUSH);
+                assert_eq!(mem.fb_flush().is_ok(), v3);
+                assert_eq!(mem.flush_l2_sysmem().is_ok(), v3);
+                set_fault(if v3 { fw::GH100_L2_CLEAN_TICKET.1 } else { fw::NV_UFLUSH_L2_FLUSH_DIRTY });
+                assert_eq!(mem.flush_l2_sysmem(), Err(ETIMEDOUT));
             }
         });
     }

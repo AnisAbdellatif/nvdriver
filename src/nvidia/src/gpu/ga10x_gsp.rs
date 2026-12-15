@@ -677,13 +677,23 @@ pub const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
 /// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
 /// clock, then up to `limit_us` ([`FB_FLUSH_TIMEOUT_US`]) with `pause` between reads. The second loop is the kernel's
 /// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy.
+///
+/// `v3`: only the busy bits count, so a PRI fault word is taken for idle. Stock does not use this register on MMU v3
+/// (issue #1680), so it may not exist there, and a wait that refuses a fault word could keep such a GPU from starting.
 pub fn fb_flush_wait(
+    v3: bool,
     limit_us: u64,
     mut read: impl FnMut() -> u32,
     mut now_ns: impl FnMut() -> u64,
     mut pause: impl FnMut(),
 ) -> bool {
-    let idle = |v| maintenance_idle(v, FB_FLUSH_BUSY);
+    let idle = |v| {
+        if v3 {
+            v & FB_FLUSH_BUSY == 0
+        } else {
+            maintenance_idle(v, FB_FLUSH_BUSY)
+        }
+    };
     for _ in 0..FB_FLUSH_FAST_READS {
         if idle(read()) {
             return true;
@@ -3747,9 +3757,14 @@ mod tests {
     /// Runs [`fb_flush_wait`] against a flush that reads `busy` for `busy_reads` reads (`u64::MAX`: never completes),
     /// with a clock that `pause` advances by 1 us. Returns (completed, reads, elapsed ns).
     fn run_fb_flush_wait(busy_reads: u64, busy: u32) -> (bool, u64, u64) {
+        run_fb_flush_wait_on(false, busy_reads, busy)
+    }
+
+    fn run_fb_flush_wait_on(v3: bool, busy_reads: u64, busy: u32) -> (bool, u64, u64) {
         use core::cell::Cell;
         let (reads, now) = (Cell::new(0u64), Cell::new(1_000_000u64));
         let done = fb_flush_wait(
+            v3,
             FB_FLUSH_TIMEOUT_US,
             || {
                 reads.set(reads.get() + 1);
@@ -8301,6 +8316,21 @@ mod tests {
         for word in FAULT_WORDS {
             assert!(!run_fb_flush_wait(u64::MAX, word).0, "{word:#x}");
             assert!(run_fb_flush_wait(5, word).0, "{word:#x}");
+        }
+    }
+
+    /// MMU v3 keeps the busy-bit test: stock does not use the register there, and it may answer with a fault word.
+    #[test]
+    fn fb_flush_wait_on_mmu_v3_tests_only_the_busy_bits() {
+        for word in [0xbad0_0100, 0xbadf_1100] {
+            assert_eq!(
+                run_fb_flush_wait_on(true, u64::MAX, word),
+                (true, 1, 0),
+                "{word:#x}"
+            );
+        }
+        for busy in [1, 2, u32::MAX] {
+            assert!(!run_fb_flush_wait_on(true, u64::MAX, busy).0, "{busy:#x}");
         }
     }
 
