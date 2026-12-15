@@ -10621,8 +10621,17 @@ pub(crate) fn scrub_retire(gpu: u32) {
 /// The downgrade form (`SYS_MEMBAR|ACK_GLOBALLY`): the UVM callers unmap, tear down or switch roots, and the
 /// GV100 arm of the same entry point issues `0x800000c3` (`_nv040663rm`); see reports/ga10x-pr1010-review-rea (F2).
 pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
+    ga10x_flush_by(gpu, |mem| mem.flush_and_invalidate(0, true))
+}
+
+/// [`ga10x_flush`] with the limits of `Ga10xMem::flush_for_release`, for a caller that frees no page on it.
+pub(crate) fn ga10x_flush_for_release(gpu: u32) -> Option<bool> {
+    ga10x_flush_by(gpu, |mem| mem.flush_for_release(0))
+}
+
+fn ga10x_flush_by(gpu: u32, flush: impl FnOnce(&crate::ga10x_mem::Ga10xMem) -> Result<(), i32>) -> Option<bool> {
     let g = ga10x::get(gpu)?;
-    let ok = g.mem.flush_and_invalidate(0, true).is_ok();
+    let ok = flush(&g.mem).is_ok();
     if !ok {
         crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
     }

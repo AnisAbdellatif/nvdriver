@@ -726,7 +726,7 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
         }
     }
     if need_tlb {
-        if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate_downgrade(0).is_err() {
+        if g.mem.flush_for_release(0).is_err() {
             let pci = g.pci;
             let s = ch(g, cfg);
             s.held = true;

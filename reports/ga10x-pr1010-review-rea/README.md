@@ -151,13 +151,18 @@ Every call in `uvm_node.rs` that reaches changed code for a managed range, on a 
   allocation takes its entries back and the object is dropped on both routes (`NV_ESC_RM_ALLOC` and
   `NV_ESC_RM_VID_HEAP_CONTROL`); before, the second one kept the object and its VA range after an error. The media
   context is reasoned only: no test runs it with a stuck register.
-- A stuck FB flush costs 100 ms and a stuck invalidate 200 ms of busy-waiting under the node lock. When a channel group or
-  a space is released (`flush_for_release`), the next of its kind after a timeout waits 10 ms (`STUCK_RETRY_US`, the rule
-  L2 already had) until one completes, so a release of many objects on a stuck GPU pays the full limits once. Not a stock limit.
-  These two callers keep the memory when it fails. The invalidate is written only after the previous one finished, so the short
-  wait can skip it; every other caller keeps the full limits, because some free their pages whatever the result.
-- The total for a GPU that never answers is still long: 256 channel groups and 256 spaces at 20 ms each are about 11 s
-  (calculated, not measured), against about 154 s with the full limits.
+- A stuck FB flush costs 100 ms and a stuck invalidate 200 ms of busy-waiting under the node lock. Callers that free no
+  page when it fails use `flush_for_release`: the release of a channel, a channel group, a space or a kernel channel, the
+  retry of a quarantined space, and the UVM unmaps of a channel resource, an external mapping and a semaphore pool. After a timeout the next of them waits 10 ms per
+  register (`STUCK_RETRY_US`, the rule L2 already had) until one completes. Not a stock limit. The invalidate is written
+  only after the previous one finished, so the short wait can skip it; every other caller keeps the full limits, because
+  some free their pages whatever the result.
+- The RM unmap of one mapping (`ga10x_unmap_root` and the pre-unmap of `NV_ESC_RM_UNMAP_MEMORY_DMA`) still pays the full
+  limits for each call, as on master. New there is the L2 evict once GPU-cached system memory was mapped.
+- The total for a GPU that never answers is still long. Calculated upper bounds at 20 ms each, not measured: 256 channel
+  groups and 256 spaces about 10 s, 2048 channels with a Falcon context buffer about 41 s, each UVM channel resource (up
+  to 10 per channel) 20 ms, and the external mappings of one UVM file (up to 16384) about 5.5 minutes, against about 55
+  minutes on master with a stuck invalidate.
 
 Buffers kept after a failure (`free_or_leak`) are a known limit. At most one Falcon buffer or three GR buffers stay per
 failed release. They are in the kernel-side area, which is fixed at boot:

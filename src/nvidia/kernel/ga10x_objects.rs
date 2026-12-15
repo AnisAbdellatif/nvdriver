@@ -798,7 +798,7 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
     }
     let global = g.objs.unretired_vas_oom || root == 0;
     let inv_root = if global { 0 } else { root };
-    if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate_downgrade(inv_root).is_err() {
+    if g.mem.flush_for_release(inv_root).is_err() {
         return Some(false);
     }
     let n = g.objs.unretired_vas.len();
