@@ -26,13 +26,14 @@ def main():
         must(run() == (0, "plan: gles=1 vk=0 egl_device=0 node=/dev/dri/renderD128"), f"bare: {run()}")
         must(run("/dev/dri/renderD129")[1].startswith("plan: gles=1 vk=0 egl_device=0 node=/dev/dri/renderD129"), "node")
         must(run("--only-gles")[1].startswith("plan: gles=1 vk=0"), "only-gles")
-        must(run("--egl-device")[1].startswith("plan: gles=1 vk=0 egl_device=1"), "egl-device")
+        must(run("--egl-device")[1] == "plan: gles=1 vk=0 egl_device=1 node=-", "egl-device")
         # Vulkan only when asked
         must(run("--only-vk")[1].startswith("plan: gles=0 vk=1"), "only-vk")
         must(run("--with-vk")[1].startswith("plan: gles=1 vk=1"), "with-vk")
         # a render node cannot be honored by Vulkan or the EGL device path
         for bad in (("/dev/dri/renderD129", "--only-vk"), ("/dev/dri/renderD129", "--with-vk"),
-                    ("/dev/dri/renderD129", "--egl-device"), ("--bogus",), ("a", "b")):
+                    ("/dev/dri/renderD129", "--egl-device"), ("--bogus",), ("a", "b"),
+                    ("--with-vk", "--only-gles"), ("--only-gles", "--only-vk"), ("--only-vk", "--egl-device")):
             must(run(*bad)[0] == 2, f"accepted {bad}")
     print("gl_vk_probe args: ok")
 

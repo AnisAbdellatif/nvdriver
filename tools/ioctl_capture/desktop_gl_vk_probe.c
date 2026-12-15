@@ -1450,6 +1450,7 @@ int main(int argc, char **argv)
     int run_gles = 1;
     int run_vk = 0; /* opt-in: Vulkan picks its own device, a bare run stays GLES only as before */
     int dry_run = 0;
+    int mode_flags = 0; /* how many of --only-gles/--only-vk/--with-vk were given */
     int pos = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -1468,14 +1469,17 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--egl-device") == 0) {
             use_egl_device = 1;
         } else if (strcmp(argv[i], "--only-gles") == 0) {
+            mode_flags++;
             run_gles = 1;
             run_vk = 0;
         } else if (strcmp(argv[i], "--with-vk") == 0) {
+            mode_flags++;
             run_gles = 1;
             run_vk = 1;
         } else if (strcmp(argv[i], "--dry-run") == 0) {
             dry_run = 1;
         } else if (strcmp(argv[i], "--only-vk") == 0) {
+            mode_flags++;
             run_gles = 0;
             run_vk = 1;
         } else if (argv[i][0] == '-') {
@@ -1490,12 +1494,17 @@ int main(int argc, char **argv)
         }
     }
 
+    if (mode_flags > 1 || (use_egl_device && !run_gles)) {
+        fprintf(stderr, "conflicting options: use one of --only-gles/--only-vk/--with-vk, and --egl-device only with a GLES run\n");
+        return 2;
+    }
     if (pos > 0 && (!run_gles || run_vk || use_egl_device)) {
         fprintf(stderr, "the positional render node applies only to the GBM GLES path; it cannot be honored with --only-vk, --with-vk or --egl-device\n");
         return 2;
     }
     if (dry_run) {
-        printf("plan: gles=%d vk=%d egl_device=%d node=%s\n", run_gles, run_vk, use_egl_device, drm_path);
+        printf("plan: gles=%d vk=%d egl_device=%d node=%s\n", run_gles, run_vk, use_egl_device,
+               (run_gles && !use_egl_device) ? drm_path : "-");
         return 0;
     }
     int gles_rc = 0;
