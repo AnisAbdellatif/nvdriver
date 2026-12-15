@@ -732,6 +732,8 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             (p / "sym.log").symlink_to(foreign)
             self.assertIn("not a regular", vfio.output_refusal(p / "sym.log") or "")
             self.assertIn("not a regular", vfio.output_refusal(p) or "")
+            (p / "empty.log").write_bytes(b"")
+            self.assertIsNone(vfio.output_refusal(p / "empty.log"))
 
     def test_report_marker_matches_output_rule(self) -> None:
         import inspect
@@ -811,8 +813,8 @@ class StageBusyboxTests(unittest.TestCase):
             real = Path(cand).resolve()
             if not real.is_file():
                 continue
-            ldd = subprocess.run(["ldd", str(real)], capture_output=True, env={"LC_ALL": "C"}, check=False)
-            if b"not a dynamic" not in ldd.stdout + ldd.stderr:
+            ldd = subprocess.run(["ldd", str(real)], capture_output=True, env={**os.environ, "LC_ALL": "C"}, check=False)
+            if not any(m in ldd.stdout + ldd.stderr for m in (b"not a dynamic", b"statically linked")):
                 src = Path(self.fs.parent) / "fake-busybox"
                 shutil.copy2(real, src)
                 return src

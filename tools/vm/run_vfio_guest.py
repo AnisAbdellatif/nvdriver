@@ -680,6 +680,8 @@ def output_refusal(path: Path) -> Optional[str]:
         return "exists and is not a regular file"
     if path.stat().st_nlink > 1:
         return "is hard-linked elsewhere"
+    if path.stat().st_size == 0:
+        return None  # pre-created empty file (e.g. mktemp): nothing to lose
     with path.open("rb") as fh:
         if OUTPUT_MARKER.encode() not in fh.read(512):
             return "exists and was not produced by this tool (move or delete it first)"
@@ -1819,6 +1821,11 @@ def main() -> int:
         companions=companions,
     )
 
+    # The build above may have created files at the output paths (kernel, initramfs, SSDT): re-check.
+    for opt, out_path in (("--log-out", log_out), ("--report-out", report_out)):
+        why = output_refusal(out_path)
+        if why:
+            raise SystemExit(f"{opt} {out_path}: {why}")
     t0 = time.monotonic()
     out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout))
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
