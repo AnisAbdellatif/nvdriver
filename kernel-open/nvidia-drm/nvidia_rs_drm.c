@@ -2799,24 +2799,28 @@ static bool nv_rs_drm_has_physical_connector(const struct nv_rs_drm_device *nv_d
 	return false;
 }
 
-/* Mirrors what kms_hw_commit_head can program: C97E+ Windows take a surface address (VRAM or
- * one contiguous imported segment), earlier Windows only a ContextDMA, which imports and
- * sysmem pages never get.  Refusing here lets userspace fall back instead of the commit
- * failing after the atomic ioctl reported success.  Virtual-only devices program no Window. */
+/* Mirrors the source atomic_flush hands kms_hw_commit_head: C97E+ Windows take a surface
+ * address, which is the VRAM offset of a native buffer or the one segment of an import (sysmem
+ * pages have neither); earlier Windows only a ContextDMA, which imports and sysmem pages never
+ * get.  Refusing here lets userspace fall back instead of the commit failing after the atomic
+ * ioctl reported success.  Virtual-only devices program no Window. */
 static bool nv_rs_fb_has_scanout_source(const struct nv_rs_drm_device *nv_dev,
 					const struct nv_rs_drm_fb *nv_fb)
 {
 	const struct nv_rs_gem_object *g = nv_fb->nv_gem;
-	bool by_address = nv_dev && (nv_dev->caps.window_channel_class >= 0xc97eU ||
-				     !nv_rs_drm_has_physical_connector(nv_dev));
+	bool virtual_only = nv_dev && !nv_rs_drm_has_physical_connector(nv_dev);
+	bool by_address = nv_dev && nv_dev->caps.window_channel_class >= 0xc97eU;
 
 	if (!g)
 		return false;
 	if (g->kind == NV_RS_GEM_DMABUF)
-		return by_address && g->import_sgt && g->import_sgt->nents == 1 && g->import_sgt->sgl;
+		return (by_address || virtual_only) && g->import_sgt && g->import_sgt->nents == 1 &&
+		       g->import_sgt->sgl;
 	if (!g->kms_mem)
 		return false;
-	return by_address || g->kms_mem->rm_ctxdma_handle != 0U;
+	if (virtual_only)
+		return true;
+	return by_address ? g->kms_mem->is_vidmem != 0 : g->kms_mem->rm_ctxdma_handle != 0U;
 }
 
 static int nv_rs_plane_atomic_check(struct drm_plane *plane,
@@ -3497,9 +3501,13 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 						break;
 					}
 				}
-				/* A full snapshot may have more displays than fit in conns. */
-				if (i == count && count < NV_RS_KMS_MAX_CONNECTORS)
+				/* A full snapshot may have more displays than fit in conns.  A virtual
+				 * fallback record KMS no longer reports was retired by physical displays:
+				 * it no longer makes the device virtual-only for the scanout check. */
+				if (i == count && count < NV_RS_KMS_MAX_CONNECTORS) {
 					nv_conn->info.connected = 0;
+					nv_conn->info.is_virtual = 0;
+				}
 			}
 			kfree(conns);
 		}
@@ -4049,9 +4057,12 @@ static void nv_rs_gem_retire_bar1_revoker(struct drm_framebuffer *fb)
 	mutex_unlock(&mem->bar1_revoke_lock);
 }
 
-/* A leaked device keeps only the framebuffers its CRTCs still pin (every file is closed). */
+/* A leaked device keeps the framebuffers its CRTCs pin (active, pending, in flight) and those
+ * plane state still references when drm_atomic_helper_shutdown() did not disable the planes.
+ * Their BAR1 revokers must not outlive this module; the framebuffers themselves are kept. */
 static void nv_rs_drm_retire_leaked_revokers(struct nv_rs_drm_device *nv_dev)
 {
+	struct drm_plane *plane;
 	u32 i;
 
 	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
@@ -4061,10 +4072,16 @@ static void nv_rs_drm_retire_leaked_revokers(struct nv_rs_drm_device *nv_dev)
 		mutex_lock(&nv_crtc->pending_lock);
 		nv_rs_gem_retire_bar1_revoker(nv_crtc->active_primary_fb);
 		nv_rs_gem_retire_bar1_revoker(nv_crtc->active_cursor_fb);
+		nv_rs_gem_retire_bar1_revoker(nv_crtc->pending_primary_fb);
+		nv_rs_gem_retire_bar1_revoker(nv_crtc->pending_cursor_fb);
 		list_for_each_entry(n, &nv_crtc->inflight_fbs, link)
 			nv_rs_gem_retire_bar1_revoker(n->fb);
 		mutex_unlock(&nv_crtc->pending_lock);
 	}
+	/* The device is unplugged and shut down: no commit can swap plane state now. */
+	drm_for_each_plane(plane, nv_dev->dev)
+		if (plane->state)
+			nv_rs_gem_retire_bar1_revoker(plane->state->fb);
 }
 
 static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)

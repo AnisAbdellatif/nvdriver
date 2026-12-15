@@ -229,6 +229,9 @@ REMOVE_HARNESS = r"""
 #include <stdbool.h>
 #include <stdint.h>
 typedef uint32_t u32;
+#define NV_RS_KMS_MAX_HEADS 2
+typedef struct { int v; } atomic_t;
+#define atomic_set(a, x) ((a)->v = (x))
 #define down_read(x) ((void)0)
 #define up_read(x) ((void)0)
 #define mutex_lock(x) (lock_log[lock_n++] = (x), locked++)
@@ -236,10 +239,16 @@ typedef uint32_t u32;
 /* Sessions are marked holding nv_rs_kms_open_lock (outer, spans a close) and nv_rs_kms_lock. */
 #define list_for_each_entry(pos, head, member) \
     for (u32 _i = 0; _i < 3U && ((pos) = &devs[_i], assert(locked == 2), 1); _i++)
-struct nv_rs_kms_device { u32 gpu_id; bool gpu_removed; };
-static struct nv_rs_kms_device devs[3] = {{1, false}, {2, false}, {1, false}};
+struct nv_rs_kms_head { atomic_t vblank_enabled; int vblank_irq_slot; };
+struct nv_rs_kms_device { u32 gpu_id; bool gpu_removed; struct nv_rs_kms_head heads[NV_RS_KMS_MAX_HEADS];
+                          int hotplug_irq_slot; };
+static struct nv_rs_kms_device devs[3] = {
+    {1, false, {{{1}, 3}, {{1}, -1}}, 7}, {2, false, {{{1}, 4}, {{0}, -1}}, 8}, {1, false, {{{0}, -1}, {{1}, 5}}, -1}};
 static int locked, lock_n, nv_rs_kms_lock, nv_rs_kms_open_lock, nv_rs_kms_devices, nv_rs_drm_lifecycle_rwsem, drm_removed;
-static int *lock_log[4];
+static int *lock_log[16];
+static u32 unreg[8], unreg_n;
+/* Unregistering waits for in-flight callbacks: only the outer open_lock may be held. */
+static void nv_rs_modeset_unregister_irq_callback(u32 slot) { assert(locked == 1); unreg[unreg_n++] = slot; }
 static struct { void (*gpu_remove)(u32); } nv_rs_drm_cbs;
 static bool nv_rs_drm_cbs_set = true;
 static void drm_remove(u32 id) { (void)id; assert(!devs[0].gpu_removed); drm_removed++; }
@@ -248,8 +257,18 @@ int main(void) {
     nv_rs_drm_cbs.gpu_remove = drm_remove;
     nv_rs_ms_cb_remove(1);
     assert(drm_removed == 1 && locked == 0);
-    assert(lock_n == 2 && lock_log[0] == &nv_rs_kms_open_lock && lock_log[1] == &nv_rs_kms_lock);
+    assert(lock_log[0] == &nv_rs_kms_open_lock && lock_log[1] == &nv_rs_kms_lock);
+    for (int i = 2; i < lock_n; i++)
+        assert(lock_log[i] == &nv_rs_kms_lock);
     assert(devs[0].gpu_removed && !devs[1].gpu_removed && devs[2].gpu_removed);
+    /* Removed sessions give back every slot; the other GPU keeps its slots and vblank state. */
+    assert(unreg_n == 3 && unreg[0] == 3 && unreg[1] == 7 && unreg[2] == 5);
+    for (int d = 0; d < 3; d += 2) {
+        assert(devs[d].hotplug_irq_slot == -1);
+        for (int h = 0; h < NV_RS_KMS_MAX_HEADS; h++)
+            assert(devs[d].heads[h].vblank_irq_slot == -1 && devs[d].heads[h].vblank_enabled.v == 0);
+    }
+    assert(devs[1].heads[0].vblank_irq_slot == 4 && devs[1].hotplug_irq_slot == 8 && devs[1].heads[0].vblank_enabled.v == 1);
     return 0;
 }
 """
@@ -280,6 +299,14 @@ class GpuRemovalLeak(unittest.TestCase):
         self.assertRegex(func(self.src, "kms_commit_head"),
                          r"if \(dev->gpu_removed\) \{\s*mutex_unlock\(&nv_rs_kms_lock\);\s*return -ENODEV;")
         self.assertIn("!live->gpu_removed", self.src)
+
+    def test_nvkms_ioctls_on_a_removed_session_touch_no_hardware(self):
+        # Every NVKMS ioctl that reaches display BAR0 checks the flag under nv_rs_kms_lock first.
+        self.assertEqual(self.src.count("if (kms_dev->gpu_removed || !kms_dev->disp_bar0 || "
+                                        "!kms_dev->hw_channels_ready"), 7)
+        self.assertNotIn("if (!kms_dev->disp_bar0 ||", self.src)
+        self.assertIn("if (!kms_dev->gpu_removed && kms_dev->disp_bar0 && kms_dev->cursor_ready[req.head] &&",
+                      self.src)
 
     def test_close_of_a_removed_gpu_session_touches_no_hardware(self):
         close = func(self.src, "kms_close_device")
@@ -326,10 +353,22 @@ struct nv_rs_gem_object { struct nv_rs_kms_memory *kms_mem; struct nv_rs_kms_bar
 struct drm_framebuffer { int unused; };
 struct nv_rs_drm_fb { struct drm_framebuffer base; struct nv_rs_gem_object *nv_gem; };
 #define to_nv_fb(fb) ((struct nv_rs_drm_fb *)(fb))
-struct nv_rs_drm_crtc { int pending_lock, flip_retry_work; bool has_pending_commit; };
-struct nv_rs_drm_device { u32 num_heads; bool hw_suspended; struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS]; };
+#define list_for_each_entry(pos, head, member) \
+    for (pos = container_of((head)->next, __typeof__(*pos), member); &pos->member != (head); \
+         pos = container_of(pos->member.next, __typeof__(*pos), member))
+struct drm_plane_state { struct drm_framebuffer *fb; };
+struct drm_plane { struct drm_plane_state *state; };
+struct drm_device { struct drm_plane planes[3]; };
+#define drm_for_each_plane(p, d) for ((p) = (d)->planes; (p) < (d)->planes + 3; (p)++)
+struct nv_rs_inflight_fb { struct list_head link; struct drm_framebuffer *fb; };
+struct nv_rs_drm_crtc { int pending_lock, flip_retry_work; bool has_pending_commit;
+                        struct drm_framebuffer *active_primary_fb, *active_cursor_fb, *pending_primary_fb,
+                                               *pending_cursor_fb;
+                        struct list_head inflight_fbs; };
+struct nv_rs_drm_device { u32 num_heads; bool hw_suspended; struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
+                          struct drm_device *dev; };
 static struct nv_rs_kms_memory mem;
-static void revoke(struct nv_rs_kms_bar1_revoker *r) { (void)r; assert(mem.bar1_revoked && locked == 1); revokes++; }
+static void revoke(struct nv_rs_kms_bar1_revoker *r) { (void)r; assert(mem.bar1_revoked && locked >= 1); revokes++; }
 %s
 int main(void) {
     struct nv_rs_drm_device d = { .num_heads = 3 };
@@ -346,6 +385,34 @@ int main(void) {
     nv_rs_gem_retire_bar1_revoker(&fb.base);
     nv_rs_gem_retire_bar1_revoker(NULL);
     assert(revokes == 1);
+
+    /* A leaked device: every pinned fb (active, pending, in flight, plane state) loses its revoker. */
+    enum { N = 7 };
+    static struct nv_rs_gem_object gs[N];
+    static struct nv_rs_drm_fb fbs[N];
+    for (int i = 0; i < N; i++) {
+        gs[i] = (struct nv_rs_gem_object){ .kms_mem = &mem, .bar1_revoker = { .revoke = revoke },
+                                           .bar1_revoker_attached = true };
+        fbs[i].nv_gem = &gs[i];
+    }
+    struct nv_rs_drm_device leaked = { .num_heads = 2 };
+    for (u32 i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
+        leaked.crtcs[i].inflight_fbs.next = &leaked.crtcs[i].inflight_fbs;
+    struct nv_rs_inflight_fb in = { .link = { &leaked.crtcs[1].inflight_fbs }, .fb = &fbs[4].base };
+    leaked.crtcs[1].inflight_fbs.next = &in.link;
+    leaked.crtcs[0].active_primary_fb = &fbs[0].base;
+    leaked.crtcs[0].active_cursor_fb = &fbs[1].base;
+    leaked.crtcs[1].pending_primary_fb = &fbs[2].base;
+    leaked.crtcs[1].pending_cursor_fb = &fbs[3].base;
+    struct drm_plane_state ps0 = { .fb = &fbs[5].base }, ps1 = { .fb = &fbs[0].base }, ps2 = { .fb = NULL };
+    struct drm_device ddev = { .planes = { { &ps0 }, { &ps1 }, { NULL } } };
+    (void)ps2;
+    leaked.dev = &ddev;
+    nv_rs_drm_retire_leaked_revokers(&leaked);
+    assert(revokes == 1 + 6 && locked == 0);
+    for (int i = 0; i < 6; i++)
+        assert(!gs[i].bar1_revoker_attached);
+    assert(gs[6].bar1_revoker_attached);
     return 0;
 }
 """
@@ -357,7 +424,8 @@ class DrmExecutedLifecycleHelpers(unittest.TestCase):
         import tempfile
 
         drm = SRC.read_text()
-        body = func(drm, "nv_rs_drm_set_suspended") + "\n" + func(drm, "nv_rs_gem_retire_bar1_revoker")
+        body = (func(drm, "nv_rs_drm_set_suspended") + "\n" + func(drm, "nv_rs_gem_retire_bar1_revoker") + "\n" +
+                func(drm, "nv_rs_drm_retire_leaked_revokers"))
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "drm_helpers"
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],

@@ -54,6 +54,15 @@ int main(void) {
     assert(conn.info.sor_index == 3 && conn.info.type == 5);
     count = 0;
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
+    /* A virtual fallback record retired by a physical display on another dpy loses its mark,
+     * so it no longer makes the device virtual-only; a full snapshot (maybe truncated) keeps it. */
+    struct nv_rs_drm_connector virt = { .base.dev = &dev, .info = {1, 1, 0, 2, 1} };
+    listed[0] = (struct nv_rs_kms_connector_info){4, 1, 1, 3, 0};
+    count = NV_RS_KMS_MAX_CONNECTORS;
+    listed[1] = listed[0];
+    assert(nv_rs_conn_detect(&virt.base, true) == connector_status_connected && virt.info.is_virtual == 1);
+    count = 1;
+    assert(nv_rs_conn_detect(&virt.base, true) == connector_status_disconnected && virt.info.is_virtual == 0);
 }
 '''
 
