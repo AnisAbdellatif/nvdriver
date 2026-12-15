@@ -608,6 +608,15 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).display_fused_off }
     }
 
+    /// Whether the GPU has no display engine for a display session, by its fuse or by its chip.
+    pub fn no_display(&self) -> bool {
+        !self.gsp.is_null()
+            && unsafe {
+                (*self.gsp).display_fused_off
+                    || nv_rs_core::gpu::ga10x_gsp::never_has_display((*self.gsp).fw_family)
+            }
+    }
+
     /// Exact per-GPU `(main, pm, patch)` GR context buffer sizes matching 580.178.04
     /// `kgraphicsGetMainCtxBufferSize_IMPL` + `kgrctxAlloc{MainCtx,Pm,Patch}Buffer_IMPL`:
     /// `0x20800a32` (`gr_size[0]`, `gr_size[9]`, `gr_size[0x10]`), plus the per-subcontext header

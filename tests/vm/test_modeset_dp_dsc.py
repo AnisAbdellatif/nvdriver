@@ -1925,7 +1925,7 @@ static u32 mmio_reads;
 static u32 readl(const void *p) { mmio_reads++; return *(const u32 *)p; }
 static u32 released_client;
 static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
-    assert(gpu == 0x10U);
+    assert(gpu == 0x10U || gpu == 0x40U);
     released_client = client;
 }
 """ + "\n".join((
@@ -3482,7 +3482,29 @@ int main(void) {{
     assert(mmio_reads == 0U && live_maps == maps_before);
     assert(kms_open_device(0x40U, &next_dev) == 0 && next_dev != NULL && !next_dev->gpu_gone);
     assert(next_dev->dsc_teardown_sink_mask == 0U && next_dev->dsc_pending_power_off_mask == 0U);
+    /* Nor does it get what was left to clean up by a device closed while its GPU was being removed, or
+     * by a client RM did not free. */
+    struct nv_rs_kms_retained_session *left = calloc(1, sizeof(*left));
+    assert(left != NULL);
+    left->gpu_id = 0x40U;
+    left->h_client = 0xc1d04040U;
+    left->unquiesced_sink_mask = left->unquiesced_fec_mask = 0x800U;
+    left->unquiesced_fec_ready_mask = left->unquiesced_power_off_mask = 0x800U;
+    INIT_LIST_HEAD(&left->retiring_link);
+    next_dev->h_client = 0xc1d00001U;
+    next_dev->dsc_teardown_sink_mask = next_dev->dsc_teardown_fec_mask = 0x800U;
+    next_dev->dsc_pending_power_off_mask = 0x800U;
+    kms_mark_gpu_gone(0x40U, false);
     kms_close_device(next_dev);
+    list_add_tail(&left->link, &nv_rs_retained_session_list);
+    mock_free_client_st = 0xffffU;
+    kms_mark_gpu_gone(0x40U, true);
+    assert(kms_open_device(0x40U, &next_dev) == 0 && next_dev->dsc_teardown_sink_mask == 0U &&
+           next_dev->dsc_teardown_fec_mask == 0U && next_dev->dsc_pending_power_off_mask == 0U &&
+           next_dev->heads[0].hw_pending_cleanup_dpy_mask == 0U);
+    mock_free_client_st = 0U;
+    kms_close_device(next_dev);
+    assert(list_empty(&nv_rs_retained_session_list));
     struct nv_rs_kms_device *healthy_dev = NULL;
     assert(kms_open_device(0x10U, &healthy_dev) == 0 && healthy_dev != NULL && healthy_dev->h_client != 0U);
     assert(healthy_dev->dsc_teardown_sink_mask == 0x2000U);
@@ -3631,6 +3653,65 @@ int main(void) {{
                 check=True,
             )
             subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+
+    def test_scanout_memory_of_a_removed_gpu_is_not_returned_to_its_replacement(self):
+        """BAR1 cookies and VRAM tokens name memory of the removed GPU; its gpu_id may name the next one."""
+        source = MODESET_SOURCE.read_text(encoding="utf-8")
+        harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define __iomem
+#define __force
+#define NV_KMS_H_DEVICE 0x00080001U
+struct memory {{ bool is_vidmem; u64 bar1_cookie, bar1_phys, vram_token, sysmem_pin_token; void *kmap_addr; void **pages; u32 page_count, rm_ctxdma_handle, rm_mem_handle; }};
+struct nv_rs_kms_mem_entry {{ struct memory mem; }};
+struct nv_rs_kms_device {{ u32 gpu_id, h_client; bool gpu_left; }};
+static int zaps, unmaps, vram_frees, rm_frees;
+static void kms_zap_mem_bar1_revokers(struct memory *m) {{ (void)m; zaps++; }}
+static void iounmap(void *p) {{ (void)p; }}
+static void vunmap(void *p) {{ (void)p; }}
+static void put_page(void *p) {{ (void)p; }}
+static void kvfree(void *p) {{ free(p); }}
+static void kfree(void *p) {{ free(p); }}
+static void nv_rs_modeset_bar1_unmap(u32 g, u64 c) {{ (void)g; (void)c; unmaps++; }}
+static void nv_rs_modeset_vram_free(u32 g, u64 t) {{ (void)g; (void)t; vram_frees++; }}
+static void nv_rs_rmapi_os_release_kms_pages(u64 t) {{ (void)t; }}
+static void kms_rm_free(u32 c, u32 p, u32 o) {{ (void)c; (void)p; (void)o; rm_frees++; }}
+static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *e) {{ (void)e; }}
+{extract_function(source, "static void kms_free_memory_entry(")}
+int main(void) {{
+    for (int left = 0; left < 2; left++) {{
+        struct nv_rs_kms_device dev = {{ .gpu_id = 1U, .h_client = 2U, .gpu_left = left }};
+        struct nv_rs_kms_mem_entry *e = calloc(1, sizeof(*e));
+        e->mem = (struct memory){{ .is_vidmem = true, .bar1_cookie = 3U, .vram_token = 4U, .rm_mem_handle = 5U }};
+        zaps = unmaps = vram_frees = rm_frees = 0;
+        kms_free_memory_entry(&dev, e);
+        assert(zaps == 1 && rm_frees == 1);
+        assert(unmaps == !left && vram_frees == !left);
+    }}
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "free_memory_probe"
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+        # The registers go only after DRM had its callback, and a commit checks before it adopts cleanups.
+        remove = extract_function(source, "static void nv_rs_ms_cb_remove(")
+        steps = ["kms_mark_gpu_gone(gpu_id, false)", "nv_rs_drm_cbs.gpu_remove(gpu_id)", "kms_mark_gpu_gone(gpu_id, true)"]
+        at = [remove.index(step) for step in steps]
+        self.assertEqual(at, sorted(at))
+        commit = extract_function(source, "static int kms_commit_head(")
+        self.assertLess(commit.index("if (dev->gpu_left)"), commit.index("kms_dp_adopt_retained_cleanups_locked("))
 
     def test_rebind_preserves_old_head_cleanup_until_handoff(self):
         source = MODESET_SOURCE.read_text()

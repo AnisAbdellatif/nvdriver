@@ -5984,7 +5984,7 @@ pub(crate) unsafe fn query_gpu_hw_facts(
         let mut opt_display_fuse = facts.display_fuse.map_or(0, |d| d.fuse);
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(g) = crate::ga10x::get(gpu_id) {
-            if g.display_fused_off() {
+            if g.no_display() {
                 opt_display_fuse |= 1;
             }
         }

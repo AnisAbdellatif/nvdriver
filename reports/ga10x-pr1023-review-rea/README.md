@@ -81,3 +81,18 @@ This driver keeps the KMS device until the last DRM file is closed (`nv_rs_drm_r
 the unbind for as long as a compositor keeps its file open. Instead remove does not wait, and the modeset registry
 refuses new opens of that `gpu_id` with -EBUSY until the opens taken on the removed GPU are closed. The full match is
 to free the KMS device in the DRM remove path, as stock does; that is a known limit of this change.
+
+After a removal the retained DSC cleanups and unquiesced session masks of that `gpu_id` are dropped too. They describe
+work on hardware that is gone, and the next GPU at the same address must not run them.
+
+## GPUs that never have a display: matches `[A]`
+
+`_nv005980rm` in `nv-kernel.o_binary` (sha256 5269a23f…) picks the HAL slot `+0x368` (`gpuFuseSupportsDisplay`) per chip:
+
+- chip word 0 mask `0xfd000000`, word 1 mask `0x3ef`: `_nv030372rm`, reads the fuse at `0x21c04`.
+- word 1 mask `0x89f8f800` (0xbf53cb), word 2 mask `0x3e0` (0xbf5210): `_nv030371rm`, reads the fuse at `0x820c04`.
+- word 2 mask `0xc00` (GB20B/GB20C, 0xbf51fd): `.text+0xbf2a10`, returns 1.
+- everything else (GA100, GH100, GB100, GB102, GB110, GB112): `.text+0xbfb400`, returns 0.
+
+`never_has_display` is this last group. Runtime PM and the hardware facts use it. The boot memory layout does not: its
+`has_display` input is unchanged by this PR.

@@ -1303,7 +1303,9 @@ static void kms_drop_register_access(struct nv_rs_kms_device *dev)
  * that has not published its device yet. */
 static void kms_mark_gpu_gone(u32 gpu_id, bool left)
 {
+	struct nv_rs_kms_retained_session *s;
 	struct nv_rs_kms_device *dev;
+	u32 i;
 
 	mutex_lock(&nv_rs_kms_open_lock);
 	mutex_lock(&nv_rs_kms_lock);
@@ -1315,6 +1317,22 @@ static void kms_mark_gpu_gone(u32 gpu_id, bool left)
 			if (left && !dev->gpu_left) {
 				dev->gpu_left = true;
 				kms_drop_register_access(dev);
+			}
+		}
+	}
+	if (left) {
+		/* Nor may the next GPU at this address adopt what closed devices left to clean up. */
+		for (i = 0; i < NV_RS_KMS_MAX_RETAINED_DSC; i++) {
+			if (nv_rs_retained_dsc_cleanups[i].gpu_id == gpu_id)
+				memset(&nv_rs_retained_dsc_cleanups[i], 0,
+				       sizeof(nv_rs_retained_dsc_cleanups[i]));
+		}
+		list_for_each_entry(s, &nv_rs_retained_session_list, link) {
+			if (s->gpu_id == gpu_id) {
+				s->unquiesced_sink_mask = 0U;
+				s->unquiesced_fec_mask = 0U;
+				s->unquiesced_fec_ready_mask = 0U;
+				s->unquiesced_power_off_mask = 0U;
 			}
 		}
 	}
