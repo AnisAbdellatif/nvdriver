@@ -370,9 +370,17 @@ impl Ga10xMem {
     /// Hopper/Blackwell), which `fb_flush()` (BAR0 `0x70000`) is not proven equal to.
     #[inline(never)]
     pub fn flush_l2_sysmem(&self) -> Result<(), i32> {
+        let end = crate::ga10x_gsp::now_ns() + fw::L2_CACHE_OP_TIMEOUT_US * 1000;
+        let expired = || {
+            if crate::ga10x_gsp::now_ns() > end {
+                return true;
+            }
+            crate::ga10x_gsp::busy_us(1);
+            false
+        };
         if self.v3 {
             return fw::flush_l2_sysmem_gh100(
-                200_000,
+                expired,
                 ETIMEDOUT,
                 EIO,
                 || self.fb_flush(),
@@ -380,7 +388,7 @@ impl Ga10xMem {
             );
         }
         fw::flush_l2_sysmem_tu102(
-            200_000,
+            expired,
             ETIMEDOUT,
             || self.fb_flush(),
             |reg, val| self.regs.wr(reg, val),

@@ -2446,10 +2446,15 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
 
 /// Flushes dirty GPU L2 lines and invalidates clean L2 sysmem lines for published GA10x GPU
 /// `gpu_id` (caller holds the RM API node mutex; shared-ref only so it never aliases a `&mut`).
-/// Returns `true` when the flush completed (or no active GA10x slot owns `gpu_id`). On MMU v3
+/// Returns `true` when the flush completed (or no active GA10x slot owns `gpu_id`), `false` when
+/// it failed or `gpu_id`'s GSP-RM ended without a confirmed DMA stop ([`dma_quarantined`]): the
+/// device may still write back, so the caller must not free the pages. On MMU v3
 /// (Hopper and later) the L2 clean and sysmem-invalidate tickets are awaited (static evidence
 /// only; see `Ga10xMem::flush_l2_sysmem`).
 pub(crate) fn flush_l2_sysmem(gpu_id: u32) -> bool {
+    if dma_quarantined(gpu_id) {
+        return false;
+    }
     for s in SLOTS.iter() {
         if s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
             let p = s.gpu.load(Ordering::Relaxed);
@@ -3407,6 +3412,8 @@ mod tests {
         SLOTS[0].state.store(QUARANTINED, Ordering::Release);
 
         assert!(dma_quarantined(gpu_a));
+        // no flush can stop its DMA: a cacheable release must keep the pages
+        assert!(!flush_l2_sysmem(gpu_a));
         assert_eq!(quarantine_state(gpu_a), PM_QUARANTINE_PERMANENT);
         assert_eq!(
             nv_rs_gpu_pm_quarantine_state(gpu_a),
@@ -3417,6 +3424,7 @@ mod tests {
 
         // Unaffected GPU remains clean.
         assert!(!dma_quarantined(gpu_b));
+        assert!(flush_l2_sysmem(gpu_b));
         assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_b), PM_QUARANTINE_NONE);
         assert_eq!(end(gpu_b, false), Ok(()));
 

@@ -917,8 +917,11 @@ pub const fn mmu_invalidate_reg_val(all_pdb: bool, downgrade: bool) -> u32 {
 /// 1. `kbusSendSysmembar` (`fb_flush`),
 /// 2. `NV_UFLUSH_L2_FLUSH_DIRTY` (`0x70010`) = `1`, poll `PENDING|OUTSTANDING` (`& 3 == 0`),
 /// 3. `NV_VIRTUAL_FUNCTION_PRIV_L2_SYSMEM_INVALIDATE` (`0xb80f00`) = `1`, poll `& 3 == 0`.
+///
+/// `expired` is checked after each busy read; the caller builds it from one deadline of
+/// [`L2_CACHE_OP_TIMEOUT_US`] for the whole operation, as stock does with one `GPU_TIMEOUT_DEFAULT`.
 pub fn flush_l2_sysmem_tu102<E>(
-    poll_limit: u32,
+    mut expired: impl FnMut() -> bool,
     etimedout: E,
     mut fb_flush: impl FnMut() -> core::result::Result<(), E>,
     mut wr32: impl FnMut(u32, u32),
@@ -927,19 +930,21 @@ pub fn flush_l2_sysmem_tu102<E>(
     fb_flush()?;
     for reg in [NV_UFLUSH_L2_FLUSH_DIRTY, NV_VF_PRIV_L2_SYSMEM_INVALIDATE] {
         wr32(reg, 1);
-        let mut done = false;
-        for _ in 0..poll_limit {
-            if rd32(reg) & 3 == 0 {
-                done = true;
-                break;
+        while rd32(reg) & 3 != 0 {
+            if expired() {
+                return Err(etimedout);
             }
-        }
-        if !done {
-            return Err(etimedout);
         }
     }
     Ok(())
 }
+
+/// Time limit of one L2 cache operation: 580.178.04 `_nv041574rm` arms one timeout with
+/// `_nv059509rm(pGpu+0x1e08, &t, 0, 0)` (`timeoutSet(..., GPU_TIMEOUT_DEFAULT, 0)`) and the poller
+/// `_nv041587rm` gives up when `_nv059505rm` (`gpuCheckTimeout`) returns `NV_ERR_TIMEOUT` (0x65).
+/// `GPU_TIMEOUT_DEFAULT` on Linux is `osGetTimeoutParams`: 4 s in graphics mode (the default).
+/// Evidence: `reports/ga10x-pr1010-review-rea/README.md` (F5).
+pub const L2_CACHE_OP_TIMEOUT_US: u64 = 4_000_000;
 
 /// GH100+ (MMU v3) L2 maintenance ticket registers `(issue, status)` read by `_nv041587rm`
 /// (`kmemsysCacheOp` poller, 580.178.04): the L2 clean (`0x10f810`/`0x10f814`) and the sysmem
@@ -948,21 +953,24 @@ pub const GH100_L2_CLEAN_TICKET: (u32, u32) = (0x10_f810, 0x10_f814);
 pub const GH100_L2_SYSMEM_INV_TICKET: (u32, u32) = (0xb8_0000 + 0xf10, 0xb8_0000 + 0xf14);
 
 /// One `_nv041587rm` ticket wait: read `issue` (no write; the read returns the ticket), then poll
-/// `status` until bit 31 is clear or the 31-bit distance `first - status` exceeds `0x8c`.
+/// `status` until bit 31 is clear or the 31-bit distance `first - status` exceeds `0x8c`, checking
+/// `expired` after each pending read.
 fn gh100_wait_ticket(
-    poll_limit: u32,
+    expired: &mut impl FnMut() -> bool,
     (issue, status): (u32, u32),
     rd32: &mut impl FnMut(u32) -> Option<u32>,
 ) -> core::result::Result<(), Gh100TicketError> {
     // A failed read (`None`) is never completion: freeing pages after a lost read could free pages L2 still uses.
     let first = rd32(issue).ok_or(Gh100TicketError::Read)? & 0x7fff_ffff;
-    for _ in 0..poll_limit {
+    loop {
         let st = rd32(status).ok_or(Gh100TicketError::Read)?;
         if st & 0x8000_0000 == 0 || first.wrapping_sub(st & 0x7fff_ffff) & 0x7fff_ffff > 0x8c {
             return Ok(());
         }
+        if expired() {
+            return Err(Gh100TicketError::Timeout);
+        }
     }
-    Err(Gh100TicketError::Timeout)
 }
 
 enum Gh100TicketError {
@@ -973,8 +981,9 @@ enum Gh100TicketError {
 /// GH100+/GB10x/GB20x sysmem `FB_CACHE_EVICT`: `_nv041574rm` (`kmemsysCacheOp` for MMU v3) =
 /// pre-flush (`fb_flush`; not proven identical to the original kbus +0x398 pre-flush), then the
 /// L2 clean ticket (`0x10f810`) and the sysmem invalidate ticket (`0xb80f10`), in that order.
+/// Both tickets share one deadline (`expired`), as stock passes one timeout to both waits.
 pub fn flush_l2_sysmem_gh100<E: Copy>(
-    poll_limit: u32,
+    mut expired: impl FnMut() -> bool,
     etimedout: E,
     eio: E,
     mut fb_flush: impl FnMut() -> core::result::Result<(), E>,
@@ -982,7 +991,7 @@ pub fn flush_l2_sysmem_gh100<E: Copy>(
 ) -> core::result::Result<(), E> {
     fb_flush()?;
     for t in [GH100_L2_CLEAN_TICKET, GH100_L2_SYSMEM_INV_TICKET] {
-        match gh100_wait_ticket(poll_limit, t, &mut rd32) {
+        match gh100_wait_ticket(&mut expired, t, &mut rd32) {
             Ok(()) => {}
             Err(Gh100TicketError::Read) => return Err(eio),
             Err(Gh100TicketError::Timeout) => return Err(etimedout),
@@ -8155,7 +8164,7 @@ mod tests {
         let mut log = [0u32; 8];
         let mut n = 0;
         let r = flush_l2_sysmem_gh100(
-            4,
+            || false,
             -110i32,
             -5i32,
             || Ok(()),
@@ -8169,7 +8178,7 @@ mod tests {
         assert_eq!(&log[..n], &[0x10_f810, 0x10_f814, 0xb8_0f10, 0xb8_0f14]);
         // bit31 set but distance > 0x8c completes
         let r = flush_l2_sysmem_gh100(
-            4,
+            || false,
             -110i32,
             -5i32,
             || Ok(()),
@@ -8181,8 +8190,12 @@ mod tests {
         assert_eq!(r, Ok(()));
         // bit31 set and distance <= 0x8c polls until timeout
         let mut polls = 0;
+        let mut left = 3;
         let r = flush_l2_sysmem_gh100(
-            3,
+            || {
+                left -= 1;
+                left == 0
+            },
             -110i32,
             -5i32,
             || Ok(()),
@@ -8200,7 +8213,7 @@ mod tests {
         // pre-flush failure stops before any ticket read
         let mut reads = 0;
         let r = flush_l2_sysmem_gh100(
-            3,
+            || false,
             -110i32,
             -5i32,
             || Err(-7),
@@ -8213,7 +8226,7 @@ mod tests {
         assert_eq!(reads, 0);
         // a failed status read is an error, never completion (would free pages L2 still uses)
         let r = flush_l2_sysmem_gh100(
-            4,
+            || false,
             -110i32,
             -5i32,
             || Ok(()),
@@ -8221,7 +8234,7 @@ mod tests {
         );
         assert_eq!(r, Err(-5));
         // a failed issue read is an error too
-        let r = flush_l2_sysmem_gh100(4, -110i32, -5i32, || Ok(()), |_| None);
+        let r = flush_l2_sysmem_gh100(|| false, -110i32, -5i32, || Ok(()), |_| None);
         assert_eq!(r, Err(-5));
     }
 
@@ -8233,7 +8246,7 @@ mod tests {
         let mut dirty_polls = 2u32;
         let mut inval_polls = 1u32;
         let r = flush_l2_sysmem_tu102(
-            16,
+            || false,
             -110i32,
             || {
                 ops.borrow_mut().push(("fb_flush", 0u32, 0u32));
@@ -8275,8 +8288,23 @@ mod tests {
             ]
         );
 
-        let timed_out = flush_l2_sysmem_tu102(3, -110i32, || Ok(()), |_, _| {}, |_| 1);
+        // a busy flush fails only once the deadline passes, after one read per check
+        let (mut checks, mut reads) = (0, 0);
+        let timed_out = flush_l2_sysmem_tu102(
+            || {
+                checks += 1;
+                checks == 3
+            },
+            -110i32,
+            || Ok(()),
+            |_, _| {},
+            |_| {
+                reads += 1;
+                1
+            },
+        );
         assert_eq!(timed_out, Err(-110));
+        assert_eq!((checks, reads), (3, 3));
     }
 
     #[test]

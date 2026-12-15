@@ -10615,11 +10615,16 @@ pub(crate) fn scrub_retire(gpu: u32) {
     }
 }
 
-/// TLB invalidate of a GA10x GPU (all PDBs), after the posted BAR1 writes of video memory page tables are drained.
-/// `None`: not one; `Some(false)`: the flush or the invalidate timed out.
+/// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the flush or invalidate timed out.
+/// The downgrade form (`SYS_MEMBAR|ACK_GLOBALLY`): the UVM callers unmap, tear down or switch roots, and the
+/// GV100 arm of the same entry point issues `0x800000c3` (`_nv040663rm`); see reports/ga10x-pr1010-review-rea (F2).
 pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
     let g = ga10x::get(gpu)?;
-    let ok = g.mem.fb_flush().is_ok() & g.mem.tlb_invalidate(0).is_ok();
+    let ok = g
+        .mem
+        .fb_flush()
+        .and_then(|()| g.mem.tlb_invalidate_downgrade(0))
+        .is_ok();
     if !ok {
         crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
     }
@@ -10634,7 +10639,11 @@ pub(crate) fn ga10x_flush_all() -> (bool, bool) {
     let mut completed = true;
     ga10x::each_active(|g| {
         issued = true;
-        if !(g.mem.fb_flush().is_ok() & g.mem.tlb_invalidate(0).is_ok()) {
+        if g.mem
+            .fb_flush()
+            .and_then(|()| g.mem.tlb_invalidate_downgrade(0))
+            .is_err()
+        {
             completed = false;
             crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
         }

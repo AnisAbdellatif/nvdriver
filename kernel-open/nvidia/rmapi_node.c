@@ -918,6 +918,9 @@ struct nv_rs_rmapi_dma_map {
     u64 map_bytes;
     bool coherent;
     bool needs_sync;
+    /* Set under nv_rs_rmapi_alloc_lock when the owning pages are abandoned (L2 flush timeout): the map stays in
+     * the registry past the GPU's removal, so syncs through it first check the GPU is still bound. */
+    bool abandoned;
     unsigned long *mapped_pfn_ranks;
     unsigned long *mapped_pfn_bits;
     u64 mapped_pfn_unique;
@@ -2248,6 +2251,25 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
 u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_out);
 u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
 void nv_rs_rmapi_os_flush_gpu_cache(void);
+
+/* Whether `dev` is still the bound device of live GPU `gpu_id` (its IOMMU/DMA state can still be used). */
+static bool nv_rs_rmapi_gpu_dev_live(u32 gpu_id, struct device *dev)
+{
+    unsigned long flags;
+    bool live = false;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live && nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
+            nv_rs_rmapi_gpu_nodes[i].dev == dev) {
+            live = true;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return live;
+}
 
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
 {
@@ -4073,6 +4095,11 @@ u32 nv_rs_rmapi_os_retain_pages(u64 token)
     return ptr ? 0 : NV_RS_STATUS_INVALID_ARGUMENT;
 }
 
+static void nv_rs_rmapi_dma_map_mark_abandoned(void *dm_ptr, void *ctx)
+{
+    ((struct nv_rs_rmapi_dma_map *)dm_ptr)->abandoned = true;
+}
+
 static void nv_rs_rmapi_abandon_pages_locked(u64 token)
 {
     void *alloc = nv_rs_alloc_reg_abandon(token);
@@ -4081,6 +4108,8 @@ static void nv_rs_rmapi_abandon_pages_locked(u64 token)
     /* Keep the allocation's DMA maps marked abandoned in the registry so alias admission checks
      * still see the installed mappings, while nv_rs_rmapi_allocs_unmap_dev skips unmapping them
      * or freeing their bounce buffers while the GPU may still write through them. */
+    if (alloc)
+        nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_rmapi_dma_map_mark_abandoned, NULL);
     maps = alloc ? nv_rs_dma_reg_mark_abandoned_for_alloc(alloc) : 0;
     if (alloc)
         pr_warn("nvidia_rs: pages a GPU may still write are left allocated and mapped until reboot (token %llx, %llu DMA maps)\n",
@@ -4219,6 +4248,9 @@ static void nv_rs_dma_sync_range(struct nv_rs_rmapi_dma_map *dm,
     if (dm->coherent || !ctx->length)
         return;
     if (ctx->filter_gpu && dm->gpu_id != ctx->gpu_id)
+        return;
+    /* An abandoned map outlives its GPU's teardown: never sync through a device that was removed or rebound. */
+    if (dm->abandoned && !nv_rs_rmapi_gpu_dev_live(dm->gpu_id, dm->dev))
         return;
     if (ctx->length > U64_MAX - req_start)
         return;

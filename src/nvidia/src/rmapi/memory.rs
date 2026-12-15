@@ -7211,10 +7211,12 @@ pub fn resolve_mapping_pte_attrs(
 }
 
 /// Resolves MMU v2 sysmem PTE CPU-cache snooping (`GMMU_APERTURE_SYS_COH` vs
-/// `GMMU_APERTURE_SYS_NONCOH`), matching 580.95.05 `virt_mem_allocator_gm107.c:433-447, 1341-1350`:
-/// `NVOS46_FLAGS_CACHE_SNOOP_ENABLE` (bit 4) selects `SYS_COH` (`true`); uncached/write-combined
-/// allocations (`cpu_cache != 0`) mapped with `CACHE_SNOOP_DISABLE` use `SYS_NONCOH` (`false`).
-/// CPU-cached (`cpu_cache == 0`), shared, and RUSD allocations remain `SYS_COH` (`true`).
+/// `GMMU_APERTURE_SYS_NONCOH`). 580.178.04 `_nv026096rm` (`dmaAllocMapping_GM107`) on a non fully
+/// coherent (x86) host: `SYS_COH` iff `cpuCacheSnoop`, which for a memdesc left at
+/// `MEMDESC_CACHE_SNOOP_DEFER_TO_MAP` is `NVOS46_FLAGS_CACHE_SNOOP_ENABLE` (bit 4); evidence in
+/// `reports/ga10x-pr1010-review-rea/README.md` (F9). Divergence, safe direction: CPU-cached
+/// (`cpu_cache == 0`, or pages whose kernel mapping is not UC), shared and RUSD pages stay `SYS_COH`
+/// without the flag, where stock would pick `SYS_NONCOH` (snooping is never stale; no-snoop can be).
 pub fn resolve_sysmem_coherent(dma_flags: u32, cpu_cache: u32, shared: bool, rusd: bool) -> bool {
     const NVOS46_FLAGS_CACHE_SNOOP_ENABLE: u32 = 1 << 4;
     (dma_flags & NVOS46_FLAGS_CACHE_SNOOP_ENABLE) != 0 || cpu_cache == 0 || shared || rusd
