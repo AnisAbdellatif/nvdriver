@@ -9,7 +9,7 @@
 #    uses the GPU. AGENTS.md section 2 requires checking each driver-opening command's result before starting
 #    the next, and paired mode overlaps them: a wedged driver can strand both callers. NEVER use -P on geodd03;
 #    it is for the stock-driver laptop baseline only. The load and the event helpers run as transient
-#    systemd user units (a user systemd is required, otherwise the logger refuses; only PATH, LD_LIBRARY_PATH and the
+#    systemd user units (a user systemd 254 or later is required, otherwise the logger refuses; only PATH, LD_LIBRARY_PATH and the
 #    CUDA selection is forwarded to the load: CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_VISIBLE_DEVICES=<first index>): the load gets RuntimeMaxSec = capture window + 60 s, stopping a unit
 #    takes down all its descendants, and the result is read with `systemctl --user show`. The load's GPU identity is
 #    verified only if it prints "pci_bus_id=<bdf>" (tools/gpu_load.py does); otherwise the report says
@@ -53,7 +53,7 @@ health_gate() {
   taint=$(cat "${AC_UNPLUG_TAINT:-/proc/sys/kernel/tainted}" 2>/dev/null) || { echo "failed to read /proc/sys/kernel/tainted: stop" >&2; return 1; } # AC_UNPLUG_TAINT: test hook
   case $taint in ''|*[!0-9]*) echo "non-numeric kernel taint '$taint': stop" >&2; return 1;; esac
   if [ $((taint & 128)) -ne 0 ]; then echo "kernel oops taint ($taint): stop" >&2; return 1; fi
-  if [ "$(id -u)" -ne 0 ] && proc_hides_tasks; then
+  if [ "$(id -u)" -ne 0 ] && proc_hides_tasks "${AC_UNPLUG_MOUNTS:-}"; then
     echo "/proc is mounted with hidepid: other users' tasks are hidden, the D-state gate cannot pass (mount /proc without hidepid): stop" >&2; return 1
   fi
   procs=$(ps -eo stat,comm 2>/dev/null) || { echo "process list unavailable: stop" >&2; return 1; }
@@ -95,7 +95,7 @@ case $GPU_IDX in ''|*[!0-9]*) echo "CUDA_VISIBLE_DEVICES must be unset or start 
 {
   date -Is; uname -r; cat /proc/sys/kernel/tainted; cat /proc/driver/nvidia/version
   cat /sys/class/dmi/id/{sys_vendor,product_name,bios_version} 2>/dev/null
-} > "$OUT/before.txt" 2>&1 || { echo "cannot write $OUT/before.txt" >&2; exit 1; }
+} > "$OUT/before.txt" 2>&1 || { echo "cannot write $OUT/before.txt (or the last command of the block, a DMI file, failed)" >&2; exit 1; }
 if ! B nvidia-smi -i "$GPU_IDX" -q -d POWER,CLOCK,PERFORMANCE >> "$OUT/before.txt" 2>&1; then
   echo "baseline nvidia-smi query failed" >&2
   sync; exit 1
@@ -221,8 +221,9 @@ trap 'exit 129' HUP
 
 command -v systemd-run >/dev/null && command -v systemctl >/dev/null \
   && case $(SC is-system-running 2>/dev/null) in running|degraded) true;; *) false;; esac \
-  || { echo "no user systemd (systemd-run/systemctl --user): this logger runs its helpers and load as user units; refusing" >&2; exit 1; }
-LOAD_UNIT="" LOAD_READY=0
+  && [ "$(systemd-run --version 2>/dev/null | awk 'NR==1 {print $2 + 0}')" -ge 254 ] 2>/dev/null \
+  || { echo "no user systemd 254 or later (systemd-run/systemctl --user; --expand-environment=no needs 254): this logger runs its helpers and load as user units; refusing" >&2; exit 1; }
+LOAD_UNIT="" LOAD_READY=0 INCOMPLETE=""
 # readiness is latched whenever it is first seen (ready wait, capture loop, final wait), never cleared
 latch_ready() { [ -z "$LOAD_UNIT" ] || [ "$LOAD_READY" = 1 ] || ! grep -qE '^(gpu_load )?load_ready=1$' "$OUT/load.log" 2>/dev/null || LOAD_READY=1; }
 command -v acpi_listen >/dev/null && { run_unit acpi "$OUT/acpi_events.log" -p "RuntimeMaxSec=$((DUR + 300))" -- acpi_listen || { echo "cannot start acpi_listen unit" >&2; exit 1; }; }
@@ -230,12 +231,17 @@ run_unit udev "$OUT/uevents.log" -p "RuntimeMaxSec=$((DUR + 300))" -- udevadm mo
 run_unit klog "$OUT/kernel.log" -p "RuntimeMaxSec=$((DUR + 300))" -- journalctl -k -f -o short-precise --no-pager || { echo "cannot start journalctl unit" >&2; exit 1; }
 sleep 1
 helpers_alive || { echo "a logger helper unit (acpi_listen/udevadm/journalctl) exited at start; see $OUT/*.log" >&2; sync; exit 1; }
+if grep -qiE "not seeing messages|insufficient permissions" "$OUT/kernel.log" 2>/dev/null; then
+  INCOMPLETE="kernel.log has no kernel messages (no journal access: join adm/systemd-journal)"
+  echo "WARNING: $INCOMPLETE" | tee -a "$OUT/events.txt" >&2 || { echo "cannot record the journal warning" >&2; exit 1; }
+fi
 if [ $# -gt 0 ]; then
   health_gate || { sync; exit 1; } # the baseline and the delay above come first; re-check before the workload opens the GPU
   if ! SMI_BUS=$(B nvidia-smi -i "$GPU_IDX" --query-gpu=pci.bus_id --format=csv,noheader 2>&1); then
     echo "nvidia-smi bus id query failed: $SMI_BUS" >&2; sync; exit 1
   fi
   SMI_BUS=${SMI_BUS%%$'\n'*}
+  case $SMI_BUS in ''|*[!0-9a-fA-F:.]*) echo "unexpected nvidia-smi bus id output: $SMI_BUS" >&2; sync; exit 1;; esac
   health_gate || { sync; exit 1; }
   LOAD_UNIT="$UNIT_PREFIX-load"
   # RuntimeMaxSec gives every load a deadline: capture window plus margin, then TERM/KILL of the whole unit
@@ -276,6 +282,7 @@ Q=timestamp,power.draw,power.limit,power.max_limit,clocks.sm,clocks.mem,pstate,t
 echo "t_epoch,ac,bat_status,bat_w,$Q" > "$OUT/samples.csv" || { echo "cannot write samples.csv" >&2; exit 1; }
 # AC was read long before the load started: unplugged since then means the transition cannot be timed against the load.
 # Last thing before the prompt (nothing slow in between), so an unplug after the prompt is never refused.
+if [ -n "$LOAD_UNIT" ]; then load_verdict; [ $? -le 1 ] || { echo "the load failed before the prompt: run FAILED" >&2; sync; exit 1; }; fi # a failure after this line stays an accepted limit
 latch_ready; READY_ONLINE=$LOAD_READY # read BEFORE this AC check: readiness known while AC was last seen online
 [ "$(cat "$AC/online")" = 1 ] || { echo "AC went offline before logging started; replug and rerun" >&2; sync; exit 1; }
 echo "logging to $OUT for ${DUR}s -- UNPLUG NOW (after the load ramps up), replug at the end"
@@ -310,6 +317,7 @@ while [ "$(date +%s)" -lt "$END" ]; do
     sync; exit 1
   fi
   g=${raw%%$'\n'*}; g=${g//, /,}  # first line, ", " -> ","  (no pipe, so no masked status)
+  [ "$(tr -cd , <<<"$g" | wc -c)" -eq 9 ] || { echo "unexpected nvidia-smi sample (not 10 fields): $g" >&2; sync; exit 1; }
   echo "$ts,$ac,$st,$uw,$g" >> "$OUT/samples.csv" || { echo "cannot append to samples.csv" >&2; exit 1; }
   if [ "$ac" != "$prev" ]; then
     echo "AC $prev -> $ac at $(date +%T.%N)" | tee -a "$OUT/events.txt" || { echo "cannot write events.txt" >&2; exit 1; }
@@ -347,6 +355,10 @@ if [ -n "$LOAD_UNIT" ] && [ "$LOADED_AFTER_AC" != 1 ]; then
   echo "WARNING: process overlap of load and unplug is unverified: $w" | tee -a "$OUT/events.txt" >&2 \
     || { echo "cannot record the process overlap warning" >&2; exit 1; }
 fi
+if [ -z "$LOAD_UNIT" ] && [ "$AC_SEEN" != 1 ]; then
+  echo "WARNING: no AC unplug was seen during the capture" | tee -a "$OUT/events.txt" >&2 || { echo "cannot record the no-unplug warning" >&2; exit 1; }
+fi
 stop_units || { sync; exit 1; }
 sync "$OUT"/* || { echo "final flush of $OUT to disk failed" >&2; exit 1; }
+[ -z "$INCOMPLETE" ] || { echo "capture incomplete: $INCOMPLETE ($OUT)" >&2; exit 1; }
 echo "done: $OUT"

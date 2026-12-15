@@ -79,8 +79,10 @@ UNITS=(); unset SC_STATE SC_LOAD SC_TASKS SC_CG SC_SHOWFAIL; CGROOT=/sys/fs/cgro
 # unit handling needs a user systemd: skip visibly without one
 case $(systemctl --user is-system-running 2>/dev/null) in
   running|degraded) ;;
-  *) echo "SKIP: no user systemd, unit tests not run"; echo "ac_unplug_log helpers: ok (units skipped)"; exit 0;;
+  *) echo "SKIP: no user systemd, unit tests not run"; exit 2;; # exit 2: validate_all reports SKIP, not PASS
 esac
+sv=$(systemd-run --version 2>/dev/null | awk 'NR==1 {print $2 + 0}')
+[ "${sv:-0}" -ge 254 ] || { echo "SKIP: systemd ${sv:-?} < 254 (systemd-run --expand-environment=no), unit tests not run"; exit 2; }
 GPU_IDX=2; OUT=$T; UNIT_PREFIX="actest-$$-$(date +%s)"; LOAD_UNIT=""
 verdict_of() { # SUFFIX [-p PROP...] -- CMD: start a load unit and return its verdict after SETTLE seconds
   local s=$1; shift
@@ -126,7 +128,8 @@ for pass in 1 2 3; do stop_units 2>/dev/null && fail "unconfirmed units accepted
 [ "${UNITS[*]}" = "$MOCK-a.service $MOCK-b.service $MOCK-c.service" ] || fail "order changed: ${UNITS[*]}"
 [ "$(tr '\n' ' ' < "$ORDER")" = "$MOCK-c.service $MOCK-b.service $MOCK-a.service $MOCK-c.service $MOCK-b.service $MOCK-a.service $MOCK-c.service $MOCK-b.service $MOCK-a.service " ] || fail "stop order: $(tr '\n' ' ' < "$ORDER")"
 UNITS=(); eval "$(sed -n '/^SC() /p' "$SRC")"
-[ "$(systemctl --user list-units --all --plain --no-legend "$UNIT_PREFIX-*" | wc -l)" = 0 ] || {
+ul=$(systemctl --user list-units --all --plain --no-legend "$UNIT_PREFIX-*") || fail "systemctl list-units failed: no proof that no units are left"
+[ -z "$ul" ] || {
   systemctl --user list-units --all --plain --no-legend "$UNIT_PREFIX-*" >&2; fail "units left after stop_units"; }
 
 # end-to-end with stub binaries in a private PATH (no GPU, no real nvidia-smi): success, failure, INT and TERM
@@ -135,17 +138,25 @@ printf 1 > "$T/ps/ACAD/online"; printf Discharging > "$T/ps/BAT1/status"; printf
 cat > "$STUB/nvidia-smi" <<'S'
 #!/bin/sh
 case "$*" in
-  *pci.bus_id*) echo 00000000:01:00.0;;
-  *--query-gpu=*) echo "2026/12/15 10:00:00.000, 20.0, 80.0, 90.0, 300, 400, P8, 40, 0, 0x0";;
-  *) echo "stub nvidia-smi report";;
+  *pci.bus_id*) [ -e @T@/smistderr ] && echo "ld.so: object cannot be preloaded" >&2; echo 00000000:01:00.0;;
+  *--query-gpu=*) [ -e @T@/smifail ] && exit 1; [ -e @T@/smistderr ] && echo "ld.so: object cannot be preloaded" >&2; echo "2026/12/15 10:00:00.000, 20.0, 80.0, 90.0, 300, 400, P8, 40, 0, 0x0";;
+  *) [ -e @T@/reportfail ] && exit 1; echo "stub nvidia-smi report";;
 esac
 S
+python3 - "$STUB/nvidia-smi" "$T" <<'PY'
+import sys; p, t = sys.argv[1:3]; s = open(p).read().replace("@T@", t); open(p, "w").write(s)
+PY
 printf '#!/bin/sh\necho "nvidia 1 0"\n' > "$STUB/lsmod"
-for t in acpi_listen udevadm journalctl; do printf '#!/bin/sh\nexec sleep 600\n' > "$STUB/$t"; done
+for t in acpi_listen udevadm journalctl; do
+  printf '#!/bin/sh\n[ "%s" = journalctl ] && [ -e %s/jhint ] && echo "Hint: You are currently not seeing messages from other users and the system."\nexec sleep "$(cat %s/helperlife 2>/dev/null || echo 600)"\n' "$t" "$T" "$T" > "$STUB/$t"
+done
+# a healthy, fixed process list, taint and mounts: the host's own state must not decide this offline test
+printf '#!/bin/sh\nif [ -e %s/psD ]; then echo "D nv_open_q"; else echo "S sh"; fi\n' "$T" > "$STUB/ps"
+printf 0 > "$T/taint0"; printf 'proc /proc proc rw 0 0\n' > "$T/mounts0"; export AC_UNPLUG_TAINT=$T/taint0 AC_UNPLUG_MOUNTS=$T/mounts0
 chmod +x "$STUB"/*
-[ "$(PATH=$STUB:$PATH command -v nvidia-smi)" = "$STUB/nvidia-smi" ] || { echo "SKIP: stub binaries not executable here (noexec tmp?), end-to-end part not run"; echo "ac_unplug_log helpers: ok (e2e skipped)"; exit 0; }
+[ "$(PATH=$STUB:$PATH command -v nvidia-smi)" = "$STUB/nvidia-smi" ] || { echo "SKIP: stub binaries not executable here (noexec tmp?), end-to-end part not run"; exit 2; }
 base_of() { basename "$(ls -d "$T"/out/*/ | tail -1)"; }
-units_left() { systemctl --user list-units --all --plain --no-legend "acul-$(echo "$1" | tr -c 'A-Za-z0-9\n' '-')*" | wc -l; }
+units_left() { local o; o=$(systemctl --user list-units --all --plain --no-legend "acul-$(echo "$1" | tr -c 'A-Za-z0-9\n' '-')*") || { echo "?"; return; }; printf '%s\n' "$o" | grep -c .; } # "?" (never 0) when systemctl fails
 e2e() { # EXTRA_SH_FOR_LOAD ; runs the script with stubs, SIGNAL after N seconds if SIG is set
   rm -rf "$T/out"/*; : > "$T/e2e.out"
   python3 - "$SRC" "$T" "$STUB" "$1" "${SIG:-}" "${SIG_AFTER:-3}" <<'PY'
@@ -163,7 +174,9 @@ if unplug:
         time.sleep(unplug); open(f"{t}/ps/ACAD/online", "w").write("0")
     threading.Thread(target=pull, daemon=True).start()
 open(f"{t}/ps/ACAD/online", "w").write("1")
-p = subprocess.Popen(["bash", src, "-d", os.environ.get("E2E_D", "6"), "-i", os.environ.get("E2E_I", "0.5"), "-P", "--", "sh", "-c", load], env=env,
+args = ["bash", src, "-d", os.environ.get("E2E_D", "6"), "-i", os.environ.get("E2E_I", "0.5")]
+args += [] if os.environ.get("E2E_NOLOAD") else ["-P", "--", "sh", "-c", load]
+p = subprocess.Popen(args, env=env,
                      stdout=open(f"{t}/e2e.out", "w"), stderr=subprocess.STDOUT, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
 if sig:
     time.sleep(float(after)); p.send_signal(getattr(signal, "SIG" + sig))
@@ -199,6 +212,24 @@ bw() { rm -f "$T/ps/BAT1/power_now" "$T/ps/BAT1/current_now" "$T/ps/BAT1/voltage
 [ "$(bw 0)" = 0.000 ] || fail "battery power 0 not 0.000"
 [ "$(bw 42000000)" = 42.000 ] || fail "battery power 42000000 not 42.000"
 printf 15000000 > "$T/ps/BAT1/power_now"
+# refusal paths that stop GPU access on a sick driver / stop "done" on an incomplete capture (each must end rc 1, never "done:")
+LDR='echo pci_bus_id=0000:01:00.0; echo load_ready=1;'
+refuses() { local what=$1 pat=$2 rc=$3; shift 3; [ "$rc" -eq 1 ] && grep -q "$pat" "$T/e2e.out" && ! grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "$what (rc=$rc)"; }; }
+e2e 'echo pci_bus_id=0000:02:00.0; echo load_ready=1; sleep 5'; refuses "gpu identity mismatch" "gpu mismatch" $?
+: > "$T/psD"; e2e "$LDR sleep 3"; refuses "D-state nvidia task at the start" "D-state nvidia task" $?; rm -f "$T/psD"
+E2E_D=6 e2e "$LDR sleep 1; touch $T/psD; sleep 8"; refuses "D-state appearing mid-run" "D-state nvidia task" $?; rm -f "$T/psD"
+E2E_D=6 e2e "$LDR sleep 1; touch $T/smifail; sleep 8"; refuses "failed nvidia-smi sample" "sample query failed" $?; rm -f "$T/smifail"
+E2E_D=3 e2e "$LDR sleep 1; touch $T/reportfail; sleep 6"; refuses "incomplete final report" "final nvidia-smi report incomplete" $?; rm -f "$T/reportfail"
+: > "$T/smistderr"; e2e "$LDR sleep 3"; refuses "stderr text in the sampled value" "unexpected nvidia-smi" $?; rm -f "$T/smistderr"
+printf 3 > "$T/helperlife"; E2E_D=6 e2e "$LDR sleep 12"; refuses "helper dying mid-run" "logger helper exited" $?
+printf 5 > "$T/helperlife"; E2E_D=2 e2e "$LDR sleep 9"; refuses "helper dying in the final wait" "logger helper exited" $?; rm -f "$T/helperlife"
+: > "$T/jhint"; e2e "$LDR sleep 3"; refuses "journal without access reported complete" "capture incomplete" $?; rm -f "$T/jhint"
+e2e "$LDR exit 3"; refuses "failed load got the prompt" "failed before the prompt" $?
+! grep -q 'UNPLUG NOW' "$T/e2e.out" || fail "failed load printed UNPLUG NOW"
+# a capture without a load that saw no unplug says so
+E2E_NOLOAD=1 E2E_D=2 e2e ''; rc=$?
+[ $rc -eq 0 ] && grep -q '^done:' "$T/e2e.out" && grep -q "no AC unplug was seen" "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "no-load capture without an unplug not flagged (rc=$rc)"; }
+[ "$(units_left "$(base_of)")" = 0 ] || fail "units left after the refusal paths"
 # overlap evidence: the load must be seen running AFTER the first AC transition; a later unplug or the same interval never counts
 # ov prints the events plus the run's status; every positive case goes through okrun, so a failed run cannot pass
 ov() { UNPLUG_AT=$1 e2e "$2"; local rc=$?; D=$(ls -d "$T"/out/*/ | tail -1); [ -f "$D/events.txt" ] && cat "$D/events.txt"; echo "OV_RC=$rc"; echo "OV_DONE=$(grep -c '^done:' "$T/e2e.out")"; }

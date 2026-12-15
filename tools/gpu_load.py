@@ -14,8 +14,10 @@ if not math.isfinite(DURATION) or DURATION <= 0:  # nan/inf/zero/negative would 
 signal.alarm(math.ceil(DURATION) + 30)
 
 # Health gate from AGENTS.md section 2: never open /dev/nvidia* on a sick driver.
+# (the same check lives in tools/ac_unplug_log.sh and tools/dev_health.sh, see the comment there; GPU_LOAD_PROC is a test hook)
+PROC = os.environ.get("GPU_LOAD_PROC", "/proc")
 try:
-    with open("/proc/sys/kernel/tainted") as f:
+    with open(f"{PROC}/sys/kernel/tainted") as f:
         taint = int(f.read().strip())
 except (OSError, ValueError) as e:
     sys.exit(f"failed to read /proc/sys/kernel/tainted ({e}): stop")
@@ -23,7 +25,7 @@ if taint & 128:
     sys.exit(f"kernel oops taint ({taint}): stop")
 # hidepid hides other users' tasks, so a stuck root-owned nvidia task would be invisible to the scan below
 try:
-    with open("/proc/self/mounts") as f:
+    with open(f"{PROC}/self/mounts", errors="replace") as f:
         for ln in f:
             m = ln.split()
             if len(m) > 3 and m[1] == "/proc" and m[2] == "proc" and any(
@@ -32,9 +34,9 @@ try:
                     sys.exit("/proc is mounted with hidepid: other users' tasks are hidden, the D-state gate cannot pass (run as root): stop")
 except OSError as e:
     sys.exit(f"failed to read /proc/self/mounts ({e}): stop")
-for stat_path in glob.glob("/proc/[0-9]*/stat"):
+for stat_path in glob.glob(f"{PROC}/[0-9]*/stat"):
     try:
-        st = open(stat_path).read()
+        st = open(stat_path, errors="replace").read()
         rp = st.rfind(")")
         if rp == -1:
             continue
