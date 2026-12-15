@@ -28,6 +28,12 @@ def snapshot(root):
 
 @unittest.skipUnless(shutil.which("git"), "Git required")
 class GitIsolationTests(unittest.TestCase):
+    def test_metadata_query_ignores_invalid_home_config(self):
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / ".gitconfig").write_text("[invalid\n")
+            with patch.dict(os.environ, HOME=home, GIT_CONFIG_GLOBAL=os.devnull):
+                self.assertEqual(fixture_env()["GIT_CONFIG_GLOBAL"], os.devnull)
+
     def test_harness_and_direct_fixtures_preserve_config(self):
         policy = dict(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                       GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="fixture.marker",
@@ -53,10 +59,20 @@ class GitIsolationTests(unittest.TestCase):
         if not linked:
             gitdir = work / ".git"
             return gitdir, dict(GIT_DIR=str(gitdir), GIT_WORK_TREE=str(work), GIT_INDEX_FILE=str(gitdir / "index"))
-        ident = ["-c", "user.name=x", "-c", "user.email=x@example.invalid"]
-        self.assertEqual(git("-C", str(work), *ident, "commit", "-q", "--allow-empty", "-m", "base").returncode, 0)
-        self.assertEqual(git("-C", str(work), "worktree", "add", "-q", str(Path(tmp) / (name + "-wt"))).returncode, 0)
-        gitdir = next((work / ".git" / "worktrees").iterdir())  # what a hook inside a linked worktree exports
+        # Only the linked gitdir matters here. Avoid a seed commit and checkout
+        # (both can invoke host hooks); verify Git recognizes the common dir.
+        common = work / ".git"
+        gitdir = common / "worktrees" / "decoy"
+        gitdir.mkdir(parents=True)
+        linked_work = Path(tmp) / (name + "-wt")
+        linked_work.mkdir()
+        pointer = linked_work / ".git"
+        pointer.write_text(f"gitdir: {gitdir}\n")
+        (gitdir / "gitdir").write_text(f"{pointer}\n")
+        (gitdir / "commondir").write_text("../..\n")
+        (gitdir / "HEAD").write_text("ref: refs/heads/decoy-linked\n")
+        actual = git("-C", str(linked_work), "rev-parse", "--git-common-dir", check=True)
+        self.assertTrue((linked_work / actual.stdout.strip()).samefile(common))
         return gitdir, dict(GIT_DIR=str(gitdir))
 
     def run_under(self, args, exported):

@@ -6,8 +6,11 @@ from unittest.mock import patch
 
 def fixture_env():
     """Detach from the caller's repository without discarding its Git configuration policy."""
+    # Read-only metadata query: ignore host global/system config so an invalid file cannot break it.
+    query_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    query_env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
     names = subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True,
-                                    env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}).split()
+                                    env=query_env).split()
     # Git calls these local too, but dropping them can undo caller overrides
     # for signing and hooks. GIT_CONFIG itself can name a repo file; drop it.
     local = set(names) - {"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"}
