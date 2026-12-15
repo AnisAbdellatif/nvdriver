@@ -1694,6 +1694,10 @@ def main() -> int:
     report_out = Path(args.report_out) if args.report_out else ROOT / f"reports/vfio-guest-{tag}.json"
     if log_out.resolve() == report_out.resolve():
         ap.error("--log-out and --report-out must name different files")
+    boot_inputs = {VMLINUZ.resolve(), initramfs_path.resolve(), (out_dir / "pr3-ssdt.aml").resolve()}
+    for opt, out in (("--log-out", log_out), ("--report-out", report_out)):
+        if out.resolve() in boot_inputs:
+            ap.error(f"{opt} {out} would overwrite a generated boot input")
     log_out.parent.mkdir(parents=True, exist_ok=True)
     report_out.parent.mkdir(parents=True, exist_ok=True)
 
