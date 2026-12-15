@@ -64,6 +64,7 @@ step gsp_firmware_store python3 tests/offline/test_gsp_firmware_store.py
 step startup_provenance python3 tests/offline/test_startup_provenance.py
 step test_bind_dev_nodes python3 tests/offline/test_dev_loop_and_fw_extractor.py TestBindDevNodesArguments
 step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/gsp_image.rs
+step ga10x_parity_cleanup python3 tests/vm/test_ga10x_core_parity_cleanup.py
 step gsp_radix3_adapter python3 tests/offline/test_gsp_radix3_adapter.py
 step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/ga10x_gsp.rs
 step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts
@@ -108,7 +109,9 @@ else
     step guest_iommu python3 tools/vm/run_guest.py --iommu
 fi
 step result_gate python3 tests/vm/test_result_gate.py
-step ga10x_parity_cleanup python3 tests/vm/test_ga10x_core_parity_cleanup.py
+step run_guest_report python3 tests/vm/test_run_guest_report.py
+step git_isolation python3 tests/offline/test_git_isolation.py
+step guest_poweroff_marker python3 tests/offline/test_guest_poweroff_marker.py
 # A fresh tree needs the compat32 probe before the live control test can run.
 if [ "$SKIP_LIVE" = "1" ]; then
     skip_step live "--offline / NV_RS_SKIP_LIVE=1"
