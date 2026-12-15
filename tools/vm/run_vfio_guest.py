@@ -752,9 +752,9 @@ def lock_exclusive(name: str) -> int:
     fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except OSError as exc:
         os.close(fd)
-        raise SystemExit(f"another run holds {path}; wait for it to finish")
+        raise SystemExit(f"another run holds {path}; wait for it to finish") from exc
     return fd
 
 
@@ -1813,7 +1813,8 @@ def main() -> int:
         return 1
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
-    lock_fds = [lock_exclusive(b.replace(":", "_").replace(".", "_")) for b in sorted(bdfs)]  # held until exit
+    for b in sorted(bdfs):
+        lock_exclusive(b.replace(":", "_").replace(".", "_"))  # fd stays open (held) until exit
     # Private per-run workspace (0700, outside the 9p-exported checkout): the initramfs, the
     # staged stock modules and the PR3 table live here only for this run, so nothing is
     # shared with a concurrent run or readable by a later guest, and no path in it can be
@@ -1902,7 +1903,7 @@ def main() -> int:
     try:
         report_fd = open_output(report_out)  # held across the run: written by fd, never by name again
     except ValueError as exc:
-        raise SystemExit(f"--report-out {exc}")
+        raise SystemExit(f"--report-out {exc}") from exc
     # Everything that can fail on the host side (staging, SSDT, QEMU layout, outputs) is done
     # before the first unbind, so a refusal never leaves a GPU detached from its host driver.
     ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
