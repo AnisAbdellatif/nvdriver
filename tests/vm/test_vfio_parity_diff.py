@@ -635,7 +635,7 @@ class VfioParityDiffTests(unittest.TestCase):
                 r, _ = self._arm(p, f"r{i}", "rust", config={**base, key: other})
                 self.assertIn("same experiment", self._cli(self._co(s, r, "--out-dir", str(p / "o"))), key)
     def test_comparison_with_no_recognised_workload_evidence_fails(self) -> None:
-        base = ("<nvidia_smi_log><driver_version>1</driver_version><gpu><x>1</x></gpu></nvidia_smi_log>\n"
+        base = ("<nvidia_smi_log><driver_version>1</driver_version><gpu id=\"g0\"><x>1</x></gpu></nvidia_smi_log>\n"
                 f"{vdiff.HWMON_START}\nnvdriver:temp1_input=1\n{vdiff.HWMON_END}\n")
         ok = {"state": "passed", "passed": True}
         res = _compare(ok, base, ok, base)  # nothing but telemetry: proves nothing
@@ -835,6 +835,23 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertIn("nothing was exercised", json.dumps(res))
         self.assertFalse(_compare(ok, good, ok, skip)["passed"])
         self.assertTrue(_compare(ok, good, ok, good)["passed"])
+
+    def test_smi_gpu_ids_name_the_devices_and_must_match_be_present_and_unique(self) -> None:
+        ok = {"state": "passed", "passed": True}
+        def log(attr: str, n: int = 1) -> str:
+            blk = _smi_block("1530 MHz")
+            gpu = blk[blk.index("<gpu"):blk.index("</gpu>") + len("</gpu>")]
+            gpu = gpu.replace(gpu[:gpu.index(">") + 1], f"<gpu{attr}>", 1)
+            return "PASS a\n" + blk.replace(blk[blk.index("<gpu"):blk.index("</gpu>") + 6], gpu * n)
+        base = log(' id="00000000:00:04.0"')
+        self.assertTrue(_compare(ok, base, ok, base)["passed"])
+        other = _compare(ok, base, ok, log(' id="00000000:00:05.0"'))      # same child fields, different device
+        self.assertFalse(other["passed"])
+        self.assertIn("smi.gpus[0].gpu_id", [d["field"] for d in other["strict_diffs"]])
+        for bad in (log(""), log(' id=""'), log(' id="00000000:00:04.0"', 2)):    # missing, empty, duplicated: refused even if equal
+            res = _compare(ok, bad, ok, bad)
+            self.assertFalse(res["passed"])
+            self.assertTrue(any(d["field"].startswith("smi.gpu_id.") for d in res["strict_diffs"]))
 
     def test_a_verdict_must_be_final_boolean_and_agree_with_its_state(self) -> None:
         import hashlib

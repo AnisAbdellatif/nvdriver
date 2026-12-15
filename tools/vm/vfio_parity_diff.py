@@ -113,7 +113,7 @@ def parse_nvidia_smi_xml(xml_text: str) -> dict[str, Any]:
         root = ET.fromstring(xml_text[start : end + len("</nvidia_smi_log>")])
     except ET.ParseError:
         return {}
-    gpus = [_xml_to_dict(gpu) for gpu in root.findall("gpu") if len(gpu)]
+    gpus = [{"gpu_id": gpu.get("id"), **_xml_to_dict(gpu)} for gpu in root.findall("gpu") if len(gpu)]  # the attribute names the device
     if not gpus:
         return {}
     ts = root.findtext("timestamp")
@@ -442,6 +442,10 @@ def compare_artifacts(
 
     if stock_smi and rust_smi:
         smi_strict, smi_volatile = diff_nested(stock_smi, rust_smi, prefix="smi")
+        for arm, smi in (("stock", stock_smi), ("rust", rust_smi)):  # each GPU must be named, once
+            ids = [g.get("gpu_id") for g in smi["gpus"]]
+            if None in ids or "" in ids or len(set(ids)) != len(ids):
+                smi_strict.append({"field": f"smi.gpu_id.{arm}", "problem": f"GPU ids missing or duplicated: {ids}"})
     else:
         smi_strict = [{"field": "smi", "stock": bool(stock_smi), "rust": bool(rust_smi)}]
         smi_volatile = []
