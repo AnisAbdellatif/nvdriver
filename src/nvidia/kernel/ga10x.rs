@@ -613,7 +613,7 @@ impl Ga10xGpu {
         !self.gsp.is_null()
             && unsafe {
                 (*self.gsp).display_fused_off
-                    || nv_rs_core::gpu::ga10x_gsp::never_has_display((*self.gsp).fw_family)
+                    || nv_rs_core::gpu::ga10x_gsp::never_has_display(&(*self.gsp).boot_id)
             }
     }
 
@@ -3295,7 +3295,7 @@ mod tests {
     #[test]
     fn the_display_fact_follows_the_chip_and_its_fuse() {
         use nv_rs_abi::{CardInfo, Wire};
-        use nv_rs_core::{gpu::{chip_arch::BootId, gsp_boot::GspFirmwareChipFamily}, rmapi::{gpu::GpuFacts, system::Gpu}};
+        use nv_rs_core::{gpu::chip_arch::BootId, rmapi::{gpu::GpuFacts, system::Gpu}};
         const GPU_ID: u32 = 0xec00_0112;
         #[derive(Clone, Copy)]
         enum Stock { ReadsFuse, Never, Always }
@@ -3311,6 +3311,7 @@ mod tests {
             (0x1a30_00a1, Never),     // GB110
             (0x1a40_00a1, Never),     // GB112
             (0x1ab0_00a1, ReadsFuse), // GB10B
+            (0x1ac0_00a1, ReadsFuse), // GB10C: not known to 580.178.04, as in 620.70.06
             (0x1b20_00a1, ReadsFuse), // GB202
             (0x1bb0_00a1, Always),    // GB20B
             (0x1bc0_00a1, Always),    // GB20C
@@ -3325,7 +3326,7 @@ mod tests {
                 let mut gsp = crate::ga10x_gsp::alloc_state().unwrap();
                 let gsp = gsp.get();
                 let boot = BootId::from_pmc_boot(0, boot42);
-                gsp.fw_family = GspFirmwareChipFamily::from_boot_id(&boot);
+                gsp.boot_id = boot;
                 gsp.display_fused_off = fw::display_fused_off(&boot, |_| fuse);
                 let facts = with_test_control_gpu(GPU_ID, gsp, || unsafe { crate::rmapi_node::query_gpu_hw_facts(GPU_ID) });
                 let present = match stock {

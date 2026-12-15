@@ -147,5 +147,10 @@ Every ALLOC_DEVICE handle has a device behind it, and so a number: without one t
 - word 2 mask `0xc00` (GB20B/GB20C, 0xbf51fd): `.text+0xbf2a10`, returns 1.
 - everything else (GA100, GH100, GB100, GB102, GB110, GB112): `.text+0xbfb400`, returns 0.
 
+GB10C (arch 0x1a, implementation 0xc) is not a chip 580.178.04 knows: the function that numbers the chips (`_nv006052rm`,
+objdump of `nv-kernel.o_binary`, 0xbf2514 to 0xbf257a) has only implementations 0, 2, 0xb, 3 and 4 for arch 0x1a, and 0xc
+falls through. So there is no 580 behaviour to match, and the fuse decides, as before this change. Supporting evidence
+only: the open source of 620.70.06 lists the chip and reads its fuse (`g_gpu_nvoc.c`, `gpuFuseSupportsDisplay_GB100`).
+
 `never_has_display` is this last group. Only the display capability reported to KMS (`query_gpu_hw_facts`) uses it;
 runtime PM and the boot memory layout do not. The layout is unchanged by this PR, except that GB20B and GB20C no longer read the fuse (`display_fused_off`).
