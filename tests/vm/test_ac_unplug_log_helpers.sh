@@ -8,8 +8,8 @@ trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 eval "$(sed -n '/^stop_group() {/,/^}/p' "$SRC")"
 eval "$(sed -n '/^B() {/,/^}/p' "$SRC")"
-eval "$(sed -n '/^snap_group() {/,/^}/p' "$SRC")"
-GROUP_SNAP=""
+eval "$(sed -n '/^ANCHOR_ARG=/p' "$SRC")"
+eval "$(sed -n '/^launch_load() /p;/^group_workers() /p' "$SRC")"
 eval "$(sed -n '/^norm_bdf() {/,/^}/p' "$SRC")"
 
 # stop_group kills a worker that outlives its wrapper (same session/group), and reports success
@@ -17,7 +17,7 @@ eval "$(sed -n '/^norm_bdf() {/,/^}/p' "$SRC")"
 setsid bash -c 'trap "" TERM; sleep 300 & exit 0' >/dev/null 2>&1 & P=$!
 sleep 0.5
 pgrep -g "$P" >/dev/null || fail "worker group did not start"
-LOAD_PID=""; GROUP_SNAP=$(snap_group "$P"); stop_group "$P" || fail "stop_group rc"
+LOAD_PID=""; stop_group "$P" || fail "stop_group rc"
 pgrep -g "$P" >/dev/null && fail "worker survived stop_group"
 
 # B passes output and the exit status through, even a nonzero one
@@ -32,17 +32,23 @@ hid rw,hidepid=ptraceable || fail "hidepid=ptraceable"
 hid rw,hidepid=off && fail "hidepid=off"
 hid rw && fail "no hidepid"
 
-# after the leader is reaped, a group none of whose recorded members lives is never signalled (id reuse)
-setsid sleep 300 & F=$!; sleep 0.3
-LOAD_PID=""
-GROUP_SNAP="999999 Thu Jan  1 00:00:00 2099"
-stop_group "$F" 2>/dev/null; [ $? -eq 0 ] || fail "reused-id refusal rc"
-kill -0 "$F" 2>/dev/null || fail "group with no recorded member was signalled"
-GROUP_SNAP=""
-stop_group "$F" 2>/dev/null && fail "unverifiable group reported success"
-kill -0 "$F" 2>/dev/null || fail "unverifiable group was signalled"
-GROUP_SNAP=$(snap_group "$F"); stop_group "$F" || fail "recorded member group not stopped"
-{ wait "$F"; } 2>/dev/null; kill -0 "$F" 2>/dev/null && fail "recorded member group survived"
+# anchored launch: the group outlives the leader, so its id cannot be recycled; the anchor is the only member left
+OUT=$T
+launch_load bash -c 'sleep 300 & exit 0'; L=$!; sleep 0.5
+wait "$L" 2>/dev/null
+group_workers "$L" >/dev/null || fail "worker of an exited leader not listed"
+kill -0 -- -"$L" 2>/dev/null || fail "group vanished with the leader"
+launch_load true; L2=$!; sleep 0.5; wait "$L2" 2>/dev/null
+group_workers "$L2" >/dev/null && fail "anchor counted as a worker"
+kill -0 -- -"$L2" 2>/dev/null || fail "anchor missing after the leader exited"
+LOAD_PID=""; stop_group "$L2" || fail "anchor not stopped"
+kill -0 -- -"$L2" 2>/dev/null && fail "anchor survived stop_group"
+stop_group "$L" || fail "worker group not stopped"
+pgrep -g "$L" >/dev/null && fail "worker survived"
+# the load itself keeps default TERM handling (only the anchor ignores it)
+launch_load sleep 300; L3=$!; sleep 0.5
+kill -TERM "$L3"; sleep 0.5; kill -0 "$L3" 2>/dev/null && { ps -o stat= -p "$L3" | grep -q Z || fail "load inherited the anchor's TERM ignore"; }
+LOAD_PID=""; stop_group "$L3"; { wait "$L3"; } 2>/dev/null
 
 # bus ids from nvidia-smi (8-digit domain) and CUDA (4-digit) compare equal, a different one does not
 [ "$(norm_bdf 00000000:01:00.0)" = "$(norm_bdf 0000:01:00.0)" ] || fail "norm_bdf equal"

@@ -91,7 +91,6 @@ sync
 PIDS=()
 LOAD_PID=""
 LOAD_PGID=""  # survives the leader being reaped: workers of the group may outlive it
-GROUP_SNAP="" # "pid start-time" of the members seen when the leader was reaped
 # PCI bus id as domain(4 hex):bus:dev.fn, lowercase; nvidia-smi prints an 8-digit domain, CUDA a 4-digit one
 norm_bdf() {
   local b=${1,,} d rest
@@ -99,21 +98,14 @@ norm_bdf() {
   case $d in ''|*[!0-9a-f]*) echo "$b"; return;; esac
   printf '%04x:%s\n' "$((16#$d))" "$rest"
 }
-snap_group() { ps -o pid=,lstart= -g "$1" 2>/dev/null | awk '{$1=$1; print}' | grep .; }
+# The load runs with one TERM-ignoring anchor (sleep) in its group: while it lives the kernel cannot recycle the
+# group id, so LOAD_PGID is ours until stop_group KILLs the anchor. group_workers lists the OTHER members.
+ANCHOR_ARG=2147483647
+launch_load() { setsid bash -c '(trap "" TERM; exec sleep '"$ANCHOR_ARG"') & exec "$@"' load "$@" > "$OUT/load.log" 2>&1 & }
+group_workers() { ps -o args= -g "$1" 2>/dev/null | grep -vxF "sleep $ANCHOR_ARG"; }
 # TERM, short grace, then KILL, then reap: a workload ignoring TERM must not hang cleanup
 stop_group() {
   local pid=$1 i
-  # While the leader is unreaped its pid cannot be recycled. Once reaped, the group id is only ours while a member
-  # recorded at reap time (pid + start time) still lives; otherwise every member of ours is gone and the id may be
-  # someone else's: do not signal it.
-  if [ "${LOAD_PID:-}" != "$pid" ] && kill -0 -- -"$pid" 2>/dev/null; then
-    local now
-    if [ -z "$GROUP_SNAP" ] || ! now=$(snap_group "$pid"); then
-      echo "cannot verify group $pid belongs to our load: not signalling it" >&2; return 1
-    fi
-    grep -qxFf <(printf '%s\n' "$GROUP_SNAP") <<<"$now" || {
-      echo "group $pid has none of our load's processes (id reused): not signalling it" >&2; return 0; }
-  fi
   # the group, not just the leader: a wrapper may exit while its worker keeps loading the GPU
   # before the child has run setsid its group does not exist yet: fall back to the pid while we still own it
   kill -TERM -- -"$pid" 2>/dev/null || { [ "${LOAD_PID:-}" = "$pid" ] && kill -TERM "$pid" 2>/dev/null; } || return 0
@@ -161,7 +153,7 @@ if [ $# -gt 0 ]; then
   fi
   SMI_BUS=${SMI_BUS%%$'\n'*}
   health_gate || { sync; exit 1; }
-  setsid "$@" > "$OUT/load.log" 2>&1 &
+  launch_load "$@"
   LOAD_PID=$!; LOAD_PGID=$LOAD_PID
   echo "load pid $LOAD_PID: $*"
   # the load must report which GPU it really uses (gpu_load.py prints pci_bus_id=<bdf>); wait up to 30 s
@@ -190,8 +182,6 @@ check_load() {
     wait "$LOAD_PID"
     load_rc=$?
     LOAD_PID=""
-    # leader reaped and nobody left in the group: forget the id so a recycled one is never signalled
-    if kill -0 -- -"$LOAD_PGID" 2>/dev/null; then GROUP_SNAP=$(snap_group "$LOAD_PGID"); else LOAD_PGID=""; fi
     if [ "$load_rc" -ne 0 ]; then
       echo "load exited with status $load_rc" >&2
       sync; exit 1
@@ -239,13 +229,16 @@ if [ -n "$LOAD_PID" ] && kill -0 "$LOAD_PID" 2>/dev/null; then
   stop_group "$LOAD_PGID"; sync; exit 1
 fi
 check_load # exits 1 on a nonzero status; a load collected earlier had status 0
-if [ -n "$LOAD_PGID" ]; then # the leader is gone but a worker still runs: result unknown
+# the leader is gone: workers of its group may still run (bounded wait); anything left means result unknown
+for i in $(seq 50); do group_workers "$LOAD_PGID" >/dev/null || break; sleep 0.2; done
+if [ -n "$LOAD_PGID" ] && group_workers "$LOAD_PGID" >/dev/null; then
   echo "load leader exited but members of its group still run: result unknown, stopping them; run FAILED" >&2
   stop_group "$LOAD_PGID"; sync; exit 1
 fi
 # the wait above can be long: re-check the helpers and the driver before declaring success
 helpers_alive || { echo "a logger helper exited during the final wait; capture incomplete" >&2; sync; exit 1; }
 health_gate || { sync; exit 1; }
+if [ -n "$LOAD_PGID" ]; then stop_group "$LOAD_PGID" || { sync; exit 1; }; LOAD_PGID=""; fi # kills the anchor
 # stop and reap the helpers first so their logs are complete, then flush everything
 stop_helpers
 sync "$OUT"/* || { echo "final flush of $OUT to disk failed" >&2; exit 1; }
