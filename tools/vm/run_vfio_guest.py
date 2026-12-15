@@ -688,6 +688,7 @@ def protected_input_paths(
     prot = [VMLINUZ, initramfs_path, out_dir / "pr3-ssdt.aml", ROOT / "kernel-open/nvidia_rs.ko"]
     # Default (non-staged) stock modules and workload binaries the guest reads from /repo.
     for name in ("nvidia.ko", "nvidia-uvm.ko"):
+        prot.append(ROOT / "target/stock-580-kmods" / name)  # listed even if absent: a log must not create it
         src = resolve_host_kmod(ROOT / "target/stock-580-kmods", name)
         if src is not None:
             prot.append(src)
