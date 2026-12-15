@@ -429,7 +429,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         else:
                             self.assertIn(action, output)
 
-    def reload_display(self, old, new, saved=None, refs=1, modeset_rc=1):
+    def reload_display(self, old, new, saved=None, refs=1, modeset_rc=1, env=None):
         """Both display modules are loaded; nvidia_rs_modeset then fails to unload with modeset_rc."""
         kept = []
 
@@ -454,7 +454,7 @@ class TestDevLoopScripts(unittest.TestCase):
             kept.append(kept[0].read_text() if kept[0].exists() else None)
             return proc
 
-        with mock.patch.object(subprocess, "run", run):
+        with mock.patch.object(subprocess, "run", run), mock.patch.dict(os.environ, env or {}):
             proc, calls = self.exercise_reload("nvidia-modeset", persisted=True, setup=setup,
                                                display_failure=("nvidia_rs_modeset", modeset_rc))
         loads = [line.split()[1].rsplit("/", 2)[-2:] for line in proc.stdout.splitlines()
@@ -466,16 +466,33 @@ class TestDevLoopScripts(unittest.TestCase):
         for name, current, saved, want in (
                 ("rebuilt, copy kept", new, old, [saved_dir, "nvidia_rs_drm.ko"]),
                 ("same build", old, None, [".", "nvidia_rs_drm.ko"]),
-                ("same build, stale copy", old, new, [".", "nvidia_rs_drm.ko"]),
-                ("rebuilt, no copy", new, None, [".", "nvidia_rs_drm.ko"]),
-                ("rebuilt, stale copy", new, "ef" * 20, [".", "nvidia_rs_drm.ko"])):
+                ("same build, stale copy", old, new, [".", "nvidia_rs_drm.ko"])):
             with self.subTest(name):
                 proc, calls, loads, kept = self.reload_display(old, current, saved)
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertEqual(loads, [want])
-                self.assertEqual("no copy of the loaded" in proc.stderr, name in ("rebuilt, no copy", "rebuilt, stale copy"))
+                self.assertNotIn("no file matches", proc.stderr)
                 self.assertEqual(kept, old if want[0] == saved_dir else current)
                 self.assertIn("service:start nvidia-persistenced", calls)
+
+    def test_no_matching_drm_copy_refuses_before_any_unload(self):
+        old, new = "ab" * 20, "cd" * 20
+        for saved in (None, "ef" * 20):
+            for env in ({}, {"NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK": "0"}):
+                with self.subTest(saved=saved, env=env):
+                    proc, calls, loads, _ = self.reload_display(old, new, saved, env=env)
+                    self.assertEqual((proc.returncode, loads), (1, []), proc.stderr)
+                    self.assertIn("refusing: nothing was unloaded. Set NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK=1", proc.stderr)
+                    self.assertIn("display can stay off until a reboot", proc.stderr)
+                    self.assertNotIn("fixture-rmmod", proc.stderr)
+                    self.assertNotIn("--unbind", proc.stdout)
+                    self.assertNotIn("service:stop", calls)
+            with self.subTest(saved=saved, opted_in=True):
+                env = {"NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK": "1"}
+                proc, _, loads, kept = self.reload_display(old, new, saved, modeset_rc=0, env=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("display can stay off until a reboot", proc.stderr)
+                self.assertEqual((loads[-1][-1], kept), ("nvidia_rs_drm.ko", new))
 
     def test_successful_reload_keeps_a_copy_of_the_new_drm(self):
         proc, _, loads, kept = self.reload_display("ab" * 20, "cd" * 20, "ab" * 20, modeset_rc=0)
@@ -484,7 +501,7 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertEqual(kept, "cd" * 20)
 
     def test_modeset_in_use_stops_before_drm_is_unloaded(self):
-        proc, calls, loads, _ = self.reload_display("ab" * 20, "cd" * 20, refs=2)
+        proc, calls, loads, _ = self.reload_display("ab" * 20, "ab" * 20, refs=2)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("nothing was unloaded", proc.stderr)
         self.assertNotIn("fixture-rmmod", proc.stderr)

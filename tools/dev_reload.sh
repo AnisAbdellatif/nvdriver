@@ -18,6 +18,9 @@
 # Exit 4 comes from tools/dev_health.sh post: the module loaded but /dev/nvidiactl or /dev/nvidia0
 # does not exist (no 70-nvdriver.rules / nvdriver-devnodes.service). Bind the nodes and rerun the
 # health check; no reload retry is needed.
+# With nvidia_rs_drm loaded, the reload needs the file it was loaded from (or the copy a previous reload
+# kept), to put it back if nvidia_rs_modeset does not unload. Without one it refuses, unless
+# NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK=1 accepts that such a failure can leave this host without a display.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 # Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
@@ -103,7 +106,13 @@ if [ "$RELOAD_DRM" -ne 0 ] && [ "$RELOAD_MODESET" -ne 0 ]; then
         if [ -n "$loaded_id" ] && [ "$(file_build_id "$DRM_SAVED")" = "$loaded_id" ]; then
             DRM_RESTORE_KO=$DRM_SAVED
         else
-            echo "no copy of the loaded nvidia_rs_drm: a rollback would have to use $DRM_KO" >&2
+            echo "no file matches the loaded nvidia_rs_drm (looked at $DRM_KO and $DRM_SAVED)." >&2
+            echo "If nvidia_rs_modeset then fails to unload, the old DRM cannot be put back and the display can stay off until a reboot." >&2
+            if [ "${NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK:-}" != 1 ]; then
+                echo "refusing: nothing was unloaded. Set NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK=1 to accept that risk once." >&2
+                exit 1
+            fi
+            echo "continuing without a rollback copy (NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK=1)" >&2
         fi
     fi
 fi
