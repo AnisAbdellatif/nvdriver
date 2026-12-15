@@ -114,6 +114,40 @@ def _present(dir_fd: int, name: str) -> bool:
         return False
     return True
 
+def trusted_dir_problem(path: Path) -> Optional[str]:
+    """None when every component of the resolved `path` (itself and each ancestor up to /) belongs to root, the
+    effective user or the invoking sudo user and cannot be replaced by anyone else: a group/other-writable
+    component is accepted only with the sticky bit. Otherwise the reason."""
+    ok_uids = {0, os.geteuid()}
+    if os.environ.get("SUDO_UID", "").isdigit():
+        ok_uids.add(int(os.environ["SUDO_UID"]))
+    cur = Path(os.path.realpath(path))
+    while True:
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            return f"{cur}: {exc.strerror}"
+        if st.st_uid not in ok_uids:
+            return f"{cur} is owned by uid {st.st_uid}"
+        if st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+            return f"{cur} is group/other-writable without the sticky bit"
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
+def open_trusted_dir(path: Path) -> int:
+    """Open the directory `path` once (O_NOFOLLOW on the resolved name) after the ancestry check; the caller
+    works through the returned fd, never through the name again. FileNotFoundError when it does not exist."""
+    real = Path(os.path.realpath(path))
+    fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    problem = trusted_dir_problem(real)
+    if problem:
+        os.close(fd)
+        raise ValueError(f"{path}: not a trusted directory ({problem})")
+    return fd
+
+
 def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
                         require_uvm: bool = False) -> Dict[str, Any]:
     """The only stock-module path: resolve on the host, copy into `dst_dir`, and let the guest load those bytes.
@@ -127,7 +161,8 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
     default = [Path(f"/usr/lib/modules/{kver}/updates/dkms"), ROOT / "target/stock-580-kmods"]
     for d in [override] if override else default:
         try:
-            dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            # the checkout and dkms defaults are trusted as the tool itself; a caller-named directory is not
+            dfd = open_trusted_dir(d) if override else os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except FileNotFoundError:
             continue
         except OSError as exc:
@@ -1090,48 +1125,64 @@ def root_refusal() -> Optional[str]:
     return ("the live run must be root: sudo python3 tools/vm/run_vfio_guest.py ... "
             "(--self-check works without root)")
 
+_RETAINED_DIRS: Dict[Path, int] = {}  # run directory -> fd opened when it was created; closed at exit
+
+
 def publish_json(path: Path, obj: Dict[str, Any]) -> None:
-    """Atomically replace `path` (inside this run's private directory) with `obj`: a mode-0600 temp
-    file next to it, fsync, os.replace, fsync of the directory."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    """Atomically replace `path` (inside this run's private directory) with `obj`, working through the
+    directory's retained fd: an exclusive mode-0600 temp name, fsync, rename, fsync of the directory."""
+    dfd = _RETAINED_DIRS.get(path.parent)
+    own = dfd is None
+    if own:
+        dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    tmp = f".{path.name}.{secrets.token_hex(6)}"
     try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
         with os.fdopen(fd, "w") as fh:
             fh.write(json.dumps(obj, indent=2) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-    dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
+        os.rename(tmp, path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        tmp = ""
         os.fsync(dfd)
     finally:
-        os.close(dfd)
+        if tmp:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except FileNotFoundError:
+                pass
+        if own:
+            os.close(dfd)
+
 
 def make_out_dir(arg: Optional[str], tag: str) -> Path:
-    """This run's own directory (mode 0700, never reused): `serial.log`, `report.json` and nothing from an
-    earlier run. `--out-dir` must not exist yet; the default is a fresh name under target/vfio-guest-reports."""
+    """This run's own directory (mode 0700, never reused): `serial.log`, `report.json`, `work/` and nothing from
+    an earlier run. The default is a fresh mkdtemp under /var/tmp, outside the checkout. `--out-dir` must not
+    exist yet, must resolve outside the checkout and must sit under a trusted ancestry (`trusted_dir_problem`).
+    The directory is opened once here; reports are published through that fd."""
     if arg:
-        d = Path(os.path.abspath(arg))  # relative to the caller, not to a later cd
+        want = Path(os.path.abspath(arg))  # relative to the caller, not to a later cd
+        parent = Path(os.path.realpath(want.parent))
+        d = parent / want.name
+        root = Path(os.path.realpath(ROOT))
+        if d == root or root in d.parents:
+            raise ValueError(f"--out-dir {d} is inside the checkout; the tree identity would change. Use a directory outside it")
+        problem = trusted_dir_problem(parent)
+        if problem:
+            raise ValueError(f"--out-dir {d}: untrusted parent ({problem})")
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError as exc:
+            raise ValueError(f"--out-dir {d} already exists (every run needs a fresh directory)") from exc
+        except OSError as exc:
+            raise ValueError(f"cannot create the run directory {d}: {exc.strerror}") from exc
     else:
-        d = ROOT / "target/vfio-guest-reports" / f"{time.strftime('%Y%m%dT%H%M%S')}-{tag}-{secrets.token_hex(4)}"
-    try:
-        inside = d.relative_to(ROOT)
-    except ValueError:
-        inside = None
-    if inside is not None:  # a run directory in the tree would change the tree identity it is compared by
-        r = sh(git_cmd(ROOT, "check-ignore", "-q", str(inside)),
-               check=False, timeout=60)
-        if r.returncode == 1:
-            raise ValueError(f"--out-dir {d} is inside the checkout and not git-ignored; use a directory under target/ or outside the checkout")
-    try:
-        d.parent.mkdir(parents=True, exist_ok=True)
-        os.mkdir(d, 0o700)
-    except FileExistsError as exc:
-        raise ValueError(f"--out-dir {d} already exists (every run needs a fresh directory)") from exc
-    except OSError as exc:
-        raise ValueError(f"cannot create the run directory {d}: {exc.strerror}") from exc
+        base = Path("/var/tmp") if Path("/var/tmp").is_dir() else Path(tempfile.gettempdir())
+        problem = trusted_dir_problem(base)
+        if problem:
+            raise ValueError(f"run directory parent {base}: untrusted ({problem})")
+        d = Path(tempfile.mkdtemp(prefix=f"nv-rs-vfio-{tag}-", dir=base))
+    _RETAINED_DIRS[d] = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     return d
 
 def run_lifecycle(
@@ -2324,7 +2375,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                     help="refuse (before the lock and any unbind) unless the stock nvidia.ko the guest loads has this version")
     ap.add_argument("--out-dir", default=None, metavar="DIR",
                     help="this run's own output directory (serial.log, report.json); it must not exist yet. "
-                    "Default: a fresh target/vfio-guest-reports/<time>-<bdf>-<driver>-<random>")
+                    "It must resolve outside the checkout under a trusted ancestry. Default: a fresh mkdtemp under /var/tmp")
     ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
     ap.add_argument(
         "--home-mount",

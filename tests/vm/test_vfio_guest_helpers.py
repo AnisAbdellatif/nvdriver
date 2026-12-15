@@ -27,6 +27,17 @@ sys.path.insert(0, str(ROOT / "tools/vm"))
 
 import run_vfio_guest as vfio
 
+_OLD_UMASK = None
+
+
+def setUpModule() -> None:  # the trusted-ancestry rule judges modes: do not depend on the caller's umask
+    global _OLD_UMASK
+    _OLD_UMASK = os.umask(0o022)
+
+
+def tearDownModule() -> None:
+    os.umask(_OLD_UMASK)
+
 
 class TestVfioGuestHelpers(unittest.TestCase):
     def test_resolve_and_stage_uncompressed_and_gzip_kmods(self) -> None:
@@ -712,19 +723,23 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             vfio.vfio_slot_device_args("0000:01:00.1", ["0000:01:00.2"], "rp0")
 
-    def test_each_run_gets_a_fresh_private_directory(self) -> None:
+    def test_each_run_gets_a_fresh_private_directory_outside_the_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td) / "a/run"
+            (Path(td) / "a").mkdir()
             self.assertEqual(vfio.make_out_dir(str(d), "t"), d)
             self.assertEqual(d.stat().st_mode & 0o777, 0o700)
             with self.assertRaises(ValueError):
-                vfio.make_out_dir(str(d), "t")  # never reused
-            with mock.patch.object(vfio, "ROOT", Path(td)):
-                a, b = vfio.make_out_dir(None, "t"), vfio.make_out_dir(None, "t")
+                vfio.make_out_dir(str(d), "t")
+            a, b = vfio.make_out_dir(None, "t"), vfio.make_out_dir(None, "t")
             self.assertNotEqual(a, b)
-            self.assertEqual(a.parent, Path(td) / "target/vfio-guest-reports")
+            self.assertEqual(a.parent, Path("/var/tmp"))
+            self.assertEqual(a.stat().st_mode & 0o777, 0o700)
+            for x in (a, b):
+                x.rmdir()
         import inspect
         self.assertNotIn('"reports/vfio-guest-', inspect.getsource(vfio._main))
+
     def test_stream_log_is_created_exclusively(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             log = Path(td) / "s.log"
@@ -1352,7 +1367,7 @@ class MainEndToEndTests(unittest.TestCase):
                 mock.patch.object(vfio, "build_qemu_cmd", fake_qemu), mock.patch.object(vfio, "ensure_all_vfio_bound", ens), \
                 mock.patch.object(vfio, "run_qemu_streaming", stream), mock.patch.object(vfio, "run_lifecycle", lifecycle), \
                 mock.patch.object(vfio, "module_version", lambda ko: "580.178.04"), \
-                mock.patch.dict(os.environ, {"NV_RS_VM_CPU": "host"}), mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(os.environ, {"NV_RS_VM_CPU": "host", "SUDO_UID": str(os.getuid())}), mock.patch.object(sys, "argv", argv), \
                 contextlib.redirect_stdout(out):
             if signal_after:
                 threading.Timer(signal_after, lambda: setattr(flag, "signum", signal.SIGTERM)).start()
@@ -2059,19 +2074,66 @@ class RunDirectoryDesignTests(unittest.TestCase):
             vfio.tree_identity(repo)
             self.assertEqual((repo / ".git/index").read_bytes(), before)
 
-    def test_out_dir_inside_the_checkout_must_be_git_ignored(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            repo = self._git_repo(td)
-            with mock.patch.object(vfio, "ROOT", repo):
-                with self.assertRaisesRegex(ValueError, "not git-ignored"):
-                    vfio.make_out_dir(str(repo / "reports/run1"), "t")
-                (repo / ".gitignore").write_text("ign\ntarget/\n")
-                self.assertTrue(vfio.make_out_dir(None, "t").is_dir())  # default: under target/, ignored
-                self.assertTrue(vfio.make_out_dir(str(repo / "ign/run"), "t").is_dir())
+    def test_out_dir_inside_the_checkout_is_refused_even_through_links_and_dotdot(self) -> None:
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as other:
-            with mock.patch.object(vfio, "ROOT", Path(td)):  # not a git checkout: the tree is unknown anyway
-                self.assertTrue(vfio.make_out_dir(str(Path(td) / "x"), "t").is_dir())
-                self.assertTrue(vfio.make_out_dir(str(Path(other) / "x"), "t").is_dir())
+            repo = Path(td) / "repo"
+            (repo / "target").mkdir(parents=True)
+            (Path(other) / "ln").symlink_to(repo / "target")
+            with mock.patch.object(vfio, "ROOT", repo):
+                for arg in (repo / "target/run", repo / "x", repo / "target/../run2",
+                            Path(other) / "ln/run3", repo):
+                    with self.assertRaisesRegex(ValueError, "inside the checkout"):
+                        vfio.make_out_dir(str(arg), "t")
+                self.assertEqual(list((repo / "target").iterdir()), [])
+                self.assertTrue(vfio.make_out_dir(str(Path(other) / "ok"), "t").is_dir())
+
+    def test_trusted_dir_problem_names_untrusted_owners_and_replaceable_ancestors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "a/b").mkdir(parents=True)
+            self.assertIsNone(vfio.trusted_dir_problem(p / "a/b"))
+            os.chmod(p / "a", 0o777)  # anyone can replace b
+            self.assertIn("writable", vfio.trusted_dir_problem(p / "a/b"))
+            os.chmod(p / "a", 0o1777)  # sticky: like /tmp
+            self.assertIsNone(vfio.trusted_dir_problem(p / "a/b"))
+            os.chmod(p / "a", 0o700)
+            with mock.patch.object(vfio.os, "geteuid", return_value=4242), \
+                 mock.patch.dict(os.environ, {"SUDO_UID": ""}):
+                self.assertIn("owned by uid", vfio.trusted_dir_problem(p / "a/b"))
+            me = os.getuid()
+            with mock.patch.object(vfio.os, "geteuid", return_value=4242), \
+                 mock.patch.dict(os.environ, {"SUDO_UID": str(me)}):
+                self.assertIsNone(vfio.trusted_dir_problem(p / "a/b"))  # the invoking sudo user is trusted
+            (p / "link").symlink_to(p / "a")
+            os.chmod(p / "a", 0o777)
+            self.assertIn("writable", vfio.trusted_dir_problem(p / "link/b"))  # judged on the resolved path
+
+    def test_out_dir_and_stock_dir_under_a_replaceable_parent_are_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "w").mkdir()
+            os.chmod(p / "w", 0o777)
+            with mock.patch.object(vfio, "ROOT", p / "repo"):
+                with self.assertRaisesRegex(ValueError, "untrusted parent"):
+                    vfio.make_out_dir(str(p / "w/run"), "t")
+            self.assertFalse((p / "w/run").exists())
+            (p / "w/stock").mkdir()
+            (p / "w/stock/nvidia.ko").write_bytes(b"x")
+            with self.assertRaisesRegex(ValueError, "not a trusted directory"):
+                vfio.stage_stock_modules(p / "w/stock", "k", p / "dst")
+            self.assertFalse((p / "dst/nvidia.ko").exists())
+
+    def test_reports_are_published_through_the_retained_directory_fd(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = vfio.make_out_dir(str(Path(td) / "run"), "t")
+            moved = Path(td) / "moved"
+            os.rename(d, moved)  # the name now resolves to nothing; the retained fd still names the run dir
+            evil = Path(td) / "run"
+            evil.mkdir()
+            vfio.publish_json(d / "report.json", {"state": "started"})
+            self.assertEqual(json.loads((moved / "report.json").read_text())["state"], "started")
+            self.assertEqual(list(evil.iterdir()), [])
+            self.assertEqual([x.name for x in moved.iterdir()], ["report.json"])  # no temp file left
 
     def test_tree_identity_is_unknown_when_git_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2153,6 +2215,7 @@ class RunDirectoryDesignTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             old = os.getcwd()
             os.chdir(td)
+            (Path(td) / "rel").mkdir()
             try:
                 d = vfio.make_out_dir("rel/run", "t")
             finally:
