@@ -34,6 +34,7 @@ HWMON_END = "NV_PARITY_HWMON_END"
 SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK)\b|(GA10X_CUDA_SMOKE_PASS)|(GA10X_CUDA_SMOKE_FAIL):?)\s*(.*)$")
 BASELINE_STOCK_VERSION = "580.178.04"  # the only stock driver this parity baseline is defined against
 GSP_UP_RE = re.compile(r"ga10x:\s*GSP-RM up:.*?result\s+([0-9a-fA-F]+)\s+")
+DEVICE_LINE_RE = re.compile(r"^DEVICE:\s+(.+)$")  # name, compute capability, VRAM: must be the same device
 PARITY_LINE_RE = re.compile(r"^\s*(PASS|FAIL|SKIP)\s+([A-Za-z0-9_.:-]+)(?:\s+(.*))?$")
 
 VOLATILE_SMI_FIELDS = {
@@ -154,6 +155,12 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
             name = sm.group(1) or sm.group(3) or sm.group(4)
             status, detail = ("FAIL" if sm.group(4) else "PASS"), sm.group(5).strip()
             m = None
+        dm = DEVICE_LINE_RE.match(s)
+        if dm and not (m or sm):
+            m, sm = None, None
+            checks["DEVICE" if "DEVICE" not in checks else f"DEVICE#{sum(k.startswith('DEVICE') for k in checks) + 1}"] = {
+                "status": "INFO", "detail": dm.group(1).strip()}
+            continue
         if m or sm:
             # Every occurrence is its own instance (per-GPU repeats of one check name must not
             # overwrite each other): name, name#2, name#3 ... in log order.
@@ -385,16 +392,17 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             out.append({"field": f"config.tree.{arm}", "problem": "the checkout's identity is unknown (git failed or the report predates it)"})
         if (cfg.get("home_mount") or cfg.get("extra_blk")) and not same_invocation:
             out.append({"field": f"config.host_inputs.{arm}", "problem": (
-                "--home-mount/--extra-blk contents are not hashed: compare only arms run in one parity invocation")})
+                "--home-mount/--extra-blk contents are not hashed, so such reports are refused; only the two arms of one "
+                "parity invocation (which passes neither option) are accepted")})
     return out
 
 
 # A check detail is compared as text, except what may legitimately differ between two runs of one workload:
-# a number with a unit, and the existing volatile fields (elapsed_ms, duration_ms). Hex digests, integers
+# a number with a clock/power/temperature/time unit (sizes and percentages are not volatile), and the existing volatile fields (elapsed_ms, duration_ms). Hex digests, integers
 # without a unit and all words must be equal.
 _VOLATILE_DETAIL = re.compile(
     r"\b(?:elapsed_ms|duration_ms)=-?\d+(?:\.\d+)?"
-    r"|(?<![\w.])-?\d+(?:\.\d+)?\s*(?:MiB|GiB|KiB|MB|GB|W|C|MHz|GHz|ms|us|%)(?!\w)")
+    r"|(?<![\w.])-?\d+(?:\.\d+)?\s*(?:W|C|MHz|GHz|ms|us)(?!\w)")
 
 
 def _detail_signature(detail: str) -> str:
@@ -481,6 +489,8 @@ def compare_artifacts(
         r_prefix = None
     stock_metrics = extract_telemetry_metrics(stock_smi, stock_hwmon, stock_report, stock_log, prefix_gpu_id=s_prefix)
     rust_metrics = extract_telemetry_metrics(rust_smi, rust_hwmon, rust_report, rust_log, prefix_gpu_id=r_prefix)
+    missing_hw = sorted(set(stock_metrics["hwmon_channels"]) - set(rust_metrics["hwmon_channels"]))
+    hwmon_strict = [{"field": "hwmon.missing_in_rust", "channels": missing_hw}] if missing_hw else []  # a gap, not telemetry
 
     passed = (
         bool(stock_report.get("passed"))
@@ -490,6 +500,7 @@ def compare_artifacts(
         and len(check_regressions) == 0
         and len(evidence_strict) == 0
         and len(config_strict) == 0
+        and len(hwmon_strict) == 0
         and not stock_wl["suite_failed"]
         and not rust_wl["suite_failed"]
     )
@@ -522,7 +533,7 @@ def compare_artifacts(
                 else None
             ),
         },
-        "strict_diffs": smi_strict + suite_strict + evidence_strict + config_strict,
+        "strict_diffs": smi_strict + suite_strict + evidence_strict + config_strict + hwmon_strict,
         "check_regressions": check_regressions,
         "not_exercised": not_exercised,
         "volatile_check_details": volatile_details,

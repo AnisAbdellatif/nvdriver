@@ -374,6 +374,28 @@ class VfioParityDiffTests(unittest.TestCase):
         for mut in (("deadbeef01", "deadbeef02"), ("n 7", "n 8")):
             self.assertFalse(_compare({"passed": True}, unit + tele, {"passed": True}, unit.replace(*mut) + tele)["passed"], mut)
 
+    def test_device_identity_and_hwmon_gaps_decide_the_verdict(self) -> None:
+        tele = _smi_block("1 MHz")
+        dev = "DEVICE: NVIDIA GeForce RTX 4070 Laptop GPU sm_89 vram_mib=7621\nPASS a\n"
+        self.assertTrue(_compare({"passed": True}, dev + tele, {"passed": True}, dev + tele)["passed"])
+        for other in ("sm_86", "vram_mib=3000", "4060"):
+            alt = dev.replace("sm_89", other) if other.startswith("sm") else dev.replace(
+                "vram_mib=7621", other) if other.startswith("vram") else dev.replace("4070", other)
+            res = _compare({"passed": True}, dev + tele, {"passed": True}, alt + tele)
+            self.assertFalse(res["passed"], other)
+        only_device = "DEVICE: x sm_89 vram_mib=1\n"
+        self.assertFalse(_compare({"passed": True}, only_device + tele, {"passed": True}, only_device + tele)["passed"])  # not evidence
+        hw = f"{vdiff.HWMON_START}\nnvidia:power1_average=12500000\nnvidia:temp1_input=41000\n{vdiff.HWMON_END}\n"
+        hw_rust = f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\n"
+        res = _compare({"passed": True}, "PASS a\n" + tele + hw, {"passed": True}, "PASS a\n" + tele + hw_rust)
+        self.assertFalse(res["passed"])
+        self.assertIn("hwmon.missing_in_rust", [d["field"] for d in res["strict_diffs"]])
+
+    def test_sizes_and_percentages_are_not_volatile(self) -> None:
+        tele = _smi_block("1 MHz")
+        for a, b in (("PASS m 1024 MiB verified 100%\n", "PASS m 0 MiB verified 0%\n"),):
+            self.assertFalse(_compare({"passed": True}, a + tele, {"passed": True}, b + tele)["passed"])
+
     def test_compare_inputs_without_compare_only_are_rejected(self) -> None:
         with mock.patch.object(vdiff, "run_vfio_arm") as arm:
             self.assertIn("require --compare-only", self._cli(["--stock-dir", "a"]))
