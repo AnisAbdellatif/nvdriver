@@ -1372,6 +1372,29 @@ class ReviewRoundTests(unittest.TestCase):
         strict, vol = vdiff.diff_nested({"t_ms": 10}, {"t_ms": 12}, prefix="x", volatile_fields={"t_ms"})
         self.assertEqual((len(strict), len(vol)), (0, 1))
 
+    def test_cr_cli_false_pass_classes_are_refused(self) -> None:
+        self.assertIn("live children", vdiff.verdict_problem({**self.OK, "live_children": [{"role": "qemu", "pid": 5}]}))
+        self.assertIsNone(vdiff.verdict_problem({**self.OK, "live_children": []}))
+        self.assertEqual(vdiff.parse_workload_summary("GA10X_CUDA_SMOKE_PASS_COUNT=0\n")["checks"], {})
+        self.assertTrue(vdiff.parse_workload_summary("GA10X_CUDA_SMOKE_PASS\n")["checks"])
+        self.assertTrue(vdiff._has_unknown(["q35", None]))
+        self.assertFalse(vdiff._has_unknown(["q35", "absent"]))
+        log = "PASS a ok\n" + _smi_block("1 MHz") + _HW
+        bad = {**_CFG, "host_userspace": {}}
+        res = vdiff.compare_artifacts({**self.OK, "bdfs": ["0000:01:00.0"], "config": bad, "stock": {"uvm_loaded": True}}, log,
+                                      {**self.OK, "bdfs": ["0000:01:00.0"], "config": bad}, log)
+        self.assertIn("config.host_userspace.stock", [d["field"] for d in res["strict_diffs"]])
+        err = vdiff._runner_error("live_unknown", "stock", mock.Mock(returncode=-9, pid=7), {"state": "started"}, "")
+        self.assertEqual(err.children, [])  # the reaped runner is no live child
+
+    def test_an_untagged_hwmon_channel_never_matches_one_of_several_cards(self) -> None:
+        two = {**self.OK, "bdfs": ["0000:01:00.0", "0000:02:00.0"], "config": dict(_CFG), "stock": {"uvm_loaded": True}}
+        smi = _smi_block("1 MHz")
+        stock = "PASS a ok\n" + smi + f"{vdiff.HWMON_START}\nnvidia@0000:01:00.0:temp1_input=1\n{vdiff.HWMON_END}\n"
+        rust = "PASS a ok\n" + smi + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=1\n{vdiff.HWMON_END}\n"
+        res = vdiff.compare_artifacts(two, stock, {k: v for k, v in two.items() if k != "stock"}, rust)
+        self.assertIn("hwmon.missing_in_rust", [d["field"] for d in res["strict_diffs"]])
+
     def test_a_missing_hwmon_block_or_a_class_change_is_not_a_pass(self) -> None:
         with_hw = "PASS a ok\n" + _smi_block("1 MHz") + _HW
         no_hw = "PASS a ok\n" + _smi_block("1 MHz")

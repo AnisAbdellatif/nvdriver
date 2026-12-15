@@ -37,7 +37,7 @@ HWMON_START = "NV_PARITY_HWMON_START"
 HWMON_END = "NV_PARITY_HWMON_END"
 
 # ga10x_cuda_smoke.py output: `NAME: OK ...`, `GA10X_CUDA_SMOKE_PASS`, `GA10X_CUDA_SMOKE_FAIL: <why>`.
-SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK)\b|(GA10X_CUDA_SMOKE_PASS)|(GA10X_CUDA_SMOKE_FAIL):?)\s*(.*)$")
+SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK)\b|(GA10X_CUDA_SMOKE_PASS)\b|(GA10X_CUDA_SMOKE_FAIL)\b:?)\s*(.*)$")
 BASELINE_STOCK_VERSION = "580.178.04"  # the only stock driver this parity baseline is defined against
 GSP_UP_RE = re.compile(r"ga10x:\s*GSP-RM up:.*?result\s+([0-9a-fA-F]+)\s+")
 DEVICE_LINE_RE = re.compile(r"^DEVICE:\s+(.+)$")  # name, compute capability, VRAM: must be the same device
@@ -388,6 +388,8 @@ def verdict_problem(report: Any) -> str | None:
     state, passed = report.get("state"), report.get("passed")
     if not isinstance(state, str) or state not in _rvg().FINAL_STATES:
         return f"report state is {state!r}, not a final verdict (passed/failed): {report.get('error') or 'run not finished'}"
+    if report.get("live_children"):
+        return "report lists live children: the run did not end cleanly"
     if type(passed) is not bool:
         return f"report `passed` is {passed!r}, not a boolean"
     if passed != (state == "passed"):
@@ -454,8 +456,10 @@ REQUIRED_CONFIG = ("cmd", "kernel_sha256", "ignored_inputs", "host_firmware", "g
 
 
 def _has_unknown(v: Any) -> bool:
-    """True when `v` is None or a dict holding a None anywhere below."""
-    return any(_has_unknown(x) for x in v.values()) if isinstance(v, dict) else v is None
+    """True when `v` is None or a dict or list holding a None anywhere below."""
+    if isinstance(v, (dict, list)):
+        return any(_has_unknown(x) for x in (v.values() if isinstance(v, dict) else v))
+    return v is None
 
 
 # The identity run_vfio_guest.tree_identity() writes: every field must be present for the checkout to be known.
@@ -488,7 +492,7 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
                 out.append({"field": f"config.{k}.{arm}", "problem": "missing or unknown in the recorded configuration"})
         if cfg.get("romfile") and not cfg.get("romfile_sha256"):
             out.append({"field": f"config.romfile_sha256.{arm}", "problem": "a ROM file was used but its hash is unknown"})
-        if "host_userspace" not in cfg or _has_unknown(cfg.get("host_userspace")):
+        if not cfg.get("host_userspace") or _has_unknown(cfg.get("host_userspace")):
             out.append({"field": f"config.host_userspace.{arm}", "problem": "missing, or a host userspace file could not be hashed"})
         tree = cfg.get("tree")
         if not isinstance(tree, dict) or not all(isinstance(tree.get(k), str) and tree.get(k) not in ("", "unknown") for k in TREE_FIELDS):
@@ -648,6 +652,8 @@ def compare_artifacts(
         if s_tagged and r_tagged:
             s_prefix: bool | None = True
             r_prefix: bool | None = True
+        elif len(stock_report.get("bdfs") or []) > 1:  # several cards: an untagged channel cannot be matched to one
+            s_prefix = r_prefix = None
         else:
             s_prefix = None if len(stock_gpu_hw) > 1 else False
             r_prefix = None if len(rust_gpu_hw) > 1 else False
@@ -827,7 +833,7 @@ def _runner_error(outcome: str, driver: str, proc: subprocess.Popen[str], runner
         text += "; the runner died in the hardware phase, so its QEMU or a host step may still be running"
         if isinstance(runner, dict) and runner.get("qemu_pidfile"):
             text += f" (QEMU's PID file: {runner['qemu_pidfile']})"
-        return rvg.QemuStillRunning(proc.pid, text, None)  # the runner is reaped: its PID is not a live child
+        return rvg.QemuStillRunning(proc.pid, text, [])  # the runner is reaped (its PID is no live child) and QEMU's is unknown
     return RuntimeError(text)
 
 
