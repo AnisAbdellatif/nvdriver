@@ -1260,7 +1260,7 @@ def dir_digest(rel: str, repo: Optional[Path] = None) -> str:
         return None
     try:
         return _hash_files(d, _walk_names(d))
-    except ValueError:
+    except (ValueError, OSError):  # a lookup or link read that fails below the top is an unknown identity, not an error
         return None
 
 LIVE_RUST_MODULE = "kernel-open/nvidia_rs.ko"  # git-ignored; a guest script (gb202_reload.sh) may insmod it from /repo
