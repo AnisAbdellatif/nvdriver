@@ -677,6 +677,40 @@ def paths_alias(a: Path, b: Path) -> bool:
         return False
 
 
+def protected_input_paths(
+    out_dir: Path,
+    initramfs_path: Path,
+    romfile: Optional[str],
+    stock_kmods_dir: Optional[str],
+    extra_blk: Sequence[str],
+) -> List[Path]:
+    """Host files the run reads or hands to QEMU; no output (log/report) may alias them."""
+    prot = [VMLINUZ, initramfs_path, out_dir / "pr3-ssdt.aml", ROOT / "kernel-open/nvidia_rs.ko"]
+    if romfile:
+        prot.append(Path(romfile))
+    if stock_kmods_dir:
+        for name in ("nvidia.ko", "nvidia-uvm.ko"):
+            src = resolve_host_kmod(Path(stock_kmods_dir), name)
+            if src is not None:
+                prot.append(src)
+    prot += [Path(spec.partition(":")[0]) for spec in extra_blk]
+    return prot
+
+
+def output_path_violation(out: Path, protected: Sequence[Path], guest_root: Path) -> Optional[str]:
+    """Reason `out` must not be used as an output file, or None. Containment in the guest root
+    (rebuilt every run) is checked lexically as well as after symlink resolution, because the
+    rebuild replaces symlinks inside it."""
+    hit = next((q for q in protected if paths_alias(out, q)), None)
+    if hit is not None:
+        return f"would overwrite {hit} (boot input / module / ROM / disk image)"
+    lex = Path(os.path.abspath(out))
+    for root in (Path(os.path.abspath(guest_root)), guest_root.resolve()):
+        if lex.is_relative_to(root) or out.resolve().is_relative_to(root):
+            return f"lies inside the guest root {guest_root}, which is rebuilt on every run"
+    return None
+
+
 def build_vfio_device_arg(
     bdf: str,
     bus: str,
@@ -1705,15 +1739,13 @@ def main() -> int:
     report_out = Path(args.report_out) if args.report_out else ROOT / f"reports/vfio-guest-{tag}.json"
     if paths_alias(log_out, report_out):
         ap.error("--log-out and --report-out must name different files")
-    protected = [VMLINUZ, initramfs_path, out_dir / "pr3-ssdt.aml"]
-    if args.romfile:
-        protected.append(Path(args.romfile))
+    protected = protected_input_paths(
+        out_dir, initramfs_path, args.romfile, args.stock_kmods_dir, args.extra_blk,
+    )
     for opt, out in (("--log-out", log_out), ("--report-out", report_out)):
-        hit = next((q for q in protected if paths_alias(out, q)), None)
-        if hit is not None:
-            ap.error(f"{opt} {out} would overwrite {hit} (boot input / ROM)")
-        if out.resolve().is_relative_to((out_dir / "root").resolve()):
-            ap.error(f"{opt} {out} lies inside the guest root {out_dir / 'root'}, which is rebuilt on every run")
+        msg = output_path_violation(out, protected, out_dir / "root")
+        if msg:
+            ap.error(f"{opt} {out}: {msg}")
     log_out.parent.mkdir(parents=True, exist_ok=True)
     report_out.parent.mkdir(parents=True, exist_ok=True)
 

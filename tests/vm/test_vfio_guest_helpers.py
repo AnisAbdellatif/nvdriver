@@ -729,6 +729,25 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             self.assertFalse(vfio.paths_alias(p / "other", p / "a"))
             self.assertFalse(vfio.paths_alias(p / "new", p / "a"))
 
+    def test_output_guard_covers_modules_disks_and_rebuilt_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            mods = p / "mods"
+            mods.mkdir()
+            (mods / "nvidia.ko.zst").write_bytes(b"z")
+            (p / "d.img").write_bytes(b"i")
+            out_dir = p / "out"
+            (out_dir / "root").mkdir(parents=True)
+            ext = p / "external"
+            ext.mkdir()
+            (out_dir / "root/bin").symlink_to(ext)
+            prot = vfio.protected_input_paths(out_dir, out_dir / "initramfs.cpio.gz", None, str(mods), [f"{p / 'd.img'}:/mnt/x"])
+            for bad in (mods / "nvidia.ko.zst", p / "d.img"):
+                self.assertIn("would overwrite", vfio.output_path_violation(bad, prot, out_dir / "root") or "")
+            # Lexically inside the rebuilt root even though the symlink resolves outside.
+            self.assertIn("guest root", vfio.output_path_violation(out_dir / "root/bin/serial.log", prot, out_dir / "root") or "")
+            self.assertIsNone(vfio.output_path_violation(p / "ok.log", prot, out_dir / "root"))
+
 
 class StockLoadBlockTests(unittest.TestCase):
     def test_drm_insmod_is_best_effort(self) -> None:
