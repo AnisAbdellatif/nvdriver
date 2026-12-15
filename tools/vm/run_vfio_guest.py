@@ -779,6 +779,15 @@ def ensure_all_vfio_bound(
             if drv == "vfio-pci":
                 continue
             try:
+                bind_entry = sys_root / "bus/pci/drivers/vfio-pci/bind"
+                if not bind_entry.exists():
+                    # A host that has never used passthrough does not have the module loaded; a module policy can also
+                    # report success without registering it. Nothing is unbound until the bind entry is really there.
+                    sh("modprobe vfio-pci")
+                    if taint_file is not None:
+                        check_oops_taint(taint_file, f"unbinding {dev}", record)
+                    if not bind_entry.exists():
+                        raise RuntimeError(f"vfio-pci has no bind entry ({bind_entry}) after modprobe; {dev} was not unbound")
                 if drv is not None:
                     if dev in separate_audio:  # validated as unbound or vfio-pci; a host driver now means it attached after
                         raise RuntimeError(
@@ -787,10 +796,6 @@ def ensure_all_vfio_bound(
                     sh(f"echo {dev} > /sys/bus/pci/drivers/{drv}/unbind")
                     if taint_file is not None:  # the unbind itself may have oopsed: no further write to this device
                         check_oops_taint(taint_file, f"writing driver_override of {dev}", record)
-                if not (sys_root / "bus/pci/drivers/vfio-pci").exists():
-                    # The driver directory this bind writes to does not exist until the module is
-                    # loaded, and a host that has never used passthrough will not have it loaded.
-                    sh("modprobe vfio-pci")
                 sh(f"echo vfio-pci > /sys/bus/pci/devices/{dev}/driver_override")
                 if taint_file is not None:
                     check_oops_taint(taint_file, f"binding {dev}", record)
@@ -803,8 +808,12 @@ def ensure_all_vfio_bound(
                     if bound_driver(dev, sys_root=sys_root) != "vfio-pci":
                         raise
             finally:
-                # re-read after every step, also after a failure at any of them
-                entry["after"] = bound_driver(dev, sys_root=sys_root)
+                # re-read after every step, also after a failure at any of them; a failed lookup must not replace
+                # the exception in flight (HostStepStuck carries the live PIDs), the driver is then recorded as unknown
+                try:
+                    entry["after"] = bound_driver(dev, sys_root=sys_root)
+                except (OSError, RuntimeError):
+                    entry["after"] = "unknown"
 
 
 def ensure_vfio_bound(
@@ -1297,6 +1306,12 @@ def all_known_and_equal(before: Any, after: Any) -> bool:
     def known(v: Any) -> bool:
         return all(known(x) for x in v.values()) if isinstance(v, dict) else v is not None
     return known(before) and known(after) and before == after
+
+def unknown_paths(v: Any) -> List[str]:
+    """The keys (file paths) of every unknown (None) value in a nested identity, so a refusal can name them."""
+    if isinstance(v, dict):
+        return [k if x is None else f"{k}: {q}" for k, x in v.items() for q in ([None] if x is None else unknown_paths(x))]
+    return []
 
 def tree_known_and_equal(before: Any, after: Any) -> bool:
     """Two identities are the same experiment only when both were actually computed ("unknown" is not equal to "unknown")."""
@@ -2927,6 +2942,10 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     companions: Dict[str, List[str]] = {}
     if args.with_companions:
         companions = {bdf: [m for m in plan if m != bdf] for bdf, plan in zip(bdfs, plans, strict=True)}
+        both = sorted(b for b in bdfs if any(b in c for o, c in companions.items() if o != b))
+        if both:  # one host function must go to one guest device: QEMU would be given it twice
+            ap.error(f"{', '.join(both)} requested as a target and also as a companion of another target with "
+                     "--with-companions; request one function per slot (host phase: nothing was locked or unbound)")
     elif audio_bdfs:  # --pass-audio alone attaches only the HDA function, not the other same-slot functions
         companions = {b: [a] for b, a in audio_bdfs.items()}
     pidfile = run_dir / "qemu.pid"
@@ -2996,7 +3015,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                               ("host_firmware", base["config"]["host_firmware"]))
                if not all_known_and_equal(v, v) or (k == "tree" and not isinstance(v, dict))]
     if unknown:  # no run can pass with an unknown identity: stop before anything is locked or unbound
-        ap.error(f"the identity of {', '.join(unknown)} is unknown (git failed, or a file could not be read); "
+        names = [p for k in unknown for p in unknown_paths(base["config"][k])][:5]
+        ap.error(f"the identity of {', '.join(unknown)} is unknown (git failed, or a file could not be read"
+                 f"{'; unreadable: ' + ', '.join(names) if names else ''}); "
                  "such a run could not pass, so nothing was locked or unbound")
 
     # Last step of "prepare": from the next line on, the lock, the unbinds and QEMU may be touched.
@@ -3053,9 +3074,14 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         why_not = [n for n, ok in (("tree", tree_unchanged), ("ignored_inputs", ignored_unchanged),
                                    ("host_inputs", host_unchanged)) if not ok]
         inputs_ok = tree_unchanged and ignored_unchanged and host_unchanged  # tree_unchanged stays about the checkout
+        try:  # a host oops while the guest ran (an unreadable taint counts) is no pass
+            check_oops_taint(taint_file, "publishing the verdict", phase["bindings"])
+            host_oops = False
+        except RuntimeError:
+            host_oops = True
         passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
             suites_passed(summaries)
-        ) and inputs_ok
+        ) and inputs_ok and not host_oops
         return {
             "passed": passed,
             "booted": booted,
@@ -3073,6 +3099,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "ignored_inputs_unchanged": ignored_unchanged,
             "host_inputs_after": host_after,
             "host_inputs_unchanged": host_unchanged,
+            "host_oops_or_unknown_taint": host_oops,
             "inputs_changed_or_unknown": why_not,  # which identity made the run not pass, when it did not
         }
 
