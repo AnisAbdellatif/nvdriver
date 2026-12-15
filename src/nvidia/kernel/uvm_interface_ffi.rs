@@ -3154,11 +3154,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                         u64::from(obj_kind)
                     };
                     if !is_video && cached {
-                        if !crate::ga10x::prepare_cached_sysmem_map(vas_gpu_id) {
+                        if !crate::ga10x::prepare_cached_sysmem_map(vas_gpu_id) { // preflight-allow: in a cfg(not(nv_rs_edu_guest)) block
                             return nv_rs_core::rmapi::status::TIMEOUT.0;
                         }
                         *l2_invalidate_at_unmap_out =
-                            crate::ga10x::uvm_l2_invalidate_at_unmap(vas_gpu_id);
+                            crate::ga10x::uvm_l2_invalidate_at_unmap(vas_gpu_id); // preflight-allow: same cfg block
                     }
                     if let Err(st) = write_external_pages(
                         pin,

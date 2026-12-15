@@ -951,7 +951,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
                 Ok(0 | ST_OBJECT_NOT_FOUND)
             );
             if freed {
-                let _ = release_kernel_vas(g, client, gsp_handle); // a failure quarantines the root
+                let _ = release_kernel_vas(g, client, gsp_handle); // preflight-allow: best-effort, a failure quarantines the root
             } else if published {
                 if let Some(v) = g
                     .objs
@@ -2846,7 +2846,7 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
     if let Some(t) = g.objs.tsg(client, object) {
         tsg_release(g, t);
     }
-    let _ = release_kernel_vas(g, client, object); // a failure quarantines the root
+    let _ = release_kernel_vas(g, client, object); // preflight-allow: best-effort, a failure quarantines the root
 }
 
 /// A client went away in GSP-RM (with everything below it).

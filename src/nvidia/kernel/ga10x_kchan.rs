@@ -826,7 +826,7 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ga10x_mem::test_regs::{set_stuck, with_regs};
+    use crate::ga10x_mem::test_regs::{set_stuck, with_regs}; // preflight-allow: module is gated in lib.rs
     use nv_rs_core::gpu::kchan::{Geometry, Handles};
 
     /// The slot of this test's channel (the kernel-unit tests run on one thread).
@@ -884,10 +884,10 @@ mod tests {
         let mut chan: KernelCeChannel = unsafe { core::mem::zeroed() };
         SLOT.store(&mut chan, Ordering::Relaxed);
         with_regs(|| {
-            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
-                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| { // preflight-allow: module is gated in lib.rs
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || { // preflight-allow: module is gated in lib.rs
                     let (mut map, root, userd) = ([0u64; 1], 0x1000_0000, 0x1000_1000);
-                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    let g = crate::ga10x::get(gpu_id).unwrap(); // preflight-allow: module is gated in lib.rs
                     g.mem.use_test_area(&mut map, root);
                     objs::test_space(g, cfg.spec.handles.client, cfg.spec.handles.vaspace, root);
                     let s = ch(g, &cfg);
