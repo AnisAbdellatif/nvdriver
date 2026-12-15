@@ -972,7 +972,7 @@ struct nv_rs_inflight_fb { struct list_head link; struct drm_framebuffer *fb; };
 struct nv_rs_drm_crtc { struct drm_crtc base; u32 head; struct delayed_work flip_retry_work; int pending_lock;
     struct nv_rs_kms_head_commit pending_commit; struct drm_framebuffer *pending_primary_fb, *pending_cursor_fb;
     struct list_head inflight_fbs; struct drm_framebuffer *active_primary_fb, *active_cursor_fb;
-    struct drm_pending_vblank_event *pending_event; bool has_pending_commit, win_update_in_flight;
+    struct drm_pending_vblank_event *pending_event; bool has_pending_commit, win_update_in_flight, vblank_on;
     u32 pending_retries; };
 #define to_nv_drm_dev(d) ((struct nv_rs_drm_device *)(d)->dev_private)
 #define to_nv_crtc(c) container_of(c, struct nv_rs_drm_crtc, base)
@@ -987,7 +987,8 @@ static int quiesces, quiesce_rc;
 static void drm_framebuffer_get(struct drm_framebuffer *f) { assert(depth == 1); f->refs++; }
 static void drm_framebuffer_put(struct drm_framebuffer *f) { f->refs--; }
 static void dma_fence_set_error(struct dma_fence *f, int e) { f->e = e; }
-static int drm_crtc_vblank_get(struct drm_crtc *c) { (void)c; return 0; }
+static int vblank_refused, vblank_offs; /* armed events wait for a vblank that never comes */
+static int drm_crtc_vblank_get(struct drm_crtc *c) { (void)c; return vblank_refused; }
 static void drm_crtc_send_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e)
 { assert(e && c->dev->event_lock == 1); sent++; }
 static void drm_crtc_arm_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e)
@@ -1018,7 +1019,12 @@ static struct { int (*commit_head)(void *, struct nv_rs_kms_head_commit *); int 
     nv_kms = { commit_head, quiesce_scanout, validate_mode };
 #define usleep_range(a, b) ((void)0)
 #define list_empty(h) ((h)->next == (h))
-#define drm_crtc_vblank_off(c) ((void)(c))
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define xchg(p, v) __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST)
+static void drm_crtc_vblank_on(struct drm_crtc *c) { (void)c; vblank_refused = 0; }
+/* Takes event_lock itself, and sends what is armed. */
+static void drm_crtc_vblank_off(struct drm_crtc *c)
+{ assert(c->dev->event_lock == 0); vblank_offs++; vblank_refused = -EINVAL; sent += armed; armed = 0; }
 %s
 static struct nv_rs_drm_device nd;
 static struct drm_device dev;
@@ -1035,7 +1041,7 @@ static nv_rs_drm_atomic_state_t state = { &crtc_state };
 static void reset(bool is_plugged, int rc)
 {
     plugged = is_plugged; commit_rc = rc;
-    commits = offs = off_rc = sent = armed = rearmed = 0;
+    commits = offs = off_rc = sent = armed = rearmed = vblank_refused = vblank_offs = 0;
     memset(&c, 0, sizeof(c));
     dev = (struct drm_device){ .unplugged = !plugged, .dev_private = &nd };
     nd.kms_dev = &nd;
@@ -1244,6 +1250,36 @@ int main(int argc, char **argv)
             }
         break;
     }
+    case 8: { /* an armed event outlives a shutdown that never reached the CRTC, until quiesce */
+        int shutdown_ok, retry, rc;
+
+        teardown = true;
+        for (shutdown_ok = 0; shutdown_ok < 2; shutdown_ok++)
+            for (retry = 0; retry < 2; retry++)
+                for (rc = 0; rc < 2; rc++) {
+                    reset(true, retry ? -EBUSY : 0);
+                    nd.num_heads = 1; nd.crtcs = &c; quiesce_rc = -EBUSY;
+                    nv_rs_crtc_atomic_enable(&c.base, &state);
+                    nv_rs_crtc_atomic_flush(&c.base, &state);
+                    if (retry) {
+                        commit_rc = 0;
+                        nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+                    }
+                    assert(armed == 1 && sent == 0 && vblank_offs == 0); /* next-vblank delivery */
+                    dev.unplugged = true;
+                    off_rc = rc ? -EIO : 0; /* the event goes also when scanout never stops */
+                    if (shutdown_ok)
+                        nv_rs_crtc_atomic_disable(&c.base, &state);
+                    assert(sent == shutdown_ok && vblank_offs == shutdown_ok);
+                    assert(nv_rs_drm_quiesce_crtcs(&nd) == !rc);
+                    assert(armed == 0 && sent == 1 && vblank_offs == 1 && fence.e == 0);
+                    nv_rs_drm_quiesce_crtcs(&nd);
+                    assert(vblank_offs == 1);
+                    nv_rs_crtc_complete_event(&c.base, &ev); /* a late tail cannot arm again */
+                    assert(armed == 0 && sent == 2 && c.pending_lock == 0 && dev.event_lock == 0);
+                }
+        break;
+    }
     default:
         assert(0);
     }
@@ -1293,6 +1329,7 @@ class DrmTeardownBlocksLateCommits(unittest.TestCase):
         drm = SRC.read_text()
         body = "\n".join(re.findall(r"^#define NV_RS_INFLIGHT_\w+ \d+$", drm, re.M)) + "\n"
         body += "\n".join(func(drm, n) for n in (
+            "nv_rs_crtc_atomic_enable", "nv_rs_crtc_vblank_off",
             "nv_rs_crtc_complete_event", "nv_rs_crtc_clear_inflight_locked",
             "nv_rs_inflight_unreserve", "nv_rs_crtc_hold_inflight_locked", "nv_rs_crtc_swap_active_fbs_locked",
             "nv_rs_head_is_off", "nv_rs_inflight_reserve_locked",
@@ -1303,7 +1340,8 @@ class DrmTeardownBlocksLateCommits(unittest.TestCase):
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                            input=UNPLUG_LIGHT_HARNESS.replace("%s", body), text=True, check=True)
             for case, what in enumerate(("unchanged fb", "cursor cleared", "retry worker", "plugged", "disable",
-                                         "pin bound", "reservation and timeout", "disable paths")):
+                                         "pin bound", "reservation and timeout", "disable paths",
+                                         "armed events")):
                 with self.subTest(what):
                     run = subprocess.run([str(exe), str(case)], capture_output=True, text=True)
                     self.assertEqual(run.returncode, 0, run.stderr)

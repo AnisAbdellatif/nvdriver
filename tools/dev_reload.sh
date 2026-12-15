@@ -47,6 +47,18 @@ RELOAD_MODESET=0
 RELOAD_DRM=0
 MODESET_ARGS=""
 DRM_ARGS=""
+# Copy of the last DRM module loaded here: a rebuild overwrites $DRM_KO, and the kernel refuses a DRM
+# built for another nvidia_rs_modeset ABI.
+DRM_SAVED=/run/nvidia-rs-dev-reload/nvidia_rs_drm.ko
+DRM_RESTORE_KO=$DRM_KO
+
+file_build_id() { readelf -n "$1" 2>/dev/null | awk '/Build ID:/ { print $3; exit }'; }
+load_drm() {
+    # shellcheck disable=SC2086
+    sudo insmod "$1" $DRM_ARGS || return 1
+    [ "$1" = "$DRM_SAVED" ] || sudo install -D -m 0644 "$1" "$DRM_SAVED" ||
+        echo "cannot keep a copy of $1 for a later rollback" >&2
+}
 
 read_bool_param() {
     if [ -r "$1" ]; then
@@ -83,6 +95,18 @@ if [ -e /sys/module/nvidia_rs_drm ]; then
 fi
 
 sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted"; exit 1; }
+
+if [ "$RELOAD_DRM" -ne 0 ] && [ "$RELOAD_MODESET" -ne 0 ]; then
+    # The note is a 16-byte header and the 20-byte SHA-1.
+    loaded_id=$(sudo cat /sys/module/nvidia_rs_drm/notes/.note.gnu.build-id 2>/dev/null | tail -c 20 | od -An -v -tx1 | tr -d ' \n')
+    if [ -z "$loaded_id" ] || [ "$(file_build_id "$DRM_KO")" != "$loaded_id" ]; then
+        if [ -n "$loaded_id" ] && [ "$(file_build_id "$DRM_SAVED")" = "$loaded_id" ]; then
+            DRM_RESTORE_KO=$DRM_SAVED
+        else
+            echo "no copy of the loaded nvidia_rs_drm: a rollback would have to use $DRM_KO" >&2
+        fi
+    fi
+fi
 
 holders() {
     for p in /proc/[0-9]*; do
@@ -163,6 +187,16 @@ if [ -e /sys/module/nvidia_rs ]; then
         [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
         exit 1
     fi
+    # Do not take DRM down when nvidia_rs_modeset cannot follow: each module in holders/ has one reference.
+    if [ "$RELOAD_DRM" -ne 0 ] && [ -r /sys/module/nvidia_rs_modeset/refcnt ]; then
+        refs=$(cat /sys/module/nvidia_rs_modeset/refcnt)
+        held=$(find /sys/module/nvidia_rs_modeset/holders -mindepth 1 | wc -l)
+        if [ "$refs" -gt "$held" ]; then
+            echo "nvidia_rs_modeset is in use ($refs references, $held from modules); nothing was unloaded" >&2
+            [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
+            exit 1
+        fi
+    fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
     if ! apply_saved_aliases --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
@@ -188,8 +222,7 @@ if [ -e /sys/module/nvidia_rs ]; then
         if [ "$rmmod_rc" -ne 0 ]; then
             [ "$rmmod_rc" -ne 124 ] || exit 1
             if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
-                # shellcheck disable=SC2086
-                sudo insmod "$DRM_KO" $DRM_ARGS || echo "failed to restore $DRM_KO after nvidia_rs_modeset rmmod failure" >&2
+                load_drm "$DRM_RESTORE_KO" || echo "failed to restore $DRM_RESTORE_KO after nvidia_rs_modeset rmmod failure" >&2
             fi
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
             [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
@@ -260,8 +293,7 @@ if [ "$RELOAD_MODESET" -ne 0 ]; then
     sudo insmod "$MODESET_KO" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 fi
 if [ "$RELOAD_DRM" -ne 0 ]; then
-    # shellcheck disable=SC2086
-    sudo insmod "$DRM_KO" $DRM_ARGS || { echo "insmod $DRM_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+    load_drm "$DRM_KO" || { echo "insmod $DRM_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 fi
 UDEV_FAILED=0
 if ! sudo udevadm settle; then

@@ -409,6 +409,7 @@ struct nv_rs_drm_crtc {
 	struct drm_pending_vblank_event *pending_event;
 	bool has_pending_commit;
 	bool win_update_in_flight;
+	bool vblank_on;
 	u32 pending_retries;
 };
 
@@ -3411,7 +3412,16 @@ static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
 				     nv_rs_drm_atomic_state_t *state)
 {
 	(void)state;
+	WRITE_ONCE(to_nv_crtc(crtc)->vblank_on, true);
 	drm_crtc_vblank_on(crtc);
+}
+
+/* Sends every armed event; nv_rs_crtc_complete_event() arms no more until the next enable.
+ * Once per enable: the disable and the teardown both call it. Takes event_lock. */
+static void nv_rs_crtc_vblank_off(struct nv_rs_drm_crtc *nv_crtc)
+{
+	if (xchg(&nv_crtc->vblank_on, false))
+		drm_crtc_vblank_off(&nv_crtc->base);
 }
 
 static void nv_rs_crtc_complete_event(struct drm_crtc *crtc,
@@ -3697,7 +3707,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 					    commit.head, rc);
 		}
 	}
-	drm_crtc_vblank_off(crtc);
+	nv_rs_crtc_vblank_off(nv_crtc);
 }
 
 static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
@@ -4451,6 +4461,8 @@ static bool nv_rs_drm_quiesce_crtcs(struct nv_rs_drm_device *nv_dev)
 			       nv_crtc->win_update_in_flight;
 		nv_rs_crtc_clear_pending_locked(nv_crtc, true);
 		mutex_unlock(&nv_crtc->pending_lock);
+		/* A failed atomic shutdown leaves armed events, and no vblank may come any more. */
+		nv_rs_crtc_vblank_off(nv_crtc);
 		if (!need_quiesce)
 			continue;
 		if (nv_dev->kms_dev) {
