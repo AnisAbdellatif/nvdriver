@@ -305,7 +305,7 @@ def nvml_hwmon_staging_cases():
     # the other reading (used contains reserved): 274 reserved inside 274 used, free 32494
     must(m.memory_v2_consistent(32768 * MiB, 274 * MiB, 274 * MiB, 32494 * MiB), "used-includes-reserved reading rejected")
     must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 4096 * MiB, 32494 * MiB), "over-reported used (reading 2) accepted")
-    must(not m.memory_v2_consistent(32768 * MiB, 40000 * MiB, 0, 0), "reserved above total accepted")
+    must(not m.memory_v2_consistent(32768 * MiB, 40000 * MiB, 0, 32768 * MiB), "reserved above total accepted")
     # hwmon applies to the nvdriver arm only: stock is a SKIP, not a FAIL
     must(not m.nvdriver_loaded("/nonexistent-pci-drivers"), "nvidia_rs reported loaded")
     # the Rust-arm guest bind-mounts /sys/module with only nvidia and nvidia_uvm (run_vfio_guest.py): the marker is the
