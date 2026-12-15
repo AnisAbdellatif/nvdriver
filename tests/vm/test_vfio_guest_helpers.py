@@ -1285,7 +1285,7 @@ class MainEndToEndTests(unittest.TestCase):
     STUB_OK = STUB_HEAD + "print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')"
 
     def _run(self, *, fail_bind: str = "", signal_on_bind: str = "", bdfs=BDFS, stub: str = "", timeout: str = "30",
-             signal_after: float = 0.0):
+             signal_after: float = 0.0, trees=None):
         td = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, td, True)
         sysfs, repo, ran = td / "sys", td / "repo", td / "qemu-ran"
@@ -1334,7 +1334,7 @@ class MainEndToEndTests(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(vfio, "ROOT", repo), mock.patch.object(vfio.os, "geteuid", return_value=0), \
                 mock.patch.object(vfio, "sh", fake_sh), mock.patch.object(vfio, "build_initramfs", fake_initramfs), \
-                mock.patch.object(vfio, "tree_identity", lambda *a: {"head": "h", "diff_sha256": "d", "untracked_sha256": "u"}), \
+                mock.patch.object(vfio, "tree_identity", (lambda *a: next(trees)) if trees else (lambda *a: {"head": "h", "diff_sha256": "d", "untracked_sha256": "u"})), \
                 mock.patch.object(vfio, "build_qemu_cmd", lambda *a, **k: [sys.executable, "-c", stub, str(ran), str(run_dir / "report.json"),
                                                                       *[str(sysfs / "bus/pci/devices" / b) for b in bdfs]]), \
                 mock.patch.dict(os.environ, {"NV_RS_VM_CPU": "host"}), mock.patch.object(sys, "argv", argv), \
@@ -1363,7 +1363,7 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(report["rust_module"]["sha256"], hashlib.sha256(b"KO").hexdigest())
         self.assertEqual(report["live_children"], [])
         cfg = report["config"]
-        for key in ("cpu_effective", "hole64_gb", "pcie_switch", "kernel_sha256", "romfile_sha256", "tree", "userspace",
+        for key in ("cpu_effective", "hole64_gb", "pcie_switch", "kernel_sha256", "romfile_sha256", "tree", "ignored_inputs", "host_userspace",
                     "home_mount_stat", "extra_blk_stat"):
             self.assertIn(key, cfg)
         self.assertEqual(cfg["kernel_sha256"], hashlib.sha256(b"K").hexdigest())
@@ -1401,6 +1401,13 @@ class MainEndToEndTests(unittest.TestCase):
             rc, report, _, _, _ = self._run(stub=self.STUB_HEAD + tail)
             self.assertEqual((report["state"], report["passed"]), ("failed", False), tail)
             self.assertNotEqual(rc, 0)
+
+    def test_a_tree_edited_while_the_guest_ran_is_not_a_pass(self) -> None:
+        trees = iter([{"head": "h", "diff_sha256": "d", "untracked_sha256": "u"},
+                      {"head": "h", "diff_sha256": "CHANGED", "untracked_sha256": "u"}])
+        rc, report, _, _, _ = self._run(trees=trees)
+        self.assertEqual((report["state"], report["passed"], report["tree_unchanged"]), ("failed", False, False))
+        self.assertNotEqual(rc, 0)
 
     def test_a_timeout_stops_qemu_and_is_not_a_verdict(self) -> None:
         rc, report, _, ran, _ = self._run(stub=self.STUB_HEAD + "time.sleep(60)", timeout="1")
@@ -1876,6 +1883,43 @@ class RunDirectoryDesignTests(unittest.TestCase):
             self.assertNotEqual(new["untracked_sha256"], mod["untracked_sha256"])
             (repo / "new.py").write_text("2")  # same name, other content
             self.assertNotEqual(vfio.tree_identity(repo)["untracked_sha256"], new["untracked_sha256"])
+            after_content = vfio.tree_identity(repo)
+            (repo / "new.py").chmod(0o755)  # an exec bit of an untracked file is part of what the guest sees
+            self.assertNotEqual(vfio.tree_identity(repo)["untracked_sha256"], after_content["untracked_sha256"])
+
+    def test_tree_identity_sees_hidden_edits_and_survives_odd_names(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._git_repo(td)
+            base = vfio.tree_identity(repo)
+            subprocess.run(["git", "-C", td, "update-index", "--skip-worktree", "a.txt"], check=True)
+            (repo / "a.txt").write_text("hidden edit")  # git diff does not see a skip-worktree edit
+            hidden = vfio.tree_identity(repo)
+            self.assertEqual(hidden["diff_sha256"], base["diff_sha256"])
+            self.assertNotEqual(hidden["tracked_sha256"], base["tracked_sha256"])
+            (repo / os.fsdecode(b"bad-\xff-name")).write_text("x")  # not UTF-8: still an identity, not a crash
+            self.assertIsInstance(vfio.tree_identity(repo), dict)
+
+    def test_tree_identity_does_not_rewrite_the_index(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._git_repo(td)
+            (repo / "a.txt").touch()  # stat-dirty only: a plain `git diff` would refresh (rewrite) the index
+            before = (repo / ".git/index").read_bytes()
+            vfio.tree_identity(repo)
+            self.assertEqual((repo / ".git/index").read_bytes(), before)
+
+    def test_out_dir_inside_the_checkout_must_be_git_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._git_repo(td)
+            with mock.patch.object(vfio, "ROOT", repo):
+                with self.assertRaisesRegex(ValueError, "not git-ignored"):
+                    vfio.make_out_dir(str(repo / "reports/run1"), "t")
+                (repo / ".gitignore").write_text("ign\ntarget/\n")
+                self.assertTrue(vfio.make_out_dir(None, "t").is_dir())  # default: under target/, ignored
+                self.assertTrue(vfio.make_out_dir(str(repo / "ign/run"), "t").is_dir())
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as other:
+            with mock.patch.object(vfio, "ROOT", Path(td)):  # not a git checkout: the tree is unknown anyway
+                self.assertTrue(vfio.make_out_dir(str(Path(td) / "x"), "t").is_dir())
+                self.assertTrue(vfio.make_out_dir(str(Path(other) / "x"), "t").is_dir())
 
     def test_tree_identity_is_unknown_when_git_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1892,22 +1936,39 @@ class RunDirectoryDesignTests(unittest.TestCase):
             finally:
                 (repo / "unreadable").chmod(0o600)
 
-    def test_userspace_digest_is_absent_or_covers_contents_and_link_targets(self) -> None:
+    def test_ignored_input_dirs_named_by_the_command_are_digested_with_contents_links_and_exec_bits(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            self.assertEqual(vfio.userspace_digest(root), "absent")
+            self.assertEqual(vfio.ignored_inputs("true", root), {})  # not named: not recorded
+            cmd = f"LD_LIBRARY_PATH=/repo/{vfio.USERSPACE_DIR} /repo/target/hardware-hello/cuda-parity-suite"
+            self.assertEqual(vfio.ignored_inputs(cmd, root), {vfio.USERSPACE_DIR: "absent", "target/hardware-hello": "absent"})
             d = root / vfio.USERSPACE_DIR
             d.mkdir(parents=True)
             (d / "libx.so.1").write_bytes(b"1")
             (d / "libx.so").symlink_to("libx.so.1")
-            h1 = vfio.userspace_digest(root)
-            self.assertEqual(h1, vfio.userspace_digest(root))
-            (d / "libx.so.1").write_bytes(b"2")
-            h2 = vfio.userspace_digest(root)
-            self.assertNotEqual(h1, h2)
-            (d / "libx.so").unlink()
-            (d / "libx.so").symlink_to("other")
-            self.assertNotEqual(vfio.userspace_digest(root), h2)
+            h = [vfio.ignored_inputs(cmd, root)[vfio.USERSPACE_DIR]]
+            self.assertEqual(h[0], vfio.ignored_inputs(cmd, root)[vfio.USERSPACE_DIR])
+            for change in (lambda: (d / "libx.so.1").write_bytes(b"2"), lambda: (d / "libx.so.1").chmod(0o755),
+                           lambda: ((d / "libx.so").unlink(), (d / "libx.so").symlink_to("other"))):
+                change()
+                h.append(vfio.ignored_inputs(cmd, root)[vfio.USERSPACE_DIR])
+            self.assertEqual(len(set(h)), 4)
+            hh = root / "target/hardware-hello"
+            hh.mkdir(parents=True)
+            (hh / "cuda-parity-suite").write_bytes(b"ELF1")  # the default workload's binary
+            a1 = vfio.ignored_inputs(cmd, root)["target/hardware-hello"]
+            (hh / "cuda-parity-suite").write_bytes(b"ELF2")
+            self.assertNotEqual(vfio.ignored_inputs(cmd, root)["target/hardware-hello"], a1)
+
+    def test_host_userspace_digest_follows_links_to_the_real_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            real = Path(td) / "libnvidia-ml.so.580.178.04"
+            real.write_bytes(b"L")
+            (Path(td) / "libnvidia-ml.so.1").symlink_to(real.name)
+            got = vfio.host_userspace_digests([td + "/libnvidia-*.so*", td + "/none*"])
+            self.assertEqual(set(got.values()), {hashlib.sha256(b"L").hexdigest()})
+            real.write_bytes(b"M")
+            self.assertNotEqual(vfio.host_userspace_digests([td + "/libnvidia-*.so*"]), got)
 
     def test_path_stat_records_size_and_mtime(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import fcntl
+import glob
 import gzip
 import hashlib
 import json
@@ -971,44 +972,73 @@ def file_sha256(path: Optional[str]) -> Optional[str]:
 
 
 def _hash_files(root: Path, names: Sequence[str]) -> str:
-    """One digest over `names` (relative to root, sorted): name, kind and content (a symlink by its target)."""
+    """One digest over `names` (relative to root, sorted): name, kind, exec bit and content (a symlink by its
+    target). An unreadable or missing file hashes as "unreadable" (it still differs from a readable one)."""
     d = hashlib.sha256()
     for name in sorted(names):
         p = root / name
-        d.update(name.encode() + b"\0")
+        d.update(os.fsencode(name) + b"\0")
         if p.is_symlink():
-            d.update(b"L" + os.readlink(p).encode())
+            d.update(b"L" + os.fsencode(os.readlink(p)))
         else:
-            d.update(b"F" + (file_sha256(str(p)) or "unreadable").encode())
+            x = b"x" if p.exists() and os.stat(p).st_mode & 0o111 else b"-"
+            d.update(b"F" + x + (file_sha256(str(p)) or "unreadable").encode())
         d.update(b"\n")
     return d.hexdigest()
 
 def tree_identity(repo: Optional[Path] = None) -> Any:
-    """What the guest sees of the checkout (it is exported read-only): HEAD, a SHA-256 over `git diff --binary
-    HEAD`, and one over the sorted untracked, non-ignored files with their contents. Any git failure, or an
-    unreadable untracked file, gives "unknown", which the parity comparison refuses."""
+    """What the guest sees of the checkout (it is exported read-only): HEAD; a SHA-256 over `git diff --binary
+    HEAD`; one over the content and exec bit of every tracked file as it is on disk (so skip-worktree or
+    filemode settings cannot hide an edit); one over the sorted untracked, non-ignored files. Git never takes
+    optional locks (no index rewrite as root). Any failure, or an unreadable untracked file, gives "unknown",
+    which the parity comparison refuses."""
     repo = repo or ROOT
     def git(*a: str) -> bytes:
-        r = sh(shlex.join(["git", "-c", f"safe.directory={repo}", "-C", str(repo), *a]), timeout=120, binary=True)
+        r = sh(shlex.join(["git", "--no-optional-locks", "-c", f"safe.directory={repo}", "-c", "core.filemode=true",
+                           "-C", str(repo), *a]), timeout=120, binary=True)
         return r.stdout
+    def names(*a: str) -> List[str]:
+        return [os.fsdecode(n) for n in git(*a).split(b"\0") if n]
     try:
         head = git("rev-parse", "HEAD").decode().strip()
-        diff = hashlib.sha256(git("diff", "--binary", "HEAD")).hexdigest()
-        names = [n for n in git("ls-files", "-z", "--others", "--exclude-standard").decode(errors="surrogateescape").split("\0") if n]
-        if any(not (repo / n).is_symlink() and file_sha256(str(repo / n)) is None for n in names):
+        diff = hashlib.sha256(git("diff", "--binary", "--no-ext-diff", "HEAD")).hexdigest()
+        tracked = names("ls-files", "-z")
+        untracked = names("ls-files", "-z", "--others", "--exclude-standard")
+        if any(not (repo / n).is_symlink() and file_sha256(str(repo / n)) is None for n in untracked):
             return "unknown"
-        return {"head": head, "diff_sha256": diff, "untracked_sha256": _hash_files(repo, names)}
-    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return {"head": head, "diff_sha256": diff, "tracked_sha256": _hash_files(repo, tracked),
+                "untracked_sha256": _hash_files(repo, untracked)}
+    except (OSError, ValueError, subprocess.SubprocessError):
         return "unknown"
 
-USERSPACE_DIR = "target/stock-580.178.04/userspace"  # ignored by git, so not part of tree_identity
+USERSPACE_DIR = "target/stock-580.178.04/userspace"
+# Git-ignored directories a command may run from; each one the command text names (literally) is digested.
+IGNORED_INPUT_DIRS = (USERSPACE_DIR, "target/hardware-hello")
 
-def userspace_digest(repo: Optional[Path] = None) -> str:
-    """"absent" or one digest over every file of the userspace directory (contents; links by target)."""
-    d = (repo or ROOT) / USERSPACE_DIR
+def dir_digest(rel: str, repo: Optional[Path] = None) -> str:
+    """"absent" or one digest over every file of `repo/rel` (contents and exec bits; links by target)."""
+    d = (repo or ROOT) / rel
     if not d.is_dir():
         return "absent"
     return _hash_files(d, [os.path.relpath(os.path.join(dp, f), d) for dp, _, fs in os.walk(d) for f in fs])
+
+def ignored_inputs(cmd: str, repo: Optional[Path] = None) -> Dict[str, str]:
+    return {rel: dir_digest(rel, repo) for rel in IGNORED_INPUT_DIRS if rel in cmd}
+
+HOST_USERSPACE_GLOBS = ("/usr/bin/nvidia-smi", "/usr/lib/x86_64-linux-gnu/libnvidia-*.so*",
+                        "/usr/lib/x86_64-linux-gnu/libcuda*.so*")
+
+def host_userspace_digests(globs: Sequence[str] = HOST_USERSPACE_GLOBS) -> Dict[str, Optional[str]]:
+    """The host /usr files the guest runs its workload against (it mounts /usr): SHA-256 of what each path resolves to."""
+    out: Dict[str, Optional[str]] = {}
+    seen: Dict[str, Optional[str]] = {}
+    for g in globs:
+        for path in sorted(glob.glob(g)):
+            real = os.path.realpath(path)
+            if real not in seen:
+                seen[real] = file_sha256(real)
+            out[path] = seen[real]
+    return out
 
 def path_stat(path: Optional[str]) -> Optional[Dict[str, int]]:
     """Size and mtime of a --home-mount / --extra-blk source (a block device's size is its capacity)."""
@@ -1059,6 +1089,15 @@ def make_out_dir(arg: Optional[str], tag: str) -> Path:
         d = Path(os.path.abspath(arg))  # relative to the caller, not to a later cd
     else:
         d = ROOT / "target/vfio-guest-reports" / f"{time.strftime('%Y%m%dT%H%M%S')}-{tag}-{secrets.token_hex(4)}"
+    try:
+        inside = d.relative_to(ROOT)
+    except ValueError:
+        inside = None
+    if inside is not None:  # a run directory in the tree would change the tree identity it is compared by
+        r = sh(shlex.join(["git", "--no-optional-locks", "-c", f"safe.directory={ROOT}", "-C", str(ROOT), "check-ignore", "-q", str(inside)]),
+               check=False, timeout=60)
+        if r.returncode == 1:
+            raise ValueError(f"--out-dir {d} is inside the checkout and not git-ignored; use a directory under target/ or outside the checkout")
     try:
         d.parent.mkdir(parents=True, exist_ok=True)
         os.mkdir(d, 0o700)
@@ -2448,7 +2487,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "pcie_switch": bool(use_pcie_switch(bdfs)),
             "kernel_sha256": file_sha256(str(vmlinuz_path)),
             "tree": tree_identity(),
-            "userspace": userspace_digest() if USERSPACE_DIR in args.cmd else None,
+            "ignored_inputs": ignored_inputs(args.cmd),
+            "host_userspace": host_userspace_digests(),
             "home_mount_stat": path_stat(args.home_mount),
             "extra_blk_stat": [path_stat(e.partition(":")[0]) for e in args.extra_blk],
         },
@@ -2496,9 +2536,12 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         clean_unload = check_clean_unload(out, args.driver)
         rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
         booted = "NV_RS_VFIO_BOOT_OK" in out
+        # The checkout is a live read-only export: an edit while the guest ran is not the experiment recorded.
+        tree_after = tree_identity()
+        tree_unchanged = tree_after == base["config"]["tree"]
         passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
             suites_passed(summaries)
-        )
+        ) and tree_unchanged
         return {
             "passed": passed,
             "booted": booted,
@@ -2510,6 +2553,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "clean_unload": clean_unload,
             "suite_result": summaries[-1] if summaries else None,
             "log_sha256": log_digest.hexdigest(),
+            "tree_unchanged": tree_unchanged,
+            "tree_after": tree_after,
         }
 
     try:
