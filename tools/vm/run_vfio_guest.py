@@ -686,6 +686,12 @@ def protected_input_paths(
 ) -> List[Path]:
     """Host files the run reads or hands to QEMU; no output (log/report) may alias them."""
     prot = [VMLINUZ, initramfs_path, out_dir / "pr3-ssdt.aml", ROOT / "kernel-open/nvidia_rs.ko"]
+    # Default (non-staged) stock modules and workload binaries the guest reads from /repo.
+    for name in ("nvidia.ko", "nvidia-uvm.ko"):
+        src = resolve_host_kmod(ROOT / "target/stock-580-kmods", name)
+        if src is not None:
+            prot.append(src)
+    prot += [ROOT / "target/hardware-hello/cuda-parity-suite", ROOT / "target/hardware-hello/native_hello.sm70.cubin"]
     if romfile:
         prot.append(Path(romfile))
     if stock_kmods_dir:
@@ -697,17 +703,18 @@ def protected_input_paths(
     return prot
 
 
-def output_path_violation(out: Path, protected: Sequence[Path], guest_root: Path) -> Optional[str]:
-    """Reason `out` must not be used as an output file, or None. Containment in the guest root
-    (rebuilt every run) is checked lexically as well as after symlink resolution, because the
-    rebuild replaces symlinks inside it."""
+def output_path_violation(out: Path, protected: Sequence[Path], generated_dirs: Sequence[Path]) -> Optional[str]:
+    """Reason `out` must not be used as an output file, or None. Containment in a generated
+    directory (guest root rebuilt every run, cached kernel/initramfs trees) is checked lexically
+    as well as after symlink resolution, because a rebuild replaces symlinks inside it."""
     hit = next((q for q in protected if paths_alias(out, q)), None)
     if hit is not None:
         return f"would overwrite {hit} (boot input / module / ROM / disk image)"
     lex = Path(os.path.abspath(out))
-    for root in (Path(os.path.abspath(guest_root)), guest_root.resolve()):
-        if lex.is_relative_to(root) or out.resolve().is_relative_to(root):
-            return f"lies inside the guest root {guest_root}, which is rebuilt on every run"
+    for gd in generated_dirs:
+        for root in (Path(os.path.abspath(gd)), gd.resolve()):
+            if lex.is_relative_to(root) or out.resolve().is_relative_to(root):
+                return f"lies inside generated directory {gd} (rebuilt or reused by the runner)"
     return None
 
 
@@ -1743,7 +1750,7 @@ def main() -> int:
         out_dir, initramfs_path, args.romfile, args.stock_kmods_dir, args.extra_blk,
     )
     for opt, out in (("--log-out", log_out), ("--report-out", report_out)):
-        msg = output_path_violation(out, protected, out_dir / "root")
+        msg = output_path_violation(out, protected, [out_dir / "root", ROOT / "target/vm", OUT])
         if msg:
             ap.error(f"{opt} {out}: {msg}")
     log_out.parent.mkdir(parents=True, exist_ok=True)
@@ -1818,6 +1825,7 @@ def main() -> int:
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
     run_rc = None
     suite_json = None
+    suite_all_passed = True
     for line in out.splitlines():
         s = line.strip()
         if "NV_RS_VFIO_RUN_END rc=" in s:
@@ -1829,13 +1837,14 @@ def main() -> int:
         elif s.startswith("{") and s.endswith("}") and '"passed":' in s:
             try:
                 suite_json = json.loads(s)
+                suite_all_passed = suite_all_passed and suite_json.get("passed") is True
             except json.JSONDecodeError:
                 pass
 
     clean_unload = check_clean_unload(out, args.driver)
     rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
     passed = (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
-        suite_json is None or suite_json.get("passed") is True
+        suite_json is None or suite_all_passed
     )
     report = {
         "passed": passed,

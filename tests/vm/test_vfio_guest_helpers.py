@@ -743,10 +743,10 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             (out_dir / "root/bin").symlink_to(ext)
             prot = vfio.protected_input_paths(out_dir, out_dir / "initramfs.cpio.gz", None, str(mods), [f"{p / 'd.img'}:/mnt/x"])
             for bad in (mods / "nvidia.ko.zst", p / "d.img"):
-                self.assertIn("would overwrite", vfio.output_path_violation(bad, prot, out_dir / "root") or "")
+                self.assertIn("would overwrite", vfio.output_path_violation(bad, prot, [out_dir / "root"]) or "")
             # Lexically inside the rebuilt root even though the symlink resolves outside.
-            self.assertIn("guest root", vfio.output_path_violation(out_dir / "root/bin/serial.log", prot, out_dir / "root") or "")
-            self.assertIsNone(vfio.output_path_violation(p / "ok.log", prot, out_dir / "root"))
+            self.assertIn("generated directory", vfio.output_path_violation(out_dir / "root/bin/serial.log", prot, [out_dir / "root"]) or "")
+            self.assertIsNone(vfio.output_path_violation(p / "ok.log", prot, [out_dir / "root"]))
 
 
 class StockLoadBlockTests(unittest.TestCase):
