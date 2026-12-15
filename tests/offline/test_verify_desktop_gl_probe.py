@@ -34,7 +34,7 @@ class GlProbeTests(unittest.TestCase):
                 dev = Path(tmp) / card / "device"
                 (dev / "drm" / render).mkdir(parents=True)
                 (dev / "vendor").write_text(vendor + "\n")
-            script = f'set -euo pipefail\nDRM_SYSFS_ROOT="{tmp}"\n{FIND.group(0)}\nfind_nvidia_render_node\n'
+            script = f'set -euo pipefail\nunset EXPECTED_RENDER_NODE EXPECTED_DRM_CARD\nDRM_SYSFS_ROOT="{tmp}"\n{FIND.group(0)}\nfind_nvidia_render_node\n'
             out = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
             self.assertEqual((out.returncode, out.stdout), (0, "/dev/dri/renderD129\n"))
             (Path(tmp) / "card1" / "device" / "vendor").write_text("0x1002\n")   # no NVIDIA card: nothing is guessed

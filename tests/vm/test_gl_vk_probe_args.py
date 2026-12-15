@@ -24,12 +24,12 @@ def main():
 
         # a bare run and a lone render node stay GBM GLES only (the merge-base behaviour)
         must(run() == (0, "plan: gles=1 vk=0 egl_device=0 node=/dev/dri/renderD128"), f"bare: {run()}")
-        must(run("/dev/dri/renderD129")[1].startswith("plan: gles=1 vk=0 egl_device=0 node=/dev/dri/renderD129"), "node")
-        must(run("--only-gles")[1].startswith("plan: gles=1 vk=0"), "only-gles")
-        must(run("--egl-device")[1] == "plan: gles=1 vk=0 egl_device=1 node=-", "egl-device")
+        must(run("/dev/dri/renderD129")[0] == 0 and run("/dev/dri/renderD129")[1].startswith("plan: gles=1 vk=0 egl_device=0 node=/dev/dri/renderD129"), "node")
+        must(run("--only-gles")[0] == 0 and run("--only-gles")[1].startswith("plan: gles=1 vk=0"), "only-gles")
+        must(run("--egl-device")[0] == 0 and run("--egl-device")[1] == "plan: gles=1 vk=0 egl_device=1 node=-", "egl-device")
         # Vulkan only when asked
-        must(run("--only-vk")[1].startswith("plan: gles=0 vk=1"), "only-vk")
-        must(run("--with-vk")[1].startswith("plan: gles=1 vk=1"), "with-vk")
+        must(run("--only-vk")[0] == 0 and run("--only-vk")[1].startswith("plan: gles=0 vk=1"), "only-vk")
+        must(run("--with-vk")[0] == 0 and run("--with-vk")[1].startswith("plan: gles=1 vk=1"), "with-vk")
         # a render node cannot be honored by Vulkan or the EGL device path
         for bad in (("/dev/dri/renderD129", "--only-vk"), ("/dev/dri/renderD129", "--with-vk"),
                     ("/dev/dri/renderD129", "--egl-device"), ("--bogus",), ("a", "b"),
