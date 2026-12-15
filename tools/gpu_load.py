@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-FMA CUDA load via libcuda + JIT'd PTX (no nvcc/torch needed). usage: gpu_load.py SECONDS"""
+"""Pure-FMA CUDA load via libcuda + JIT'd PTX (no nvcc/torch needed). usage: gpu_load.py SECONDS. Prints "pci_bus_id=<bdf>" once the device is known and "load_ready=1" after its first kernel has completed"""
 import ctypes as C, errno, glob, math, os, signal, sys, time
 
 try:
@@ -87,4 +87,6 @@ end = time.monotonic() + DURATION; n = 0
 while time.monotonic() < end:
     ck(cu.cuLaunchKernel(fn, BLOCKS, 1, 1, THREADS, 1, 1, 0, None, args, None), "launch")
     ck(cu.cuCtxSynchronize(), "sync"); n += 1
+    if n == 1:  # the load is really on the GPU now: the paired logger waits for this line before it prompts
+        print("gpu_load load_ready=1", flush=True)
 print(f"done: {n} launches")

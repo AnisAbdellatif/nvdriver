@@ -6,7 +6,10 @@ SRC="$(cd "$(dirname "$0")/../.." && pwd)/tools/ac_unplug_log.sh"
 T=$(mktemp -d)
 UNITS=()
 # stop_units keeps unconfirmed names, so one retry (with the real SC, even if a test replaced it) can finish the job
-cleanup() { eval "$(sed -n '/^SC() /p' "$SRC")"; stop_units 2>/dev/null || { sleep 2; stop_units 2>/dev/null; }; rm -rf "$T"; }
+MOCK="actest-mock-$$-$(date +%s)" # every mock unit name starts with this run's unique prefix and is never a real unit
+# the real SC is restored first; mock names (registered by the mock cases below) are dropped so a failed assertion
+# can never hand them to the real systemctl: only real units started by this run are stopped
+cleanup() { eval "$(sed -n '/^SC() /p' "$SRC")"; local k=() u; for u in "${UNITS[@]}"; do case $u in "$MOCK"-*) ;; *) k+=("$u");; esac; done; UNITS=(${k[@]+"${k[@]}"}); stop_units 2>/dev/null || { sleep 2; stop_units 2>/dev/null; }; rm -rf "$T"; }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 for f in B norm_bdf proc_hides_tasks unit_show cgroup_empty tasks_empty stop_confirmed load_verdict helpers_alive stop_units run_unit; do eval "$(sed -n "/^$f() {/,/^}/p" "$SRC")"; done
@@ -68,8 +71,8 @@ sc active loaded 0 "" && fail "active unit confirmed"
 sc "" loaded 0 "" && fail "unknown is-active output confirmed"
 # a failed unit that still has processes stays in UNITS (retry and manual-stop message), a clean one leaves
 SC_STATE=failed SC_LOAD=loaded SC_TASKS=1 SC_CG=/busy; export SC_STATE SC_LOAD SC_TASKS SC_CG
-UNITS=(x.service); SC_SHOWFAIL=; stop_units 2>/dev/null && fail "failed unit with processes dropped"
-[ "${UNITS[*]}" = x.service ] || fail "unit with processes forgotten"
+UNITS=($MOCK-x.service); SC_SHOWFAIL=; stop_units 2>/dev/null && fail "failed unit with processes dropped"
+[ "${UNITS[*]}" = $MOCK-x.service ] || fail "unit with processes forgotten"
 SC_TASKS="[not set]"; SC_CG=""; stop_units || fail "failed and empty not stopped"
 UNITS=(); unset SC_STATE SC_LOAD SC_TASKS SC_CG SC_SHOWFAIL; CGROOT=/sys/fs/cgroup; eval "$(sed -n '/^SC() /p' "$SRC")"
 
@@ -117,11 +120,11 @@ eval "$(sed -n '/^SC() /p' "$SRC")"
 [ "${#UNITS[@]}" -eq 1 ] || fail "unconfirmed unit forgotten (${#UNITS[@]} left)"
 stop_units || fail "retry of the retained unit"
 # retained units keep registration order over several failing passes: the load is still stopped before its helpers
-UNITS=(a.service b.service c.service); ORDER=$T/order; : > "$ORDER"
+UNITS=($MOCK-a.service $MOCK-b.service $MOCK-c.service); ORDER=$T/order; : > "$ORDER"
 SC() { case $1 in stop) echo "$2" >> "$ORDER"; return 1;; esac; return 1; }
 for pass in 1 2 3; do stop_units 2>/dev/null && fail "unconfirmed units accepted"; done
-[ "${UNITS[*]}" = "a.service b.service c.service" ] || fail "order changed: ${UNITS[*]}"
-[ "$(tr '\n' ' ' < "$ORDER")" = "c.service b.service a.service c.service b.service a.service c.service b.service a.service " ] || fail "stop order: $(tr '\n' ' ' < "$ORDER")"
+[ "${UNITS[*]}" = "$MOCK-a.service $MOCK-b.service $MOCK-c.service" ] || fail "order changed: ${UNITS[*]}"
+[ "$(tr '\n' ' ' < "$ORDER")" = "$MOCK-c.service $MOCK-b.service $MOCK-a.service $MOCK-c.service $MOCK-b.service $MOCK-a.service $MOCK-c.service $MOCK-b.service $MOCK-a.service " ] || fail "stop order: $(tr '\n' ' ' < "$ORDER")"
 UNITS=(); eval "$(sed -n '/^SC() /p' "$SRC")"
 [ "$(systemctl --user list-units --all --plain --no-legend "$UNIT_PREFIX-*" | wc -l)" = 0 ] || {
   systemctl --user list-units --all --plain --no-legend "$UNIT_PREFIX-*" >&2; fail "units left after stop_units"; }
@@ -175,14 +178,14 @@ except subprocess.TimeoutExpired:
     sys.exit(99)
 PY
 }
-e2e 'echo pci_bus_id=0000:01:00.0; sleep 2'; rc=$?
+e2e 'echo pci_bus_id=0000:01:00.0; echo load_ready=1; sleep 2'; rc=$?
 [ $rc -eq 0 ] && grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "stub run did not finish cleanly (rc=$rc)"; }
 D=$(ls -d "$T"/out/*/ | tail -1); [ "$(wc -l < "$D/samples.csv")" -ge 3 ] || fail "no samples recorded"
 grep -q 'identity verified' "$D/before.txt" || fail "identity not recorded"
 grep -q "no AC transition was observed" "$D/events.txt" || fail "no-transition run not flagged"
 # overlap evidence: the load must be seen running AFTER the first AC transition; a later unplug or the same interval never counts
 ov() { UNPLUG_AT=$1 e2e "$2"; D=$(ls -d "$T"/out/*/ | tail -1); [ -f "$D/events.txt" ] && cat "$D/events.txt" || true; }
-LD='echo pci_bus_id=0000:01:00.0;'
+LD='echo pci_bus_id=0000:01:00.0; echo load_ready=1;'
 ov 4.5 "$LD sleep 1" | grep -q "not seen running after the first AC transition" || fail "end then unplug not flagged"
 o=$(ov 1.5 "$LD sleep 4"); grep -q "AC 1 -> 0" <<<"$o" || fail "unplug then end: transition not recorded"
 grep -q "unverified" <<<"$o" && fail "unplug then end (load still running after it) flagged"
@@ -193,6 +196,14 @@ e2e "$LD printf 0 > $T/ps/ACAD/online; sleep 5"; rc=$?
 [ $rc -eq 1 ] && grep -q 'AC went offline before logging started' "$T/e2e.out" && ! grep -q 'UNPLUG NOW' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "offline-before-prompt not refused (rc=$rc) or prompt printed"; }
 o=$(ov 0.01 "$LD sleep 4")
 grep -q "AC 1 -> 0" <<<"$o" && grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "unplug right after the prompt was refused or not recorded"; }
+# ready line: identity alone is not overlap; ready then unplug is verified; a load that ends or stalls before ready is unverified
+LI='echo pci_bus_id=0000:01:00.0;'
+o=$(ov 1 "$LI sleep 4"); grep -q "AC 1 -> 0" <<<"$o" && grep -q "never printed load_ready=1" <<<"$o" || fail "identity without ready not reported unverified"
+o=$(ov 1 "$LI sleep 2; echo load_ready=1; sleep 5"); grep -q "AC 1 -> 0" <<<"$o" && ! grep -q unverified <<<"$o" || fail "ready then unplug not verified: $o"
+o=$(ov 0.5 "$LI exit 0"); grep -q "never printed load_ready=1" <<<"$o" || fail "load exiting before ready not reported"
+t0=$(date +%s); o=$(AC_UNPLUG_READY_WAIT=2 ov 0.5 "$LI sleep 5"); [ $(( $(date +%s) - t0 )) -lt 25 ] || fail "ready wait not bounded"
+grep -q "never printed load_ready=1" <<<"$o" || fail "ready timeout not reported"
+grep -q 'UNPLUG NOW' "$T/e2e.out" || fail "prompt not printed after the ready timeout"
 # F3: transition recorded in the LAST sample iteration; only the final wait loop sees the load running after it
 o=$(E2E_D=3 E2E_I=2 ov 1 "$LD sleep 6"); grep -q "AC 1 -> 0" <<<"$o" || fail "final-loop case: no transition recorded"
 grep -q "unverified" <<<"$o" && fail "final wait loop did not count the load running after the transition"
