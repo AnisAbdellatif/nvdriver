@@ -249,7 +249,7 @@ class VfioParityDiffTests(unittest.TestCase):
     def test_probe_command_survives_trailing_semicolon_and_comment(self) -> None:
         for wl in ("true;", "true # note"):
             cmd = vdiff.build_guest_probe_command(wl)
-            self.assertIn(f"\n{wl}\nWL_RC=$?\n", cmd)
+            self.assertIn(f"\n{wl}\n)\nWL_RC=$?\n", cmd)
             with tempfile.TemporaryDirectory() as td:
                 # Stub dmesg so the guest snippet never changes the host console log level.
                 stub = Path(td) / "dmesg"
@@ -305,6 +305,27 @@ class VfioParityDiffTests(unittest.TestCase):
         cmd = vdiff.build_guest_probe_command("true")
         self.assertIn("PK=$(cut -f1 /proc/sys/kernel/printk", cmd)
         self.assertLess(cmd.index("dmesg -n 1"), cmd.index('dmesg -n "$PK"'))
+
+    def test_compare_only_refuses_hard_linked_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "l.log").write_text("x")
+            rep = p / "r.json"
+            rep.write_text(json.dumps({"passed": True, "log": str(p / "l.log")}))
+            os.link(rep, p / "out.json")
+            with self.assertRaises(SystemExit):
+                vdiff.main(["--compare-only", "--stock-report", str(rep), "--rust-report", str(rep), "-o", str(p / "out.json")])
+
+    def test_workload_exit_does_not_skip_probes(self) -> None:
+        cmd = vdiff.build_guest_probe_command("exit 7")
+        with tempfile.TemporaryDirectory() as td:
+            stub = Path(td) / "dmesg"
+            stub.write_text("#!/bin/sh\nexit 0\n")
+            stub.chmod(0o755)
+            env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}"}
+            r = subprocess.run(["sh", "-c", cmd.replace("nvidia-smi -q -x", "true")], capture_output=True, text=True, check=False, env=env)
+        self.assertIn(vdiff.HWMON_END, r.stdout)
+        self.assertEqual(r.returncode, 7)
 
     def test_run_vfio_arm_ignores_stale_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:

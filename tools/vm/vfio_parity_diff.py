@@ -263,6 +263,16 @@ def diff_nested(
     return strict, vol_deltas
 
 
+def _aliases(a: Path, b: Path) -> bool:
+    """Same resolved path, or the same inode through a hard link (both must exist)."""
+    if a.resolve() == b.resolve():
+        return True
+    try:
+        return a.exists() and b.exists() and a.samefile(b)
+    except OSError:
+        return False
+
+
 def build_guest_probe_command(workload_cmd: str) -> str:
     """Wrap `workload_cmd` inside a guest shell snippet that also captures nvidia-smi XML & hwmon."""
     hwmon_probe = (
@@ -286,7 +296,7 @@ def build_guest_probe_command(workload_cmd: str) -> str:
     )
     # Newlines (not ';') delimit the workload so a trailing ';' or '# comment' cannot swallow the probes.
     # dmesg -n 1 + leading newline keep kernel console lines out of the captured XML/hwmon blocks.
-    return f"(\n{workload_cmd}\nWL_RC=$?\nPK=$(cut -f1 /proc/sys/kernel/printk 2>/dev/null)\ndmesg -n 1 2>/dev/null\necho\n{smi_probe}\n{hwmon_probe}\n[ -n \"$PK\" ] && dmesg -n \"$PK\" 2>/dev/null\nexit $WL_RC\n)"
+    return f"(\n(\n{workload_cmd}\n)\nWL_RC=$?\nPK=$(cut -f1 /proc/sys/kernel/printk 2>/dev/null)\ndmesg -n 1 2>/dev/null\necho\n{smi_probe}\n{hwmon_probe}\n[ -n \"$PK\" ] && dmesg -n \"$PK\" 2>/dev/null\nexit $WL_RC\n)"
 
 
 def resolve_default_workload_cmd() -> str:
@@ -515,8 +525,7 @@ def main(argv: list[str] | None = None) -> int:
         tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
         out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        inputs = {p.resolve() for p in (Path(args.stock_report), Path(args.rust_report), s_log_path, r_log_path)}
-        if out_path.resolve() in inputs:
+        if any(_aliases(out_path, q) for q in (Path(args.stock_report), Path(args.rust_report), s_log_path, r_log_path)):
             ap.error(f"-o {out_path} would overwrite an input report/log")
     else:
         # An explicit override that does not exist must not silently fall back to a default baseline.
@@ -535,7 +544,7 @@ def main(argv: list[str] | None = None) -> int:
         s_log_path = ROOT / f"reports/vfio-parity-run-{tag}-stock.log"
         r_rep_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.json"
         r_log_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.log"
-        if out_path.resolve() in {q.resolve() for q in (s_rep_path, s_log_path, r_rep_path, r_log_path)}:
+        if any(_aliases(out_path, q) for q in (s_rep_path, s_log_path, r_rep_path, r_log_path)):
             ap.error(f"-o {out_path} would overwrite a live run report/log")
         s_rep, s_log = run_vfio_arm(
             "stock",
