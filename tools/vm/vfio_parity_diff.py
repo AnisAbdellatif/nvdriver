@@ -364,10 +364,12 @@ def resolve_default_workload_cmd() -> str:
     return '/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
 
 
-def config_problems(stock_report: Any, rust_report: Any) -> list[dict[str, Any]]:
+def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: bool = False) -> list[dict[str, Any]]:
     """The one place both arms are checked for having run the same experiment: same GPUs, same recorded
-    configuration (command, hashes of kernel/romfile/workload files, effective CPU...), and a workload whose
-    files could be resolved. Used by the live run and --compare-only alike."""
+    configuration (command text, kernel/ROM/module hashes, the checkout's `tree` identity, the userspace
+    digest, ...), a known tree, and no host-side input whose contents are not hashed (--home-mount,
+    --extra-blk) unless both arms ran in this one invocation (then path, size and mtime must match, which
+    the equality below enforces). Used by the live run and --compare-only alike; any doubt refuses."""
     out: list[dict[str, Any]] = []
     s_cfg, r_cfg = (r.get("config") if isinstance(r, dict) else None for r in (stock_report, rust_report))
     if not isinstance(s_cfg, dict) or not isinstance(r_cfg, dict):
@@ -379,12 +381,24 @@ def config_problems(stock_report: Any, rust_report: Any) -> list[dict[str, Any]]
         if s_cfg.get(k) != r_cfg.get(k):
             out.append({"field": f"config.{k}", "stock": s_cfg.get(k), "rust": r_cfg.get(k)})
     for arm, cfg in (("stock", s_cfg), ("rust", r_cfg)):
-        if cfg.get("workload_unresolved") is not False:
-            out.append({"field": f"config.workload_unresolved.{arm}", "problem": (
-                f"{cfg.get('workload_unresolved_reason') or 'the workload was not resolved'}: the files the workload runs "
-                f"were not all hashed, so two workloads cannot be told apart; pass absolute /repo paths "
-                f"(no cd, variables or substitution) in --cmd/--workload")})
+        if not isinstance(cfg.get("tree"), dict):
+            out.append({"field": f"config.tree.{arm}", "problem": "the checkout's identity is unknown (git failed or the report predates it)"})
+        if (cfg.get("home_mount") or cfg.get("extra_blk")) and not same_invocation:
+            out.append({"field": f"config.host_inputs.{arm}", "problem": (
+                "--home-mount/--extra-blk contents are not hashed: compare only arms run in one parity invocation")})
     return out
+
+
+# A check detail is compared as text, except what may legitimately differ between two runs of one workload:
+# a number with a unit, and the existing volatile fields (elapsed_ms, duration_ms). Hex digests, integers
+# without a unit and all words must be equal.
+_VOLATILE_DETAIL = re.compile(
+    r"\b(?:elapsed_ms|duration_ms)=-?\d+(?:\.\d+)?"
+    r"|(?<![\w.])-?\d+(?:\.\d+)?\s*(?:MiB|GiB|KiB|MB|GB|W|C|MHz|GHz|ms|us|%)(?!\w)")
+
+
+def _detail_signature(detail: str) -> str:
+    return _VOLATILE_DETAIL.sub("<volatile>", detail)
 
 
 def compare_artifacts(
@@ -392,6 +406,8 @@ def compare_artifacts(
     stock_log: str,
     rust_report: dict[str, Any],
     rust_log: str,
+    *,
+    same_invocation: bool = False,
 ) -> dict[str, Any]:
     """Compare stock vs rust VFIO guest reports and serial logs into a structured diff."""
     stock_smi = parse_nvidia_smi_xml(extract_block(stock_log, SMI_XML_START, SMI_XML_END) or stock_log)
@@ -421,14 +437,21 @@ def compare_artifacts(
     # SKIP against PASS, fails and is named; SKIP/SKIP is listed as not exercised (never counted as evidence).
     check_regressions: list[dict[str, Any]] = []
     not_exercised: list[str] = []
+    volatile_details: list[dict[str, Any]] = []
     all_checks = sorted(set(stock_wl["checks"].keys()) | set(rust_wl["checks"].keys()))
     for chk in all_checks:
         s_st = stock_wl["checks"].get(chk, {}).get("status")
         r_st = rust_wl["checks"].get(chk, {}).get("status")
+        s_d = stock_wl["checks"].get(chk, {}).get("detail", "")
+        r_d = rust_wl["checks"].get(chk, {}).get("detail", "")
         if s_st != r_st or "FAIL" in (s_st, r_st):
             check_regressions.append({"check": chk, "stock": s_st, "rust": r_st})
+        elif _detail_signature(s_d) != _detail_signature(r_d):
+            check_regressions.append({"check": chk, "stock": s_st, "rust": r_st, "stock_detail": s_d, "rust_detail": r_d})
         elif s_st == "SKIP":
             not_exercised.append(chk)
+        elif s_d != r_d:
+            volatile_details.append({"check": chk, "stock_detail": s_d, "rust_detail": r_d})
 
     # An arm must have exercised something: a PASS check or a passing suite summary. SKIP-only or
     # empty output proves nothing, so the comparison fails rather than passing on nothing.
@@ -436,7 +459,7 @@ def compare_artifacts(
         return any(c["status"] == "PASS" for c in wl["checks"].values()) or (
             bool(wl["suite_jsons"]) and not wl["suite_failed"])
 
-    config_strict = config_problems(stock_report, rust_report)
+    config_strict = config_problems(stock_report, rust_report, same_invocation=same_invocation)
     evidence_strict = [
         {"field": f"workload_evidence.{arm}", "problem": "nothing was exercised"}
         for arm, wl in (("stock", stock_wl), ("rust", rust_wl))
@@ -502,6 +525,7 @@ def compare_artifacts(
         "strict_diffs": smi_strict + suite_strict + evidence_strict + config_strict,
         "check_regressions": check_regressions,
         "not_exercised": not_exercised,
+        "volatile_check_details": volatile_details,
         "volatile_deltas": smi_volatile,
         "hwmon_diff": {
             "stock_channels": stock_metrics["hwmon_channels"],
@@ -599,7 +623,6 @@ def run_vfio_arm(
     driver: str,
     bdfs: list[str],
     guest_cmd: str,
-    workload_cmd: str,
     *,
     timeout: int,
     rombar_off: bool,
@@ -624,8 +647,6 @@ def run_vfio_arm(
         str(arm_dir),
         "--cmd",
         guest_cmd,
-        "--workload",
-        workload_cmd,
     ]
     for b in bdfs:
         cmd += ["--bdf", b]
@@ -766,7 +787,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
                 check_report_binding(rep_, logb_, drv_, args.allow_stock_version)
             except ValueError as exc:
                 ap.error(f"{drv_} side: {exc}")
-        if probs := config_problems(s_rep, r_rep):
+        if probs := config_problems(s_rep, r_rep):  # same_invocation stays False: separate runs
             ap.error(f"stock and rust arms did not run the same experiment: {probs}")
         s_log, r_log = s_logb.decode(errors="replace"), r_logb.decode(errors="replace")
 
@@ -784,21 +805,21 @@ def _main(argv: list[str] | None, flag: Any) -> int:
             ap.error(why)
         workload_cmd = args.cmd or resolve_default_workload_cmd()
         probe_cmd = build_guest_probe_command(workload_cmd)
-        _, unresolved = _rvg().workload_hashes(workload_cmd)
-        if unresolved:
-            ap.error(f"{unresolved}: pass absolute /repo paths (no cd, variables or substitution) in --cmd")
+        if not args.cmd and _rvg().USERSPACE_DIR in workload_cmd and not (ROOT / _rvg().USERSPACE_DIR).is_dir():
+            ap.error(f"the default workload needs {ROOT / _rvg().USERSPACE_DIR} (the stock 580.178.04 userspace libraries), "
+                     "which is missing; install it there or pass --cmd")
 
         def do_run() -> dict[str, Any]:
             arms = {}
             for driver in ("stock", "rust"):
                 flag.check()
                 arms[driver] = run_vfio_arm(
-                    driver, bdfs, probe_cmd, workload_cmd, timeout=args.timeout, rombar_off=args.rombar_off, romfile=args.romfile,
+                    driver, bdfs, probe_cmd, timeout=args.timeout, rombar_off=args.rombar_off, romfile=args.romfile,
                     stock_kmods_dir=args.stock_kmods_dir if driver == "stock" else None, acpi_pr3=args.acpi_pr3,
                     with_companions=args.with_companions, modparams=args.modparams, arm_dir=run_dir / driver,
                     allow_stock_version=args.allow_stock_version if driver == "stock" else False, flag=flag, phase=phase)
             (s_rep, s_log), (r_rep, r_log) = arms["stock"], arms["rust"]
-            return {**compare_artifacts(s_rep, s_log, r_rep, r_log), **stock_fields(s_rep)}
+            return {**compare_artifacts(s_rep, s_log, r_rep, r_log, same_invocation=True), **stock_fields(s_rep)}
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
     try:

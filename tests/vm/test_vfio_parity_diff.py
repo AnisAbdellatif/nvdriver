@@ -66,8 +66,9 @@ class _FakePopen:
         pass
 
 
-_CFG = {"cmd": "w", "workload": None, "workload_sha256": {}, "workload_unresolved": False,
-        "workload_unresolved_reason": None}
+_TREE = {"head": "h" * 40, "diff_sha256": "d" * 64, "untracked_sha256": "u" * 64}
+_CFG = {"cmd": "w", "tree": _TREE, "userspace": None, "home_mount": None, "extra_blk": [],
+        "home_mount_stat": None, "extra_blk_stat": []}
 
 
 def _compare(stock_report, stock_log, rust_report, rust_log):
@@ -276,7 +277,7 @@ class VfioParityDiffTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):  # a second run can never reuse or overwrite the first one's files
                     vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
                 self.assertEqual(len(seen), 1)
-    def test_parity_publishes_started_before_the_first_arm_and_checks_the_workload_first(self) -> None:
+    def test_parity_publishes_started_before_the_first_arm(self) -> None:
         rvg = vdiff._rvg()
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "o"
@@ -289,9 +290,6 @@ class VfioParityDiffTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
                 self.assertEqual((seen["report"]["state"], seen["report"]["passed"]), ("started", False))
-                err = self._cli(["--bdf", "0000:fe:00.0", "--cmd", "cd /repo && python3 x.py", "--out-dir", str(Path(td) / "o2")])
-                self.assertIn("absolute /repo paths", err)
-                self.assertFalse((Path(td) / "o2").exists())  # refused before a directory or a run exists
 
     def test_live_arms_with_different_recorded_inputs_fail_the_verdict(self) -> None:
         rvg = vdiff._rvg()
@@ -324,16 +322,57 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertEqual(res["not_exercised"], ["a"])
         self.assertEqual(_compare({"passed": True}, "PASS a\n" + tele, {"passed": True}, "PASS a\n" + tele)["not_exercised"], [])
 
-    def test_an_unresolved_workload_is_refused_with_the_remedy(self) -> None:
-        cfg = {**_CFG, "workload_unresolved": True, "workload_unresolved_reason": "the command uses cd"}
-        res = _compare({"passed": True, "config": cfg}, "PASS a\n" + _smi_block("1 MHz"),
-                       {"passed": True, "config": cfg}, "PASS a\n" + _smi_block("1 MHz"))
+    def test_unknown_tree_and_unhashed_host_inputs_are_refused(self) -> None:
+        tele = "PASS a\n" + _smi_block("1 MHz")
+        for cfg, why in (({**_CFG, "tree": "unknown"}, "unknown"), (_CFG, None),
+                         ({**_CFG, "home_mount": "/h", "home_mount_stat": {"size": 1, "mtime_ns": 2}}, "not hashed"),
+                         ({**_CFG, "extra_blk": ["/d:/m"], "extra_blk_stat": [{"size": 1, "mtime_ns": 2}]}, "not hashed")):
+            res = _compare({"passed": True, "config": cfg}, tele, {"passed": True, "config": cfg}, tele)
+            if why is None:
+                self.assertTrue(res["passed"])
+                continue
+            self.assertFalse(res["passed"], cfg)
+            self.assertIn(why, json.dumps(res["strict_diffs"]))
+        cfg = {**_CFG, "home_mount": "/h", "home_mount_stat": {"size": 1, "mtime_ns": 2}}
+        full = lambda c: {"passed": True, "bdfs": ["0000:01:00.0"], "config": c}  # noqa: E731
+        res = vdiff.compare_artifacts(full(cfg), tele, full(cfg), tele, same_invocation=True)
+        self.assertTrue(res["passed"])  # one invocation: path, size and mtime equal
+        res = vdiff.compare_artifacts(full(cfg), tele, full({**cfg, "home_mount_stat": {"size": 1, "mtime_ns": 3}}), tele,
+                                      same_invocation=True)
         self.assertFalse(res["passed"])
-        self.assertIn("pass absolute /repo paths", json.dumps(res["strict_diffs"]))
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
-            (s, _), (r, _) = self._pair(p, s=dict(config=cfg), r=dict(config=cfg))
-            self.assertIn("absolute /repo paths", self._cli(self._co(s, r, "--out-dir", str(p / "o"))))
+            (s, _), (r, _) = self._pair(p, s=dict(config={"tree": "unknown"}), r=dict(config={"tree": "unknown"}))
+            self.assertIn("identity is unknown", self._cli(self._co(s, r, "--out-dir", str(p / "o"))))
+
+    def test_default_workload_names_the_missing_userspace_directory(self) -> None:
+        rvg = vdiff._rvg()
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(vdiff, "ROOT", Path(td)), \
+                mock.patch.object(vdiff, "resolve_default_workload_cmd", lambda: f"LD_LIBRARY_PATH=/repo/{rvg.USERSPACE_DIR} x"), \
+                mock.patch.object(rvg, "root_refusal", return_value=None):
+            err = self._cli(["--bdf", "0000:fe:00.0", "--out-dir", str(Path(td) / "o")])
+            self.assertIn("stock 580.178.04 userspace libraries", err)
+            self.assertIn("missing", err)
+
+    def test_check_details_must_agree_except_numbers_with_a_unit_and_volatile_fields(self) -> None:
+        tele = _smi_block("1 MHz")
+        # a real output sample of ga10x_cuda_smoke.py (reports/vfio-guest-0000_01_00_0-rust.log)
+        smoke = ("VEC_ADD_D2D_EVENT: OK elapsed_ms={ms}\nATOMIC_SUM: OK count=16384\nPINNED_HOST_ASYNC: OK\n"
+                 "UVM_MANAGED: OK count=1024\nCUDA_GRAPH: OK count=2048\nCUDA_VMM: OK gran_kib=2048\n"
+                 "MULTIPROC_2X: OK [(1, 'OK'), (2, 'OK')]\nGA10X_CUDA_SMOKE_PASS\n")
+        ok = _compare({"passed": True}, smoke.format(ms="1.328") + tele, {"passed": True}, smoke.format(ms="2.001") + tele)
+        self.assertTrue(ok["passed"], ok["check_regressions"])
+        self.assertEqual([d["check"] for d in ok["volatile_check_details"]], ["VEC_ADD_D2D_EVENT"])
+        for mut in (("count=16384", "count=16383"), ("gran_kib=2048", "gran_kib=4096"), ("(2, 'OK')", "(2, 'BAD')")):
+            bad = _compare({"passed": True}, smoke.format(ms="1") + tele, {"passed": True},
+                           smoke.format(ms="1").replace(*mut) + tele)
+            self.assertFalse(bad["passed"], mut)
+            self.assertEqual(len(bad["check_regressions"]), 1)
+        unit = "PASS clocks gpc 1530 MHz temp 41 C power 12.5 W digest deadbeef01 n 7\n"
+        self.assertTrue(_compare({"passed": True}, unit + tele, {"passed": True},
+                                 unit.replace("1530 MHz", "1380 MHz").replace("12.5 W", "11.0 W") + tele)["passed"])
+        for mut in (("deadbeef01", "deadbeef02"), ("n 7", "n 8")):
+            self.assertFalse(_compare({"passed": True}, unit + tele, {"passed": True}, unit.replace(*mut) + tele)["passed"], mut)
 
     def test_compare_inputs_without_compare_only_are_rejected(self) -> None:
         with mock.patch.object(vdiff, "run_vfio_arm") as arm:
@@ -545,12 +584,12 @@ class VfioParityDiffTests(unittest.TestCase):
                                               ("wrong driver", child("passed", driver="rust")))):
                 with self.subTest(name), mock.patch.object(vdiff.subprocess, "Popen", side_effect=side):
                     with self.assertRaises(RuntimeError) as cm:
-                        vdiff.run_vfio_arm("stock", ["0000:01:00.0"], "true", "true", arm_dir=p / f"arm{i}", **args)
+                        vdiff.run_vfio_arm("stock", ["0000:01:00.0"], "true", arm_dir=p / f"arm{i}", **args)
                 if side is untouched:
                     self.assertIn("refused at validation", str(cm.exception))
                     self.assertIn("rc=2", str(cm.exception))
             with mock.patch.object(vdiff.subprocess, "Popen", side_effect=child("passed")):
-                got, _ = vdiff.run_vfio_arm("stock", ["0000:01:00.0"], "true", "true", arm_dir=p / "ok", **args)
+                got, _ = vdiff.run_vfio_arm("stock", ["0000:01:00.0"], "true", arm_dir=p / "ok", **args)
             self.assertEqual(got["state"], "passed")
     def test_cli_refuses_non_final_and_missing_stock_version(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -563,13 +602,13 @@ class VfioParityDiffTests(unittest.TestCase):
             self.assertIn("stock_module_version", self._cli(self._co(s2, r2, "--out-dir", str(p / "o"))))
 
     def test_every_recorded_input_must_match_between_the_arms(self) -> None:
-        base = {"cmd": "w", "modparams": "", "workload_unresolved": False, "romfile_sha256": "a" * 64, "kernel_sha256": "b" * 64,
-                "workload_sha256": {"/repo/x": "c" * 64}, "cpu_effective": "host", "hole64_gb": 64, "pcie_switch": False}
+        base = {"cmd": "w", "modparams": "", "romfile_sha256": "a" * 64, "kernel_sha256": "b" * 64,
+                "tree": {**_TREE, "diff_sha256": "c" * 64}, "cpu_effective": "host", "hole64_gb": 64, "pcie_switch": False}
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             s, _ = self._arm(p, "s", "stock", config=base)
             for i, (key, other) in enumerate((("romfile_sha256", "d" * 64), ("kernel_sha256", "d" * 64),
-                                              ("workload_sha256", {"/repo/x": "d" * 64}), ("cpu_effective", "max"),
+                                              ("tree", {**_TREE, "diff_sha256": "e" * 64}), ("userspace", "f" * 64), ("cpu_effective", "max"),
                                               ("hole64_gb", 128), ("pcie_switch", True))):
                 r, _ = self._arm(p, f"r{i}", "rust", config={**base, key: other})
                 self.assertIn("same experiment", self._cli(self._co(s, r, "--out-dir", str(p / "o"))), key)
@@ -716,7 +755,7 @@ class VfioParityDiffTests(unittest.TestCase):
                     child = make(answer, stuck, rc)
                     with mock.patch.object(vdiff.subprocess, "Popen", child):
                         with self.assertRaises(exc_type) as cm:
-                            vdiff.run_vfio_arm("rust", ["0000:01:00.0"], "true", "true", flag=flag, phase=ph, **args)
+                            vdiff.run_vfio_arm("rust", ["0000:01:00.0"], "true", flag=flag, phase=ph, **args)
                     self.assertEqual(calls[0], ("sig", sg.SIGINT))
                     self.assertNotIn(("kill",), calls)  # no parent KILL, ever
                     self.assertEqual(calls.count(("sig", sg.SIGINT)), 1)
@@ -732,7 +771,7 @@ class VfioParityDiffTests(unittest.TestCase):
             flag.signum = sg.SIGTERM
             with mock.patch.object(vdiff.subprocess, "Popen") as popen:
                 with self.assertRaises(rvg.Interrupted):
-                    vdiff.run_vfio_arm("rust", ["0000:01:00.0"], "true", "true", flag=flag, phase={}, **args)
+                    vdiff.run_vfio_arm("rust", ["0000:01:00.0"], "true", flag=flag, phase={}, **args)
             popen.assert_not_called()
         self.assertGreater(rvg.RUNNER_STOP_MAX_S, rvg.QEMU_TERM_WAIT_S + rvg.QEMU_KILL_WAIT_S)
 
@@ -744,7 +783,7 @@ class VfioParityDiffTests(unittest.TestCase):
             raise OSError("stop here")
         for allow in (False, True):
             with mock.patch.object(vdiff.subprocess, "Popen", pop), self.assertRaises(OSError):
-                vdiff.run_vfio_arm("stock", ["0000:01:00.0"], "true", "true", timeout=1, rombar_off=False, romfile=None,
+                vdiff.run_vfio_arm("stock", ["0000:01:00.0"], "true", timeout=1, rombar_off=False, romfile=None,
                                    stock_kmods_dir=None, acpi_pr3=False, with_companions=False, modparams="",
                                    arm_dir=Path("/nonexistent/arm"), allow_stock_version=allow)
             self.assertEqual("--expect-stock-version" in seen["cmd"], not allow)
