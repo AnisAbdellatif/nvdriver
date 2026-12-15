@@ -2390,11 +2390,18 @@ int main(int argc, char **argv)
 		r.unique_id = check_unique_id(fd, drm_path, &r);
 		r.gem_export_dmabuf = check_gem_export_dmabuf(fd, drm_path);
 		r.atomic_modeset_vblank = check_atomic_modeset_vblank(fd, &r);
-		r.modeset_ioctl = check_modeset_ioctl(ms_override, fd, &r);
-		r.drm_permissions = check_drm_permissions(
-			fd,
-			r.modeset_path[0] ? r.modeset_path : "/dev/nvidia-rs-modeset",
-			r.dpy_id);
+		/* A requested connector that is absent, or whose display ID does not round-trip, must not fall through to
+		 * live NVKMS/grant operations on a fallback display ID: refuse them (both stay 0, so the run fails). */
+		if (want_connector && want_connector[0] != '\0' && !(conn_ok && r.dpy_conn_roundtrip)) {
+			fprintf(stderr, "connector '%s' has no verified display route: skipping the NVKMS modeset and "
+				"permission checks\n", want_connector);
+		} else {
+			r.modeset_ioctl = check_modeset_ioctl(ms_override, fd, &r);
+			r.drm_permissions = check_drm_permissions(
+				fd,
+				r.modeset_path[0] ? r.modeset_path : "/dev/nvidia-rs-modeset",
+				r.dpy_id);
+		}
 		close(fd);
 	} else {
 		r.modeset_ioctl = check_modeset_ioctl(ms_override, -1, &r);
