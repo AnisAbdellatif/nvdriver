@@ -364,6 +364,29 @@ def resolve_default_workload_cmd() -> str:
     return '/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
 
 
+def config_problems(stock_report: Any, rust_report: Any) -> list[dict[str, Any]]:
+    """The one place both arms are checked for having run the same experiment: same GPUs, same recorded
+    configuration (command, hashes of kernel/romfile/workload files, effective CPU...), and a workload whose
+    files could be resolved. Used by the live run and --compare-only alike."""
+    out: list[dict[str, Any]] = []
+    s_cfg, r_cfg = (r.get("config") if isinstance(r, dict) else None for r in (stock_report, rust_report))
+    if not isinstance(s_cfg, dict) or not isinstance(r_cfg, dict):
+        return [{"field": "config", "problem": "an arm records no configuration; use run directories written by run_vfio_guest.py"}]
+    s_bdfs, r_bdfs = (r.get("bdfs") for r in (stock_report, rust_report))
+    if not s_bdfs or s_bdfs != r_bdfs:
+        out.append({"field": "bdfs", "stock": s_bdfs, "rust": r_bdfs})
+    for k in sorted(set(s_cfg) | set(r_cfg)):
+        if s_cfg.get(k) != r_cfg.get(k):
+            out.append({"field": f"config.{k}", "stock": s_cfg.get(k), "rust": r_cfg.get(k)})
+    for arm, cfg in (("stock", s_cfg), ("rust", r_cfg)):
+        if cfg.get("workload_unresolved") is not False:
+            out.append({"field": f"config.workload_unresolved.{arm}", "problem": (
+                f"{cfg.get('workload_unresolved_reason') or 'the workload was not resolved'}: the files the workload runs "
+                f"were not all hashed, so two workloads cannot be told apart; pass absolute /repo paths "
+                f"(no cd, variables or substitution) in --cmd/--workload")})
+    return out
+
+
 def compare_artifacts(
     stock_report: dict[str, Any],
     stock_log: str,
@@ -394,15 +417,18 @@ def compare_artifacts(
             volatile_fields={"elapsed_ms", "duration_ms"},
         )
 
+    # Strict: both arms ran the same checks with the same status. A check present in one arm only, or
+    # SKIP against PASS, fails and is named; SKIP/SKIP is listed as not exercised (never counted as evidence).
     check_regressions: list[dict[str, Any]] = []
+    not_exercised: list[str] = []
     all_checks = sorted(set(stock_wl["checks"].keys()) | set(rust_wl["checks"].keys()))
     for chk in all_checks:
         s_st = stock_wl["checks"].get(chk, {}).get("status")
         r_st = rust_wl["checks"].get(chk, {}).get("status")
-        if s_st == "PASS" and r_st != "PASS":
+        if s_st != r_st or "FAIL" in (s_st, r_st):
             check_regressions.append({"check": chk, "stock": s_st, "rust": r_st})
-        elif "FAIL" in (s_st, r_st):
-            check_regressions.append({"check": chk, "stock": s_st, "rust": r_st})
+        elif s_st == "SKIP":
+            not_exercised.append(chk)
 
     # An arm must have exercised something: a PASS check or a passing suite summary. SKIP-only or
     # empty output proves nothing, so the comparison fails rather than passing on nothing.
@@ -410,6 +436,7 @@ def compare_artifacts(
         return any(c["status"] == "PASS" for c in wl["checks"].values()) or (
             bool(wl["suite_jsons"]) and not wl["suite_failed"])
 
+    config_strict = config_problems(stock_report, rust_report)
     evidence_strict = [
         {"field": f"workload_evidence.{arm}", "problem": "nothing was exercised"}
         for arm, wl in (("stock", stock_wl), ("rust", rust_wl))
@@ -439,6 +466,7 @@ def compare_artifacts(
         and len(suite_strict) == 0
         and len(check_regressions) == 0
         and len(evidence_strict) == 0
+        and len(config_strict) == 0
         and not stock_wl["suite_failed"]
         and not rust_wl["suite_failed"]
     )
@@ -471,8 +499,9 @@ def compare_artifacts(
                 else None
             ),
         },
-        "strict_diffs": smi_strict + suite_strict + evidence_strict,
+        "strict_diffs": smi_strict + suite_strict + evidence_strict + config_strict,
         "check_regressions": check_regressions,
+        "not_exercised": not_exercised,
         "volatile_deltas": smi_volatile,
         "hwmon_diff": {
             "stock_channels": stock_metrics["hwmon_channels"],
@@ -570,6 +599,7 @@ def run_vfio_arm(
     driver: str,
     bdfs: list[str],
     guest_cmd: str,
+    workload_cmd: str,
     *,
     timeout: int,
     rombar_off: bool,
@@ -594,6 +624,8 @@ def run_vfio_arm(
         str(arm_dir),
         "--cmd",
         guest_cmd,
+        "--workload",
+        workload_cmd,
     ]
     for b in bdfs:
         cmd += ["--bdf", b]
@@ -734,8 +766,8 @@ def _main(argv: list[str] | None, flag: Any) -> int:
                 check_report_binding(rep_, logb_, drv_, args.allow_stock_version)
             except ValueError as exc:
                 ap.error(f"{drv_} side: {exc}")
-        if s_rep.get("config") != r_rep.get("config") or not isinstance(s_rep.get("config"), dict):
-            ap.error(f"stock and rust arms did not run the same configuration: {s_rep.get('config')} vs {r_rep.get('config')}")
+        if probs := config_problems(s_rep, r_rep):
+            ap.error(f"stock and rust arms did not run the same experiment: {probs}")
         s_log, r_log = s_logb.decode(errors="replace"), r_logb.decode(errors="replace")
 
         def do_run() -> dict[str, Any]:
@@ -750,14 +782,18 @@ def _main(argv: list[str] | None, flag: Any) -> int:
         why = _rvg().root_refusal()
         if why:
             ap.error(why)
-        probe_cmd = build_guest_probe_command(args.cmd or resolve_default_workload_cmd())
+        workload_cmd = args.cmd or resolve_default_workload_cmd()
+        probe_cmd = build_guest_probe_command(workload_cmd)
+        _, unresolved = _rvg().workload_hashes(workload_cmd)
+        if unresolved:
+            ap.error(f"{unresolved}: pass absolute /repo paths (no cd, variables or substitution) in --cmd")
 
         def do_run() -> dict[str, Any]:
             arms = {}
             for driver in ("stock", "rust"):
                 flag.check()
                 arms[driver] = run_vfio_arm(
-                    driver, bdfs, probe_cmd, timeout=args.timeout, rombar_off=args.rombar_off, romfile=args.romfile,
+                    driver, bdfs, probe_cmd, workload_cmd, timeout=args.timeout, rombar_off=args.rombar_off, romfile=args.romfile,
                     stock_kmods_dir=args.stock_kmods_dir if driver == "stock" else None, acpi_pr3=args.acpi_pr3,
                     with_companions=args.with_companions, modparams=args.modparams, arm_dir=run_dir / driver,
                     allow_stock_version=args.allow_stock_version if driver == "stock" else False, flag=flag, phase=phase)
@@ -773,6 +809,8 @@ def _main(argv: list[str] | None, flag: Any) -> int:
     out_path = run_dir / "parity.json"
     run_id = uuid.uuid4().hex
     flag.check()
+    _rvg().publish_json(out_path, {"run_id": run_id, "bdfs": bdfs, "phase": "hardware", "state": "started",
+                                   "passed": False, "live_children": []})
     diff_report = _rvg().run_lifecycle(
         out_path, run_id, {"bdfs": bdfs}, lambda: {**do_run(), "bdfs": bdfs},
         flag=flag, phase=phase, tool="vfio_parity_diff")
