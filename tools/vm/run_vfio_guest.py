@@ -1155,18 +1155,26 @@ def publish_json(path: Path, obj: Dict[str, Any]) -> None:
             os.close(dfd)
 
 
-def make_out_dir(arg: Optional[str], tag: str) -> Path:
+def make_out_dir(arg: Optional[str], tag: str, shared: Sequence[str] = ()) -> Path:
     """This run's own directory (mode 0700, never reused): `serial.log`, `report.json`, `work/` and nothing from
     an earlier run. The default is a fresh mkdtemp under /var/tmp, outside the checkout. `--out-dir` must not
     exist yet, must resolve outside the checkout and must sit under a trusted ancestry (`trusted_dir_problem`).
-    The directory is opened once here; reports are published through that fd."""
+    The run directory must not be, or lie inside, any directory exported to the guest (the checkout, /usr,
+    `shared` = --home-mount and any other 9p export), compared on resolved paths before anything is created;
+    the runner shares nothing from inside it. The directory is opened once here; reports go through that fd."""
+    exports = [Path(os.path.realpath(x)) for x in (ROOT, "/usr", *shared)]
+
+    def overlap(d: Path) -> Optional[Path]:
+        return next((x for x in exports if d == x or x in d.parents or d in x.parents), None)
+
     if arg:
         want = Path(os.path.abspath(arg))  # relative to the caller, not to a later cd
         parent = Path(os.path.realpath(want.parent))
         d = parent / want.name
-        root = Path(os.path.realpath(ROOT))
-        if d == root or root in d.parents:
-            raise ValueError(f"--out-dir {d} is inside the checkout; the tree identity would change. Use a directory outside it")
+        hit = overlap(d)
+        if hit is not None:
+            raise ValueError(f"--out-dir {d} is inside or around {hit}, a directory the guest can read (or the checkout, "
+                             "whose tree identity it would change); use a directory outside every shared one")
         problem = trusted_dir_problem(parent)
         if problem:
             raise ValueError(f"--out-dir {d}: untrusted parent ({problem})")
@@ -1178,6 +1186,10 @@ def make_out_dir(arg: Optional[str], tag: str) -> Path:
             raise ValueError(f"cannot create the run directory {d}: {exc.strerror}") from exc
     else:
         base = Path("/var/tmp") if Path("/var/tmp").is_dir() else Path(tempfile.gettempdir())
+        hit = overlap(Path(os.path.realpath(base)) / "run")
+        if hit is not None:
+            raise ValueError(f"run directory parent {base} is inside or around {hit}, which the guest can read; "
+                             "pass --out-dir outside every shared directory")
         problem = trusted_dir_problem(base)
         if problem:
             raise ValueError(f"run directory parent {base}: untrusted ({problem})")
@@ -2447,7 +2459,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if why:
         ap.error(why)
     try:
-        run_dir = make_out_dir(args.out_dir, tag)
+        run_dir = make_out_dir(args.out_dir, tag, [args.home_mount] if args.home_mount else [])
     except ValueError as exc:
         ap.error(str(exc))
     print(f"run directory: {run_dir}", flush=True)

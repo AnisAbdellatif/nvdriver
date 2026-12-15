@@ -2082,10 +2082,35 @@ class RunDirectoryDesignTests(unittest.TestCase):
             with mock.patch.object(vfio, "ROOT", repo):
                 for arg in (repo / "target/run", repo / "x", repo / "target/../run2",
                             Path(other) / "ln/run3", repo):
-                    with self.assertRaisesRegex(ValueError, "inside the checkout"):
+                    with self.assertRaisesRegex(ValueError, "checkout"):
                         vfio.make_out_dir(str(arg), "t")
                 self.assertEqual(list((repo / "target").iterdir()), [])
                 self.assertTrue(vfio.make_out_dir(str(Path(other) / "ok"), "t").is_dir())
+
+    def test_run_directory_is_never_inside_a_directory_shared_with_the_guest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            models = p / "data/models"
+            models.mkdir(parents=True)
+            (p / "sib").mkdir()
+            (p / "lnk").symlink_to(models)
+            repo = p / "repo"
+            repo.mkdir()
+            with mock.patch.object(vfio, "ROOT", repo):
+                for arg in (models / "run", p / "lnk/run", models):
+                    with self.assertRaisesRegex(ValueError, "guest can read"):
+                        vfio.make_out_dir(str(arg), "t", [str(models)])
+                with self.assertRaisesRegex(ValueError, "guest can read"):  # a home mount covering the parent
+                    vfio.make_out_dir(str(p / "data/run"), "t", [str(p / "data")])
+                self.assertEqual(list(models.iterdir()), [])
+                with self.assertRaisesRegex(ValueError, "guest can read"):  # --home-mount covers the default place
+                    vfio.make_out_dir(None, "t", ["/var/tmp"])
+                with self.assertRaisesRegex(ValueError, "guest can read"):
+                    vfio.make_out_dir(None, "t", ["/"])
+                with self.assertRaisesRegex(ValueError, "guest can read"):
+                    vfio.make_out_dir(str(p / "sib/run"), "t", ["/"])
+                d = vfio.make_out_dir(str(p / "sib/run"), "t", [str(models)])  # allowed sibling
+                self.assertTrue(d.is_dir())
 
     def test_trusted_dir_problem_names_untrusted_owners_and_replaceable_ancestors(self) -> None:
         with tempfile.TemporaryDirectory() as td:
