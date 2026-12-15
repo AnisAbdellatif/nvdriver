@@ -93,7 +93,8 @@ def stage_kmod(src: Path, dst_dir: Path, mod_name: str, dir_fd: Optional[int] = 
     if src.suffix != ".ko" and src.suffix not in tools:
         raise ValueError(f"Unsupported kernel module compression suffix: {src}")
     try:
-        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        # O_NONBLOCK: opening a FIFO named like a module must not block; the fstat below refuses it.
+        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dir_fd)
     except OSError as exc:
         raise ValueError(f"{src}: cannot open module without following links: {exc}") from exc
     with os.fdopen(fd, "rb") as in_f:
@@ -109,28 +110,37 @@ def stage_kmod(src: Path, dst_dir: Path, mod_name: str, dir_fd: Optional[int] = 
 def _present(dir_fd: int, name: str) -> bool:
     try:
         os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except OSError:
+    except FileNotFoundError:
         return False
     return True
 
-def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path) -> Dict[str, Any]:
+def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
+                        require_uvm: bool = False) -> Dict[str, Any]:
     """The only stock-module path: resolve on the host, copy into `dst_dir`, and let the guest load those bytes.
 
     The source directory (the override, else dkms then target/stock-580-kmods) is opened once and every
-    module is opened relative to that fd with O_NOFOLLOW. nvidia.ko is required, nvidia-uvm.ko optional.
+    module is opened relative to that fd with O_NOFOLLOW. nvidia.ko is required. nvidia-uvm.ko is required
+    for an automatically selected source and whenever `require_uvm`; an explicitly chosen directory may lack
+    it otherwise, and the record then says `uvm_loaded: false`. A missing directory moves on to the next
+    default source; any other error opening it is reported, not skipped.
     Returns the report record: source kind, directory, per-module SHA-256 of the staged bytes, version."""
     default = [Path(f"/usr/lib/modules/{kver}/updates/dkms"), ROOT / "target/stock-580-kmods"]
     for d in [override] if override else default:
         try:
             dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        except OSError:
+        except FileNotFoundError:
             continue
+        except OSError as exc:
+            raise ValueError(f"{d}: cannot open stock module directory: {exc.strerror}") from exc
         try:
             found = {name: next((f"{name}.ko{sfx}" for sfx in ("", ".zst", ".xz", ".gz")
                                  if _present(dfd, f"{name}.ko{sfx}")), None)
                      for name in ("nvidia", "nvidia-uvm")}
             if found["nvidia"] is None:
                 continue
+            if found["nvidia-uvm"] is None and (require_uvm or not override):
+                raise ValueError(f"{d}: no nvidia-uvm.ko (or .zst/.xz/.gz); the UVM tests and every automatically "
+                                 "selected stock source need it")
             dst_dir.mkdir(parents=True, exist_ok=True)
             mods = {}
             for name, fname in found.items():
@@ -140,6 +150,7 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path) -> D
         finally:
             os.close(dfd)
         return {"source": "override" if override else "default", "dir": str(d), "modules": mods,
+                "uvm_loaded": "nvidia-uvm.ko" in mods,
                 "version": module_version(dst_dir / "nvidia.ko")}
     raise ValueError("no stock nvidia.ko the guest can load (--stock-kmods-dir, dkms, target/stock-580-kmods)")
 
@@ -965,7 +976,8 @@ def file_sha256(path: Optional[str]) -> Optional[str]:
     if not path:
         return None
     try:
-        with open(path, "rb") as fh:
+        # O_NONBLOCK so a FIFO or device path is refused by the fstat instead of blocking the open.
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK), "rb") as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
                 return None
             digest = hashlib.sha256()
@@ -1430,6 +1442,7 @@ def build_initramfs(
     stage_virtio: bool = False,
     stock_kmods_dir: Optional[Path] = None,
     rust_ko: Optional[Path] = None,
+    require_uvm: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Build the initramfs and a private copy of the kernel image in `work`; for the stock driver also
     stage its modules there and return their record (None for the Rust driver)."""
@@ -1480,7 +1493,7 @@ def build_initramfs(
     shutil.copyfile(f"/boot/vmlinuz-{kver}", vmlinuz_path)
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
-    stock = stage_stock_modules(stock_kmods_dir, kver, fs / "kmods/stock") if driver == "stock" else None
+    stock = stage_stock_modules(stock_kmods_dir, kver, fs / "kmods/stock", require_uvm) if driver == "stock" else None
     if driver != "stock":
         if rust_ko is None:
             raise ValueError("the Rust driver needs its staged nvidia_rs.ko (stage_rust_module)")
@@ -2332,6 +2345,12 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     ap.add_argument("--romfile", default=None, help="Optional dumped VBIOS ROM file passed via romfile=<path> to QEMU vfio-pci")
     ap.add_argument("--force-unbind", action="store_true", help="Allow unbinding stock nvidia even if /dev/nvidia* holders exist")
     ap.add_argument(
+        "--require-uvm",
+        action="store_true",
+        help="--driver stock: refuse a stock module source without nvidia-uvm.ko (always required for an "
+        "automatically selected source; set by the parity tool for its default UVM suite)",
+    )
+    ap.add_argument(
         "--stock-kmods-dir",
         default=None,
         help="Directory holding stock nvidia.ko / nvidia-uvm.ko (or .ko.zst/.xz/.gz) for --driver stock",
@@ -2445,8 +2464,12 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         bool(args.extra_blk),
         stock_kmods_dir=stock_kmods_dir,
         rust_ko=out_dir / "rust/nvidia_rs.ko" if rust_module else None,
+        require_uvm=args.require_uvm,
     )
     stock_version = stock["version"] if stock else None
+    if stock and not stock["uvm_loaded"]:
+        print("NOTE: nvidia-uvm.ko is not in the chosen stock module directory; the guest runs WITHOUT UVM "
+              "(recorded as stock.uvm_loaded=false in the report)", flush=True)
     if args.expect_stock_version and stock_version != args.expect_stock_version:
         ap.error(f"stock nvidia.ko is {stock_version}, expected {args.expect_stock_version} (host phase: nothing was locked or unbound)")
     flag.check()

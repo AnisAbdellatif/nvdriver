@@ -688,7 +688,7 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
                 rec = vfio.stage_stock_modules(src_dir, "x", dst_dir)
             self.assertEqual((dst_dir / "nvidia.ko").read_bytes(), b"NVKO")
             self.assertEqual((dst_dir / "nvidia-uvm.ko").read_bytes(), b"UVMKO")
-            self.assertEqual(rec, {"source": "override", "dir": str(src_dir), "version": "580.1",
+            self.assertEqual(rec, {"source": "override", "dir": str(src_dir), "version": "580.1", "uvm_loaded": True,
                                    "modules": {"nvidia.ko": hashlib.sha256(b"NVKO").hexdigest(),
                                                "nvidia-uvm.ko": hashlib.sha256(b"UVMKO").hexdigest()}})
     def test_stage_stock_modules_requires_nvidia_ko_and_never_falls_back_from_an_override(self) -> None:
@@ -1332,7 +1332,7 @@ class MainEndToEndTests(unittest.TestCase):
             vmlinuz_path.write_bytes(b"K")
             initramfs_path.write_bytes(b"I")
             assert driver != "rust" or (rust_ko is not None and rust_ko.read_bytes() == b"KO")
-            return {"source": "default", "dir": "d", "modules": {}, "version": "580.1"} if driver == "stock" else None
+            return {"source": "default", "dir": "d", "modules": {}, "uvm_loaded": True, "version": "580.1"} if driver == "stock" else None
 
         stub = stub or self.STUB_OK
         run_dir = td / "run"
@@ -1938,9 +1938,56 @@ class RunDirectoryDesignTests(unittest.TestCase):
             d = root / "target/stock-580-kmods"
             d.mkdir(parents=True)
             (d / "nvidia.ko").write_bytes(b"NV")
+            (d / "nvidia-uvm.ko").write_bytes(b"UV")
             with mock.patch.object(vfio, "ROOT", root), mock.patch.object(vfio, "module_version", lambda ko: "580.1"):
                 rec = vfio.stage_stock_modules(None, "no-such-kernel", root / "dst")
-            self.assertEqual((rec["source"], rec["dir"], list(rec["modules"])), ("default", str(d), ["nvidia.ko"]))
+            self.assertEqual((rec["source"], rec["dir"], list(rec["modules"])),
+                             ("default", str(d), ["nvidia.ko", "nvidia-uvm.ko"]))
+
+    def test_uvm_module_is_required_for_an_automatic_source_and_when_asked_for(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d = root / "target/stock-580-kmods"
+            d.mkdir(parents=True)
+            (d / "nvidia.ko").write_bytes(b"NV")
+            ov = root / "ov"
+            ov.mkdir()
+            (ov / "nvidia.ko").write_bytes(b"NV")
+            with mock.patch.object(vfio, "ROOT", root), mock.patch.object(vfio, "module_version", lambda ko: "580.1"):
+                with self.assertRaisesRegex(ValueError, "nvidia-uvm.ko"):  # automatic source
+                    vfio.stage_stock_modules(None, "no-such-kernel", root / "dst1")
+                with self.assertRaisesRegex(ValueError, "nvidia-uvm.ko"):  # explicit source, suite needs UVM
+                    vfio.stage_stock_modules(ov, "k", root / "dst2", require_uvm=True)
+                rec = vfio.stage_stock_modules(ov, "k", root / "dst3")  # explicit source, custom command
+            self.assertIs(rec["uvm_loaded"], False)
+            self.assertEqual(list(rec["modules"]), ["nvidia.ko"])
+
+    def test_a_fifo_named_like_a_module_or_hashed_input_is_refused_not_waited_on(self) -> None:
+        import signal
+        def _alarm(*_a):
+            raise AssertionError("blocked on a FIFO")
+        old = signal.signal(signal.SIGALRM, _alarm)
+        signal.alarm(10)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td)
+                for bad in ("nvidia.ko", "nvidia-uvm.ko"):
+                    src = p / bad[:-3] / "src"
+                    src.mkdir(parents=True)
+                    for good in ("nvidia.ko", "nvidia-uvm.ko"):
+                        (src / good).write_bytes(b"ok")
+                    (src / bad).unlink()
+                    os.mkfifo(src / bad)
+                    with self.assertRaises(ValueError):
+                        vfio.stage_stock_modules(src, "k", p / bad[:-3] / "dst")
+                os.mkfifo(p / "rom")
+                self.assertIsNone(vfio.file_sha256(str(p / "rom")))
+                (p / "notdir").write_bytes(b"x")
+                with self.assertRaisesRegex(ValueError, "cannot open stock module directory"):
+                    vfio.stage_stock_modules(p / "notdir", "k", p / "dst")
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
 
     @staticmethod
     def _GIT_ENV(td: str) -> dict:  # a scrubbed environment: never GIT_DIR & co. from a hook
