@@ -1139,8 +1139,9 @@ def find_hwmon(bdf="", root="/sys/class/hwmon"):
     return None
 
 
-def nvdriver_loaded(root="/sys/module"):
-    """Only the Rust driver (module nvidia_rs) registers the `nvdriver` hwmon node; stock nvidia.ko does not."""
+def nvdriver_loaded(root="/sys/bus/pci/drivers"):
+    """Only the Rust driver registers the `nvdriver` hwmon node; stock nvidia.ko does not. The PCI driver name is the
+    marker: the guest runner bind-mounts a stub over /sys/module (nvidia, nvidia_uvm only), so that path cannot be used."""
     return os.path.isdir(os.path.join(root, "nvidia_rs"))
 
 
@@ -1241,7 +1242,8 @@ def check_proc(nv, st):
 # ----------------------------------------------------------------------------- PM
 def needed_sonames(path):
     """DT_NEEDED of an ELF file, read with `readelf -d`: nothing is executed."""
-    r = subprocess.run(["readelf", "-d", path], capture_output=True, text=True, timeout=30)
+    r = subprocess.run(["readelf", "-d", path], capture_output=True, text=True, timeout=30,
+                       env={**os.environ, "LC_ALL": "C"})  # the regex below matches the English text
     if r.returncode:
         raise RuntimeError(f"readelf -d {path} failed rc={r.returncode}: {r.stderr.strip()[:200]}")
     return re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", r.stdout)
@@ -1415,7 +1417,7 @@ def post_resume_verify_ram(nv, st):
     if cp2.returncode != 0 or "HWMON_CHILD_OK" not in cp2.stdout:
         raise RuntimeError(f"hwmon after resume failed rc={cp2.returncode}: {tail(cp2)}")
     nv.uint("nvmlDeviceGetTemperature", ctypes.c_int(0))  # NVML is already loaded from tmpfs
-    return "RAM-staged post-resume CUDA vec_add + NVML + hwmon ok"
+    return "RAM-staged post-resume CUDA vec_add + NVML + hwmon" + ("" if nvdriver_loaded() else " (hwmon skipped: stock)") + " ok"
 
 
 def post_resume_verify(nv, st):
@@ -1428,7 +1430,7 @@ def post_resume_verify(nv, st):
     nv.uint("nvmlDeviceGetTemperature", ctypes.c_int(0))
     if nvdriver_loaded():
         check_hwmon(nv, st)
-    return "fresh-process CUDA vec_add + NVML + hwmon ok"
+    return "fresh-process CUDA vec_add + NVML + hwmon" + ("" if nvdriver_loaded() else " (hwmon skipped: stock)") + " ok"
 
 
 def has_9p_root_or_repo():

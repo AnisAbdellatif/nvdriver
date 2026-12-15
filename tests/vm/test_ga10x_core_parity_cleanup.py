@@ -301,10 +301,16 @@ def nvml_hwmon_staging_cases():
     must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 0, 30000 * MiB), "under-reported free accepted")
     must(not m.memory_v2_consistent(0, 0, 0, 0), "zero total accepted")
     # hwmon applies to the nvdriver arm only: stock is a SKIP, not a FAIL
-    must(not m.nvdriver_loaded("/nonexistent-sys-module"), "nvidia_rs reported loaded")
+    must(not m.nvdriver_loaded("/nonexistent-pci-drivers"), "nvidia_rs reported loaded")
+    # the Rust-arm guest bind-mounts /sys/module with only nvidia and nvidia_uvm (run_vfio_guest.py): the marker is the
+    # PCI driver directory, so the Rust arm still runs the hwmon check; a stock arm (driver `nvidia`) skips it
     with tempfile.TemporaryDirectory() as t:
-        os.mkdir(os.path.join(t, "nvidia_rs"))
-        must(m.nvdriver_loaded(t), "nvidia_rs dir not seen")
+        for sub in ("sys_module/nvidia", "sys_module/nvidia_uvm", "pci_drivers/nvidia_rs"):
+            os.makedirs(os.path.join(t, sub))
+        must(m.nvdriver_loaded(os.path.join(t, "pci_drivers")), "Rust arm not detected")
+        must(not m.nvdriver_loaded(os.path.join(t, "sys_module")), "stub /sys/module taken for a driver list")
+        os.makedirs(os.path.join(t, "stock/nvidia"))
+        must(not m.nvdriver_loaded(os.path.join(t, "stock")), "stock arm detected as nvdriver")
     orig = m.nvdriver_loaded
     m.nvdriver_loaded = lambda root="/sys/module": False
     try:
@@ -332,6 +338,19 @@ def nvml_hwmon_staging_cases():
         os.unlink(os.path.join(dst, "libc.so.6"))
         miss = m.stage_needed(["busybox"], dst, [libs], needed=lambda p: deps.get(p, []))
         must(miss == ["libc.so.6"], miss)
+    # readelf is run with LC_ALL=C: a fake readelf that prints the English text only under that locale
+    with tempfile.TemporaryDirectory() as t:
+        fake = os.path.join(t, "readelf")
+        open(fake, "w").write('#!/bin/sh\n[ "$LC_ALL" = C ] && echo " 0x1 (NEEDED)  Shared library: [libx.so.1]"\nexit 0\n')
+        os.chmod(fake, 0o755)
+        old = os.environ.get("PATH", "")
+        os.environ["PATH"] = t + os.pathsep + old
+        os.environ["LC_ALL"] = "de_DE.UTF-8"
+        try:
+            must(m.needed_sonames("/bin/sh") == ["libx.so.1"], "readelf not run with LC_ALL=C")
+        finally:
+            os.environ["PATH"] = old
+            os.environ.pop("LC_ALL", None)
     # readelf really is the source of the list (this interpreter always needs libc)
     must(any(n.startswith("libc.so") for n in m.needed_sonames(os.path.realpath(__import__("sys").executable))
              + m.needed_sonames("/bin/sh")), "readelf -d parse found no libc")
