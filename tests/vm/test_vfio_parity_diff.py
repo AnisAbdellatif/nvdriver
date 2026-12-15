@@ -376,6 +376,30 @@ class VfioParityDiffTests(unittest.TestCase):
         strict, volv = vdiff.diff_nested({"gpu_temp": "41 C"}, {"gpu_temp": "44 C"}, volatile_fields=vol)
         self.assertEqual((strict, len(volv)), ([], 1))
 
+    def test_volatile_sentinels_and_unit_changes_stay_strict(self) -> None:
+        vol = {"x"}
+        for stock, rust in (("Active", "N/A"), ("P0", "Unknown Error"), ("41 C", "41 W")):
+            strict, _ = vdiff.diff_nested({"x": stock}, {"x": rust}, volatile_fields=vol)
+            self.assertTrue(strict, (stock, rust))
+
+    def test_compare_only_output_may_not_be_a_marked_input(self) -> None:
+        rvg = vdiff._rvg()
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            logs = []
+            for n in ("s", "r"):
+                (p / f"{n}.log").write_text(f"# {rvg.OUTPUT_MARKER}\n")
+                logs.append(p / f"{n}.log")
+            reps = []
+            for n, lg in zip(("s", "r"), logs, strict=True):
+                f = p / f"{n}.json"
+                f.write_text(json.dumps({"_nv_rs_output": rvg.OUTPUT_MARKER, "passed": True, "log": str(lg)}))
+                reps.append(f)
+            for target in (reps[0], logs[1]):
+                with self.assertRaises(SystemExit):
+                    vdiff.main(["--compare-only", "--stock-report", str(reps[0]), "--rust-report", str(reps[1]), "-o", str(target)])
+                self.assertIn(rvg.OUTPUT_MARKER, target.read_text())
+
     def test_suite_summary_whitespace_variants_are_parsed(self) -> None:
         wl = vdiff.parse_workload_summary('{ "passed" : false }\n')
         self.assertTrue(wl["suite_failed"])

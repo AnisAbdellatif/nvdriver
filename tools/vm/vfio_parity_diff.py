@@ -218,11 +218,19 @@ def extract_telemetry_metrics(
     }
 
 
-_READING_RE = re.compile(r"^\s*-?\d+(\.\d+)?(\s*[A-Za-z%/]+)?\s*$")
+_READING_RE = re.compile(r"^\s*-?\d+(\.\d+)?(?:\s*([A-Za-z%/]+))?\s*$")
+_SENTINEL_RE = re.compile(r"n/a|unknown|error|not supported|unavailable|\[.*\]", re.IGNORECASE)
 
 
-def _is_reading(v: Any) -> bool:
-    return isinstance(v, (int, float)) or bool(_READING_RE.match(str(v)))
+def _value_class(v: Any) -> tuple[str, str]:
+    """('num', unit) for "<number>[ unit]", ('sentinel', '') for N/A / error markers, else ('text', '')."""
+    if isinstance(v, (int, float)):
+        return ("num", "")
+    text = str(v)
+    m = _READING_RE.match(text)
+    if m:
+        return ("num", (m.group(2) or "").lower())
+    return ("sentinel", "") if _SENTINEL_RE.search(text) else ("text", "")
 
 
 def diff_nested(
@@ -265,7 +273,7 @@ def diff_nested(
         # Only value drift is exempt: both sides scalar and of the same class, where a reading is
         # numeric only if the whole value is "<number>[ unit]" ("41 C"), not merely contains digits.
         both_scalar = not isinstance(stock, (dict, list)) and not isinstance(rust, (dict, list))
-        same_class = both_scalar and _is_reading(stock) == _is_reading(rust)
+        same_class = both_scalar and _value_class(stock) == _value_class(rust)
         (vol_deltas if is_vol(prefix) and same_class else strict).append(entry)
     return strict, vol_deltas
 
@@ -289,7 +297,9 @@ def _same_file(a: Path, b: Path) -> bool:
         return False
 
 
-def _refuse_bad_outputs(ap: argparse.ArgumentParser, outputs: list[tuple[str, Path]]) -> None:
+def _refuse_bad_outputs(
+    ap: argparse.ArgumentParser, outputs: list[tuple[str, Path]], inputs: list[Path] | None = None
+) -> None:
     """One rule for everything this tool writes or deletes: each output is new, or is a file the
     tools produced earlier (marker). Anything else -- ROM, modules, kernel, reports of other
     tools, hard links -- is never overwritten, so no list of protected inputs is needed."""
@@ -298,6 +308,10 @@ def _refuse_bad_outputs(ap: argparse.ArgumentParser, outputs: list[tuple[str, Pa
         why = rvg.output_refusal(path)
         if why:
             ap.error(f"{label} {path}: {why}")
+    for label, path in outputs:
+        for inp in inputs or []:
+            if _same_file(path, inp):
+                ap.error(f"{label} {path} is also an input ({inp}); inputs carry the marker too")
     resolved = [p.resolve() for _, p in outputs]
     if len(set(resolved)) != len(resolved):
         ap.error("output paths must be distinct: " + ", ".join(str(p) for _, p in outputs))
@@ -561,7 +575,7 @@ def main(argv: list[str] | None = None) -> int:
         r_log = r_log_path.read_text(errors="replace")
         tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
         out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
-        _refuse_bad_outputs(ap, [("-o", out_path)])
+        _refuse_bad_outputs(ap, [("-o", out_path)], [Path(args.stock_report), Path(args.rust_report), s_log_path, r_log_path])
         out_path.parent.mkdir(parents=True, exist_ok=True)
     else:
         # An explicit override that does not exist must not silently fall back to a default baseline.
@@ -614,6 +628,8 @@ def main(argv: list[str] | None = None) -> int:
 
     diff_report = compare_artifacts(s_rep, s_log, r_rep, r_log)
     diff_report["bdfs"] = bdfs
+    # The arms may have created files at the output path (e.g. the cached guest kernel): re-check.
+    _refuse_bad_outputs(ap, [("-o", out_path)])
     diff_report = {"_nv_rs_output": f"vfio_parity_diff {_rvg().OUTPUT_MARKER}", **diff_report}
     out_path.write_text(json.dumps(diff_report, indent=2) + "\n")
     print(json.dumps(diff_report, indent=2))
