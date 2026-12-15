@@ -1260,7 +1260,11 @@ def publish_json(path: Path, obj: Dict[str, Any]) -> None:
             os.close(dfd)
 
 
-def make_out_dir(arg: Optional[str], tag: str, shared: Sequence[str] = ()) -> Path:
+# What each QEMU option that carries one of our paths cannot take (checked before anything is bound):
+#   ","   every QemuOpts value: -virtfs path=, -drive file=, -acpitable file=  (-device romfile= escapes it as ",,")
+#   ":"   -acpitable file= only: QEMU splits the value on ":" into several table files
+#   none  -kernel, -initrd, -pidfile (taken verbatim)
+def make_out_dir(arg: Optional[str], tag: str, shared: Sequence[str] = (), acpitable: bool = False) -> Path:
     """This run's own directory (mode 0700, never reused): `serial.log`, `report.json`, `work/` and nothing from
     an earlier run. The default is a fresh mkdtemp under /var/tmp, outside the checkout. `--out-dir` must not
     exist yet, must resolve outside the checkout and must sit under a trusted ancestry (`trusted_dir_problem`).
@@ -1278,6 +1282,8 @@ def make_out_dir(arg: Optional[str], tag: str, shared: Sequence[str] = ()) -> Pa
         d = parent / want.name
         if "," in str(d):  # the RESOLVED path is what QEMU options carry (-acpitable file=...), so a link into a comma name counts
             raise ValueError(f"--out-dir resolves to {d}, which contains a comma; QEMU options cannot carry it")
+        if acpitable and ":" in str(d):  # the SSDT lives in this directory (--acpi-pr3)
+            raise ValueError(f"--out-dir resolves to {d}, which contains a colon; QEMU's -acpitable would split it")
         hit = overlap(d)
         if hit is not None:
             raise ValueError(f"--out-dir {d} is inside or around {hit}, a directory the guest can read (or the checkout, "
@@ -1305,6 +1311,8 @@ def make_out_dir(arg: Optional[str], tag: str, shared: Sequence[str] = ()) -> Pa
         base = Path("/var/tmp") if Path("/var/tmp").is_dir() else Path(tempfile.gettempdir())
         if "," in os.path.realpath(base):
             raise ValueError(f"run directory parent {base} contains a comma; QEMU options cannot carry it, pass --out-dir")
+        if acpitable and ":" in os.path.realpath(base):
+            raise ValueError(f"run directory parent {base} contains a colon; QEMU's -acpitable would split it, pass --out-dir")
         hit = overlap(Path(os.path.realpath(base)) / "run")
         if hit is not None:
             raise ValueError(f"run directory parent {base} is inside or around {hit}, which the guest can read; "
@@ -2650,7 +2658,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         if "," in home_real:
             ap.error(f"--home-mount resolves to {home_real!r}, which contains a comma (a QEMU option separator)")
     try:
-        run_dir = make_out_dir(args.out_dir, tag, [home_real] if home_real else [])
+        run_dir = make_out_dir(args.out_dir, tag, [home_real] if home_real else [], acpitable=bool(args.acpi_pr3))
     except ValueError as exc:
         ap.error(str(exc))
     print(f"run directory: {run_dir}", flush=True)
@@ -2792,7 +2800,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "ignored_inputs": ignored_inputs(),
             "host_userspace": host_userspace_digests(),
             "host_firmware": host_firmware_digests(),
-            "home_mount_stat": path_stat(args.home_mount),
+            "home_mount_stat": path_stat(home_real),  # the directory QEMU exports, not a second lookup of the typed path
             "extra_blk_stat": [path_stat(e.partition(":")[0]) for e in args.extra_blk],
         },
     }

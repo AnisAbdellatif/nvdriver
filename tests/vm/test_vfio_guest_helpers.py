@@ -39,6 +39,15 @@ def tearDownModule() -> None:
     os.umask(_OLD_UMASK)
 
 
+def wait_for_marker(marker: Path) -> None:
+    """Bounded wait for a stub's readiness marker (written after its TERM handler is installed)."""
+    for _ in range(400):
+        if marker.exists() and marker.read_text():
+            return
+        time.sleep(0.05)
+    raise AssertionError("the stub never became ready")
+
+
 class TestVfioGuestHelpers(unittest.TestCase):
     def test_resolve_and_stage_uncompressed_and_gzip_kmods(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1562,6 +1571,18 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(reports[0]["guest_devices"], reports[2]["guest_devices"])
         self.assertNotEqual(reports[0]["romfile_sha256"], reports[2]["romfile_sha256"])  # the bytes are what differs
 
+    def test_the_home_mount_stat_describes_the_resolved_directory_qemu_exports(self) -> None:
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "real").mkdir()
+        (d / "lnk").symlink_to(d / "real")
+        seen: list = []
+        real_stat = vfio.path_stat
+        with mock.patch.object(vfio, "path_stat", lambda x: (seen.append(x), real_stat(x))[1]):
+            self._run(extra_argv=("--home-mount", str(d / "lnk")))
+        self.assertIn(os.path.realpath(d / "real"), seen)
+        self.assertNotIn(str(d / "lnk"), seen)  # the typed link is never looked up again
+
     def test_the_runs_inputs_reach_the_binder_qemu_and_the_lifecycle(self) -> None:
         rom = Path(tempfile.mkdtemp()) / "r.rom"
         self.addCleanup(shutil.rmtree, rom.parent, True)
@@ -1685,7 +1706,8 @@ class MainEndToEndTests(unittest.TestCase):
             self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS}, why)
 
     def test_home_mount_covering_the_run_directory_is_refused_in_main(self) -> None:
-        rc, report, drivers, qemu_ran, steps = self._run(extra_argv=("--home-mount", "/tmp"))  # the run dir is under /tmp
+        # _run puts the run directory under mkdtemp(), i.e. under tempfile.gettempdir(), whatever TMPDIR says
+        rc, report, drivers, qemu_ran, steps = self._run(extra_argv=("--home-mount", tempfile.gettempdir()))
         self.assertNotEqual(rc, 0)
         self.assertEqual((report, qemu_ran, steps), (None, False, []))  # refused before even the run directory exists
         self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
@@ -2014,6 +2036,8 @@ class SignalPolicyTests(unittest.TestCase):
     def test_stuck_host_step_is_errored_and_keeps_the_lock_fd(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             lockish = os.open(td, os.O_RDONLY | os.O_DIRECTORY)
+            self.addCleanup(os.close, lockish)  # runs even when the process checks below fail
+            childf = Path(td) / "child.pid"
             made = []
             real = vfio.subprocess.Popen
 
@@ -2025,7 +2049,7 @@ class SignalPolicyTests(unittest.TestCase):
                         mock.patch.object(vfio.subprocess, "Popen", spy), mock.patch.object(real, "kill", lambda self_: None), \
                         mock.patch.object(vfio.os, "killpg", lambda *_a: None):
                     with self.assertRaises(vfio.HostStepStuck) as cm:
-                        vfio.sh("sleep 20", timeout=0.2)
+                        vfio.sh(f"sleep 20 & echo $! > {shlex.quote(str(childf))}; wait", timeout=0.2)
                 self.assertIsInstance(cm.exception, vfio.QemuStillRunning)  # lifecycle: errored, workspace kept
                 kids = cm.exception.children  # the group's survivors (shell AND its forked sleep), each with the lock verdict
                 self.assertIn(made[0].pid, [k["pid"] for k in kids])
@@ -2033,19 +2057,26 @@ class SignalPolicyTests(unittest.TestCase):
                 self.assertTrue(all(k["role"] == "host_step" and k["holds_lock"] for k in kids), kids)
                 self.assertTrue(Path(f"/proc/{made[0].pid}/fd/{lockish}").exists())  # the step holds the lock fd
             finally:
-                for pr in made:  # the test owns this process group: kill all of it (the shell AND its sleep), then reap
+                for pr in made:  # the test owns this process group: kill all of it, then reap
                     try:
                         os.killpg(pr.pid, 9)
                     except ProcessLookupError:
                         pass
                     pr.wait(timeout=5)
-                    for _ in range(50):  # the forked sleep too must be gone (a zombie awaiting a reaper counts as gone)
-                        if not vfio.group_members(pr.pid):
-                            break
-                        time.sleep(0.1)
-                    else:
-                        self.fail(f"process group {pr.pid} still has live members: {vfio.group_members(pr.pid)}")
-                os.close(lockish)
+                # only processes this test started are checked (a /proc with hidepid hides foreign ones): the shell (reaped
+                # above) and its sleep, whose PID the shell wrote down
+                for _ in range(50):
+                    if childf.exists() and childf.read_text().strip():
+                        break
+                    time.sleep(0.1)
+                child = int(childf.read_text())
+                for _ in range(50):  # a zombie awaiting a reaper counts as gone
+                    if not self._alive(child):
+                        break
+                    time.sleep(0.1)
+                else:
+                    os.kill(child, 9)
+                    self.fail(f"the test's sleep {child} outlived the process group kill")
 
     def _life(self, td: Path, do_run, ph=None, flag=None):
         import json
@@ -2372,9 +2403,10 @@ class RunDirectoryDesignTests(unittest.TestCase):
 
             def foreign(path, *a, **k):  # every path under the fixture belongs to uid 4243, whoever runs the test
                 st = real_lstat(path, *a, **k)
-                if str(path).startswith(prefix):
-                    st = os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 4243, st.st_gid, st.st_size,
-                                         int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+                # the fixture belongs to uid 4243; its ancestors (a TMPDIR below a home directory) to root
+                st = os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                                     4243 if str(path).startswith(prefix) else 0, st.st_gid, st.st_size,
+                                     int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
                 return st
             with mock.patch.object(vfio.os, "lstat", foreign), mock.patch.object(vfio.os, "geteuid", return_value=4242), \
                  mock.patch.dict(os.environ, {"SUDO_UID": ""}):
@@ -2530,13 +2562,15 @@ class RunDirectoryDesignTests(unittest.TestCase):
 
     def test_timeout_after_serial_eof_still_gives_qemu_the_term_grace(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            marker = Path(td) / "clean-exit"
+            marker, ready = Path(td) / "clean-exit", Path(td) / "ready"
             code = ("import os,signal,sys,time\n"
                     "os.close(1); os.close(2)\n"
                     "def h(*a):\n    time.sleep(1.0); open(sys.argv[1],'w').write('x'); os._exit(0)\n"
                     "signal.signal(signal.SIGTERM,h)\n"
+                    "open(sys.argv[2],'w').write('r')\n"
                     "time.sleep(60)\n")
-            _, _, timed_out = vfio.run_qemu_streaming([sys.executable, "-c", code, str(marker)], Path(td) / "l.log", 1.0)
+            _, _, timed_out = vfio.run_qemu_streaming([sys.executable, "-c", code, str(marker), str(ready)], Path(td) / "l.log", 1.0,
+                                                       on_start=lambda _pid: wait_for_marker(ready))
             self.assertTrue(timed_out)
             self.assertTrue(marker.exists())  # TERM was given its grace, not an immediate KILL
 
@@ -2686,7 +2720,9 @@ class LastRoundHelperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             (p / "d").mkdir()
-            self.assertIsInstance(vfio.open_trusted_dir(p / "d"), int)
+            fd = vfio.open_trusted_dir(p / "d")
+            self.addCleanup(os.close, fd)
+            self.assertIsInstance(fd, int)
             real, target = os.lstat, str((p / "d").resolve())
 
             def other(path, *a, **k):
@@ -2774,7 +2810,8 @@ class LastRoundHelperTests(unittest.TestCase):
             return real_fsync(fd)
         t0 = time.monotonic()
         with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.5), mock.patch.object(vfio.os, "fsync", watching_fsync):
-            res = vfio.run_qemu_streaming([sys.executable, "-c", self.STOP_STUB, str(term), str(pidf)], p / "l.log", 1.0)
+            res = vfio.run_qemu_streaming([sys.executable, "-c", self.STOP_STUB, str(term), str(pidf)], p / "l.log", 1.0,
+                                          on_start=lambda _pid: wait_for_marker(pidf))
         return res, bad, time.monotonic() - t0
 
     def test_stopping_qemu_writes_no_log_until_it_is_reaped_and_keeps_the_late_output(self) -> None:
@@ -2866,6 +2903,18 @@ class LastRoundHelperTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "replaced"):
                 vfio.make_out_dir(str(p / "a/run"), "t")
             self.assertFalse((p / "a/run").exists())
+
+    def test_a_colon_in_the_resolved_out_dir_is_refused_only_with_acpi_pr3(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "a:b").mkdir()
+            (p / "lnk").symlink_to(p / "a:b")
+            with mock.patch.object(vfio, "ROOT", p / "repo"):
+                for arg in (p / "a:b/run", p / "lnk/run"):  # typed or reached through a link
+                    with self.assertRaisesRegex(ValueError, "colon"):
+                        vfio.make_out_dir(str(arg), "t", acpitable=True)
+                    self.assertEqual(list((p / "a:b").iterdir()), [])  # refused before anything is created
+                self.assertTrue(vfio.make_out_dir(str(p / "a:b/run"), "t").is_dir())  # no SSDT: a colon is fine
 
     def test_an_out_dir_that_resolves_into_a_comma_name_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as td:
