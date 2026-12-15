@@ -106,7 +106,7 @@ pub(crate) struct CeScrubber {
     /// `last_submit.wrapping_add(1).max(1)` so seq 0 is never a fence target
     /// (`scrub_seq_reached(0, 0)` is true).
     last_submit: u32,
-    /// `retire` stopped `SCRUB_CLIENT`. False when the client is still live.
+    /// `retire` stopped `SCRUB_CLIENT` and released its resources. False when either is pending.
     retire_clean: bool,
     /// `retire` ran and the RM node has not yet disarmed or held this gpu.
     needs_release: bool,
@@ -123,10 +123,24 @@ impl CeScrubber {
     }
 }
 
-/// Releases all kernel-side resources once GSP-RM no longer holds `SCRUB_CLIENT`.
+/// Releases all kernel-side resources once GSP-RM no longer holds `SCRUB_CLIENT`. `false`: the
+/// space is quarantined (its invalidate failed), so everything is kept and the next call retries.
 #[inline(never)]
-fn release_resources(g: &mut Ga10xGpu) {
-    objs::release_kernel_vas(g, SCRUB_CLIENT, SCRUB_VAS);
+#[must_use]
+fn release_resources(g: &mut Ga10xGpu) -> bool {
+    if !objs::release_kernel_vas(g, SCRUB_CLIENT, SCRUB_VAS)
+        || objs::retry_unretired_vas(g, 0, 0) == Some(false)
+    {
+        ga10x_gsp::error(
+            g.pci,
+            b"CE scrubber: VA space not invalidated, retaining buffers\0",
+            0,
+            0,
+            0,
+            0,
+        );
+        return false;
+    }
     if g.scrub.inst_pa != 0 {
         g.mem.free(g.scrub.inst_pa, 0x1000);
         g.scrub.inst_pa = 0;
@@ -149,6 +163,7 @@ fn release_resources(g: &mut Ga10xGpu) {
         g.scrub.chid = 0;
         g.objs.free_internal_chid(chid);
     }
+    true
 }
 
 /// Retires the CE scrubber channel: stops and frees `SCRUB_CLIENT` in GSP-RM and releases
@@ -183,7 +198,9 @@ fn retire(g: &mut Ga10xGpu) -> bool {
         g.scrub.client_live = false;
         g.scrub.chan_live = false;
     }
-    release_resources(g);
+    if !release_resources(g) {
+        return false;
+    }
     g.clear_scrub_watch();
     g.scrub.retire_clean = true;
     true
