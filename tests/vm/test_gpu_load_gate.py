@@ -36,11 +36,15 @@ class GpuLoadGateTests(unittest.TestCase):
         self.assertIn(text, err)
 
     def test_argument_refusals(self):
-        for args in ((), ("abc",), ("nan",), ("inf",), ("0",), ("-5",)):
-            with self.subTest(args=args):
-                self.assertNotEqual(run(*args).returncode, 0)
-        self.refused(run(), "usage: gpu_load.py SECONDS")
-        self.refused(run("nan"), "finite number")
+        """Every row runs on a sick fake /proc: even if the argument check regressed, nothing reaches libcuda."""
+        rows = {(): "usage: gpu_load.py SECONDS", ("abc",): "usage: gpu_load.py SECONDS", ("nan",): "finite number",
+                ("inf",): "finite number", ("0",): "finite number", ("-5",): "finite number"}
+        for args, text in rows.items():
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as d:
+                self.refused(run(*args, proc=fake_proc(Path(d) / "proc", taint="128")), text)
+
+    def test_healthy_gate_stops_at_the_hook_before_cuda(self):
+        self.refused(self.gate(), "not loading CUDA")
 
     def gate(self, **kw):
         with tempfile.TemporaryDirectory() as d:

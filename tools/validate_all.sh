@@ -35,6 +35,17 @@ step() {
         return 1
     fi
 }
+skip77_step() {
+    local n=$1 c
+    shift
+    "$@" >"$LOGS/$n.log" 2>&1
+    c=$?
+    case $c in
+        0) echo "PASS $n" ;;
+        77) echo "SKIP $n (see $LOGS/$n.log)" ;;
+        *) echo "FAIL $n (see $LOGS/$n.log)"; rc=1 ;;
+    esac
+}
 optional_step() {
     local n=$1
     shift
@@ -108,7 +119,7 @@ else
     step guest_iommu python3 tools/vm/run_guest.py --iommu
 fi
 step result_gate python3 tests/vm/test_result_gate.py
-optional_step ac_unplug_helpers bash tests/vm/test_ac_unplug_log_helpers.sh # exit 2 = parts skipped (no user systemd 254, noexec tmp)
+skip77_step ac_unplug_helpers bash tests/vm/test_ac_unplug_log_helpers.sh # exit 77 = parts skipped (no user systemd 254, noexec tmp); a syntax error (2) is a FAIL
 step gpu_load_gate python3 tests/vm/test_gpu_load_gate.py
 # A fresh tree needs the compat32 probe before the live control test can run.
 if [ "$SKIP_LIVE" = "1" ]; then

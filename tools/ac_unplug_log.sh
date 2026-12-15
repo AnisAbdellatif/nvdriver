@@ -52,13 +52,18 @@ health_gate() {
   local taint procs
   taint=$(cat "${AC_UNPLUG_TAINT:-/proc/sys/kernel/tainted}" 2>/dev/null) || { echo "failed to read /proc/sys/kernel/tainted: stop" >&2; return 1; } # AC_UNPLUG_TAINT: test hook
   case $taint in ''|*[!0-9]*) echo "non-numeric kernel taint '$taint': stop" >&2; return 1;; esac
-  if [ $((taint & 128)) -ne 0 ]; then echo "kernel oops taint ($taint): stop" >&2; return 1; fi
+  if [ $((10#$taint & 128)) -ne 0 ]; then echo "kernel oops taint ($taint): stop" >&2; return 1; fi
   if [ "$(id -u)" -ne 0 ] && proc_hides_tasks "${AC_UNPLUG_MOUNTS:-}"; then
     echo "/proc is mounted with hidepid: other users' tasks are hidden, the D-state gate cannot pass (mount /proc without hidepid): stop" >&2; return 1
   fi
   procs=$(ps -eo stat,comm 2>/dev/null) || { echo "process list unavailable: stop" >&2; return 1; }
   if grep -qE '^D.*(nv_open_q|nvidia)' <<<"$procs"; then echo "D-state nvidia task: stop" >&2; return 1; fi
 }
+# the gate inputs can be replaced only by the host tests (they also fake the supplies with AC_UNPLUG_PS): never silently
+if [ -n "${AC_UNPLUG_TAINT:-}${AC_UNPLUG_MOUNTS:-}" ]; then
+  [ -n "${AC_UNPLUG_PS:-}" ] || { echo "AC_UNPLUG_TAINT/AC_UNPLUG_MOUNTS replace the health gate inputs and are honoured only by the host tests (with AC_UNPLUG_PS): refusing" >&2; exit 1; }
+  echo "WARNING: health gate inputs are overridden by test hooks (not a real capture)" >&2
+fi
 health_gate || exit 1
 command -v nvidia-smi >/dev/null || { echo "no nvidia-smi"; exit 1; }
 lsmod | grep -q '^nvidia ' || { echo "stock nvidia not loaded; this logs the stock baseline only"; exit 1; }
@@ -231,8 +236,9 @@ run_unit udev "$OUT/uevents.log" -p "RuntimeMaxSec=$((DUR + 300))" -- udevadm mo
 run_unit klog "$OUT/kernel.log" -p "RuntimeMaxSec=$((DUR + 300))" -- journalctl -k -f -o short-precise --no-pager || { echo "cannot start journalctl unit" >&2; exit 1; }
 sleep 1
 helpers_alive || { echo "a logger helper unit (acpi_listen/udevadm/journalctl) exited at start; see $OUT/*.log" >&2; sync; exit 1; }
-if grep -qiE "not seeing messages|insufficient permissions" "$OUT/kernel.log" 2>/dev/null; then
-  INCOMPLETE="kernel.log has no kernel messages (no journal access: join adm/systemd-journal)"
+check_journal() { ! grep -qiE "not seeing messages|insufficient permissions" "$OUT/kernel.log" 2>/dev/null || INCOMPLETE="kernel.log has no kernel messages (no journal access: join adm/systemd-journal)"; }
+check_journal # again at the end: the hint can arrive late
+if [ -n "$INCOMPLETE" ]; then
   echo "WARNING: $INCOMPLETE" | tee -a "$OUT/events.txt" >&2 || { echo "cannot record the journal warning" >&2; exit 1; }
 fi
 if [ $# -gt 0 ]; then
@@ -360,5 +366,6 @@ if [ -z "$LOAD_UNIT" ] && [ "$AC_SEEN" != 1 ]; then
 fi
 stop_units || { sync; exit 1; }
 sync "$OUT"/* || { echo "final flush of $OUT to disk failed" >&2; exit 1; }
+check_journal
 [ -z "$INCOMPLETE" ] || { echo "capture incomplete: $INCOMPLETE ($OUT)" >&2; exit 1; }
 echo "done: $OUT"

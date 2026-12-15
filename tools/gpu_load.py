@@ -49,6 +49,9 @@ for stat_path in glob.glob(f"{PROC}/[0-9]*/stat"):
         if e.errno not in (errno.ENOENT, errno.ESRCH):
             sys.exit(f"failed to read {stat_path} ({e}): stop")
 
+if PROC != "/proc":
+    sys.exit("GPU_LOAD_PROC is a test hook: the gate passed on a fake /proc, not loading CUDA")
+
 # shortcut: sm_50 PTX is JIT-compiled by the driver for every later arch (Volta, Turing, Ada...) (only fma/mad/cvt used); raise if a newer instruction is added.
 PTX = b"""
 .version 8.0
