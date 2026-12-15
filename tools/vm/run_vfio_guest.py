@@ -1169,8 +1169,13 @@ def dir_digest(rel: str, repo: Optional[Path] = None) -> str:
     """"absent", None (a file below could not be read: unknown), or one digest over everything below `repo/rel`
     (contents and exec bits; links by target text and by what they resolve to)."""
     d = (repo or ROOT) / rel
-    if not d.is_dir():
+    try:
+        if not stat.S_ISDIR(os.stat(d).st_mode):  # Path.is_dir() calls any lookup error "not a directory"
+            return "absent"
+    except (FileNotFoundError, NotADirectoryError):
         return "absent"
+    except OSError:
+        return None
     try:
         return _hash_files(d, _walk_names(d))
     except ValueError:

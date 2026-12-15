@@ -1741,6 +1741,12 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(report["ignored_inputs_after"], {"x": "b"})
         self.assertIn("not fingerprinted", report["provenance_note"])
 
+    def test_a_failed_directory_lookup_is_unknown_not_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(vfio.dir_digest("nope", Path(td)), "absent")
+            with mock.patch.object(vfio.os, "stat", side_effect=OSError(5, "EIO")):
+                self.assertIsNone(vfio.dir_digest("nope", Path(td)))
+
     def test_a_failed_userspace_scan_is_unknown_not_absent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             g = os.path.join(td, "lib", "libx*.so")
