@@ -32,7 +32,7 @@ struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
 struct drm_framebuffer { struct drm_gem_object *obj[4]; };
-struct scatterlist { u64 len; };
+struct scatterlist { u64 len, addr; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 struct nv_rs_kms_memory { u32 rm_ctxdma_handle; uint8_t is_vidmem; u64 vram_offset; };
 struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct sg_table *import_sgt;
@@ -51,6 +51,7 @@ typedef struct { struct drm_plane_state plane; struct drm_crtc_state crtc; } nv_
 #define to_nv_gem(obj) ((struct nv_rs_gem_object *)(obj))
 #define to_nv_fb(fb) ((struct nv_rs_drm_fb *)(fb))
 #define sg_dma_len(sg) ((sg)->len)
+#define sg_dma_address(sg) ((sg)->addr)
 #define drm_format_info_min_pitch(format, plane, width) (4U * (width))
 #define drm_helper_mode_fill_fb_struct(dev, fb, fmt, cmd) ((void)0)
 #define drm_framebuffer_init(dev, fb, funcs) 0
@@ -70,7 +71,7 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
                   bool imported, int register_error, int scanout_error) {
     struct drm_device dev = { .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID}, .nv.caps = {0xc97e} };
     struct drm_format_info format = { .num_planes = planes, .hsub = 1, .vsub = 1 };
-    struct scatterlist sg = {.len = first_len};
+    struct scatterlist sg = {.len = first_len, .addr = 0x1000};
     struct sg_table sgt = {.nents = segments, .sgl = &sg};
     struct nv_rs_gem_object native = {.base.size = 8192};
     struct nv_rs_kms_memory mem;
@@ -127,7 +128,7 @@ static void check_pre_c97e(u32 window_class, bool is_virtual, bool imported, u32
                               .nv.num_connectors = 1,
                               .nv.connectors = {{{is_virtual ? NV_RS_KMS_CONN_DP : NV_RS_KMS_CONN_HDMI, is_virtual}}} };
     struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
-    struct scatterlist sg = {.len = 8192};
+    struct scatterlist sg = {.len = 8192, .addr = vram_offset}; /* an import's address, vidmem or not */
     struct sg_table sgt = {.nents = 1, .sgl = &sg};
     struct nv_rs_kms_memory mem = {ctxdma, vidmem, vidmem ? vram_offset : 0};
     struct nv_rs_gem_object native = {.base.size = 8192};
@@ -156,7 +157,8 @@ int main(void) {
     check_pre_c97e(0xc97e, false, false, 0x1234, false, 0, -EINVAL);
     check_pre_c97e(0xc97e, false, false, 0, true, 0x100000, 0);
     check_pre_c97e(0xc97e, false, false, 0, true, 0, -EINVAL); /* vidmem RM could not place */
-    check_pre_c97e(0xc97e, false, true, 0, false, 0, 0);
+    check_pre_c97e(0xc97e, false, true, 0, false, 0x100000, 0);
+    check_pre_c97e(0xc97e, false, true, 0, false, 0, -EINVAL); /* KMS takes address 0 as no surface */
     check_pre_c97e(0xc97e, true, false, 0, false, 0, 0);
     check_no_scanout_source();
     check(1, 2, 4096, 8192, true, 0, -EINVAL);

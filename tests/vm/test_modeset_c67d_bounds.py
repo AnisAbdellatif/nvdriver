@@ -45,8 +45,7 @@ class CoreBoundsTests(unittest.TestCase):
             "NVDISP_HEAD_SET_USAGE_BOUNDS", "NVDISP_HEAD_SET_CTRL_CURSOR"))]
         self.assertEqual(len(selected), 4)
         selects = "\n".join(line for line in commit.splitlines()
-                            if "bool is_c57d_plus =" in line or "u32 max_px =" in line)
-        helper = function(source, "static u32 kms_c67d_max_px(")
+                            if "bool is_c57d_plus =" in line)
         wrapper = r"""
 u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method, unsigned int fb_width) {
     struct nv_rs_kms_device device = {{core}, 0, 0}, *dev = &device;
@@ -65,7 +64,7 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
 """
         disabled = "static u32 nvdisp_cursor_ctrl_disabled("
         program = "\n".join((MOCK, defines, function(source, "static inline bool nvdisp_core_is_c9_plus("),
-                             function(source, "static u32 nvdisp_cursor_size_code("), helper,
+                             function(source, "static u32 nvdisp_cursor_size_code("),
                              function(source, disabled) if disabled in source else "", cursor, wrapper))
         with tempfile.TemporaryDirectory() as tmp:
             lib = Path(tmp) / "record.so"
@@ -83,12 +82,11 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
                 for size, index in [(32, 0), (64, 1), (128, 2), (256, 3)]:
                     with self.subTest(core=hex(core), size=size):
                         self.assertEqual(run(core, 1920, size, 0, 1920), 0x800000cf | (index << 8))
-            # fb_width is independent of hdisplay: the larger drives the bound, and it clamps at 0x7fff.
+            # Stock 580 bounds the fetch by the input viewport: the framebuffer's width does not count.
             for core in (0xc67d, 0xc77d):
-                for hdisplay, fb_width in [(1920, 3840), (3840, 1920), (1920, 0x7ff0), (0x7ff0, 1920), (1920, 0xffff)]:
+                for hdisplay, fb_width in [(1920, 3840), (3840, 1920), (1920, 0xffff)]:
                     with self.subTest(core=hex(core), hdisplay=hdisplay, fb_width=fb_width):
-                        want = min(0x7fff, max(hdisplay, fb_width) + 22)
-                        self.assertEqual(run(core, hdisplay, 0, 0x1010, fb_width), 0x10110000 | want)
+                        self.assertEqual(run(core, hdisplay, 0, 0x1010, fb_width), 0x10110000 | (hdisplay + 22))
             # Stock nvEvoGetHeadSetControlCursorValueC3(NULL) is ENABLE_DISABLE | FORMAT_A8R8G8B8 on C37D too.
             for method, expected in [(0x1004, 0x3ffff), (0x1010, 0x120000),
                                      (0x2030, 4), (0x209c, 0xcf), (0, 0xcf)]:
@@ -425,7 +423,7 @@ struct nv_rs_modeset_vram_alloc { u64 vram_offset, bar1_phys, size, token; };
 #define NV_FOURCC(a, b, c, d) ((u32)(a) | ((u32)(b) << 8) | ((u32)(c) << 16) | ((u32)(d) << 24))
 struct nv_rs_kms_mode_timings { u32 hdisplay, vdisplay; };
 struct nv_rs_kms_head_state {
-    bool hw_active, hw_detach_pending, hw_olut_on; u32 hw_dpy_id, hw_fb_format, hw_max_px;
+    bool hw_active, hw_detach_pending, hw_olut_on; u32 hw_dpy_id, hw_fb_format;
     struct nv_rs_kms_mode_timings hw_mode;
 };
 struct nv_rs_kms_head_commit { u32 dpy_id, fb_width, fb_format; struct nv_rs_kms_mode_timings mode; };
@@ -483,7 +481,6 @@ class LutLifecycleTests(unittest.TestCase):
                             if line.startswith(("#define NVDISP_LUT_", "#define NV_KMS_H_", "#define NV_DRM_FMT_")))
         program = "\n".join((
             LIFECYCLE, defines,
-            function(src, "static u32 kms_c67d_max_px("),
             function(src, "static bool nvdisp_fourcc_is_10bpc("),
             function(src, "static bool kms_head_needs_modeset("),
             function(src, "static void nvdisp_fill_identity_lut("),
@@ -508,7 +505,7 @@ int needs_modeset(bool olut) {
     struct nv_rs_kms_head_commit c = { .dpy_id = 0x100, .fb_width = 1920, .fb_format = 0, .mode = {1920, 1080} };
     struct nv_rs_kms_head_state *hs = &devs[0].heads[0];
     hs->hw_active = true; hs->hw_detach_pending = false; hs->hw_olut_on = olut;
-    hs->hw_dpy_id = 0x100; hs->hw_fb_format = 0; hs->hw_mode = c.mode; hs->hw_max_px = kms_c67d_max_px(1920, 1920);
+    hs->hw_dpy_id = 0x100; hs->hw_fb_format = 0; hs->hw_mode = c.mode;
     return kms_head_needs_modeset(&devs[0], hs, &c);
 }
 """,
