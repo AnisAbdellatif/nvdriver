@@ -83,6 +83,8 @@ def pm_cycle_cases():
                         if fail:  # the open succeeded; the write itself fails
                             raise OSError(5, "fake EIO on write")
                         writes.append((path, v))
+                        if path == "/sys/power/pm_test":  # the mode reads back as the last value written
+                            files[path] = f"[{v}]"
                         return len(v)
                 return W()
             return io.StringIO(files[path])
@@ -102,6 +104,10 @@ def pm_cycle_cases():
     must(("/sys/power/pm_test", "none") in w, w)  # restored
     e, w = run({"/sys/power/pm_test": ("write", 1)})  # second pm_test write (restore) fails after open succeeds
     must(type(e) is RuntimeError and "failed to restore" in str(e), e)
+    with mock.patch.object(m, "pm_test_selected", lambda: "none"):  # mode cleared by someone else before the suspend
+        e, w = run({})
+    must(type(e) is RuntimeError and "no longer" in str(e), e)
+    must(("/sys/power/state", "freeze") not in w and ("/sys/power/pm_test", "none") in w, w)  # no suspend, restored
     e, w = run({"/sys/power/pm_test": ("open", 0)})
     must(isinstance(e, m.Skip), e)
     e, w = run({"/sys/power/pm_test": ("write", 0)})  # open ok, write fails: still unavailable -> SKIP
@@ -152,23 +158,65 @@ def hwmon_and_staging_cases():
     must(m.find_hwmon("0000:01:00.0", root) == os.path.join(root, "hwmon0"), "wrong hwmon for 01")
     must(m.find_hwmon("0000:99:00.0", root) is None, "hwmon found for an absent device")
     must(m.find_hwmon("", root) == os.path.join(root, "hwmon0"), "unbound lookup")
-    # staging tree: only the re-exec'd owner registers removal
+    # staging tree: deletion rights come from an owner file of THIS process, never from env markers
     reg = []
     orig = atexit.register
     m.atexit.register = lambda *a: reg.append(a)
+    base = tempfile.TemporaryDirectory()
     try:
-        os.environ.pop("GA10X_PM_TMPDIR_OWNED", None)
-        os.environ["GA10X_PM_TMPDIR"] = "/tmp/x-staged"
-        must(not m.own_staging_tree_after_reexec() and not reg, "removal registered for a user-supplied dir")
-        os.environ["GA10X_PM_TMPDIR_OWNED"] = "1"
-        must(m.own_staging_tree_after_reexec() and reg and reg[0][1] == "/tmp/x-staged", "owner did not register removal")
+        for k in ("GA10X_PM_TMPDIR", "GA10X_PM_TMPDIR_OWNED"):
+            os.environ.pop(k, None)
+        # normal path: created here, owner file matches, removal registered (also after "re-exec": same pid/starttime)
+        dst = os.path.join(base.name, "ours")
+        os.mkdir(dst, 0o700)
+        m.write_owner(dst)
+        os.environ["GA10X_PM_TMPDIR"] = dst
         n = len(reg)
         must(not m.own_staging_tree_if_top_level(argparse.Namespace(mode="ipc")) and len(reg) == n, "a --child worker registered removal")
-        must(m.own_staging_tree_if_top_level(argparse.Namespace(mode=None)) and len(reg) == n + 1, "top-level run did not register removal")
+        must(m.own_staging_tree_if_top_level(argparse.Namespace(mode=None)) and len(reg) == n + 1, "owner did not register removal")
+        open(os.path.join(dst, "f"), "w").write("x")
+        m.remove_owned_staging_tree(dst)
+        must(not os.path.exists(dst), "owned tree not removed")
+        # stale env marker pointing at an unrelated directory with a file: survives
+        keep = os.path.join(base.name, "keep")
+        os.mkdir(keep, 0o700)
+        open(os.path.join(keep, "precious"), "w").write("x")
+        os.environ["GA10X_PM_TMPDIR"] = keep
+        os.environ["GA10X_PM_TMPDIR_OWNED"] = "1"
+        n = len(reg)
+        must(not m.own_staging_tree_after_reexec() and len(reg) == n, "env marker alone granted deletion")
+        m.remove_owned_staging_tree(keep)
+        must(os.path.exists(os.path.join(keep, "precious")), "unrelated directory was deleted")
+        # another incarnation's owner file (other pid): survives
+        other = os.path.join(base.name, "other")
+        os.mkdir(other, 0o700)
+        open(os.path.join(other, m.OWNER_FILE), "w").write(f"{os.getpid() + 1} {m.proc_starttime()} {os.geteuid()}\n")
+        os.environ["GA10X_PM_TMPDIR"] = other
+        must(not m.own_staging_tree_after_reexec(), "foreign owner file accepted")
+        m.remove_owned_staging_tree(other)
+        must(os.path.isdir(other), "foreign tree deleted")
+        # same pid but other start time (pid reuse): survives
+        open(os.path.join(other, m.OWNER_FILE), "w").write(f"{os.getpid()} 1 {os.geteuid()}\n")
+        must(not m.owns_staging_tree(other), "stale start time accepted")
+        # not 0700 / a symlink: survives
+        open(os.path.join(other, m.OWNER_FILE), "w").write(f"{os.getpid()} {m.proc_starttime()} {os.geteuid()}\n")
+        os.chmod(other, 0o755)
+        must(not m.owns_staging_tree(other), "0755 tree accepted")
+        os.chmod(other, 0o700)
+        must(m.owns_staging_tree(other), "valid owner file rejected")
+        link = os.path.join(base.name, "link")
+        os.symlink(other, link)
+        must(not m.owns_staging_tree(link), "symlink accepted")
+        # an explicit directory without an owner file is never deleted
+        plain = os.path.join(base.name, "plain")
+        os.mkdir(plain, 0o700)
+        os.environ["GA10X_PM_TMPDIR"] = plain
+        must(not m.own_staging_tree_after_reexec(), "explicit dir registered for removal")
     finally:
         m.atexit.register = orig
-        os.environ.pop("GA10X_PM_TMPDIR_OWNED", None)
-        os.environ.pop("GA10X_PM_TMPDIR", None)
+        for k in ("GA10X_PM_TMPDIR", "GA10X_PM_TMPDIR_OWNED"):
+            os.environ.pop(k, None)
+        base.cleanup()
         tmp.cleanup()
 
 

@@ -50,6 +50,40 @@ class Skip(Exception):
     pass
 
 
+def proc_starttime(pid="self"):
+    """Field 22 of /proc/<pid>/stat: with the pid it identifies one process incarnation."""
+    st = open(f"/proc/{pid}/stat").read()
+    return st[st.rfind(")") + 2:].split()[19]
+
+
+OWNER_FILE = ".owner"
+
+
+def write_owner(dst):
+    with open(os.path.join(dst, OWNER_FILE), "w") as f:
+        f.write(f"{os.getpid()} {proc_starttime()} {os.geteuid()}\n")
+
+
+def owns_staging_tree(path):
+    """True only for a directory THIS process incarnation created: exec keeps the pid and start time, so the
+    re-exec'd run matches the owner file the first run wrote; an inherited env var alone proves nothing."""
+    try:
+        d = os.lstat(path)
+        if not stat.S_ISDIR(d.st_mode) or d.st_uid != os.geteuid() or stat.S_IMODE(d.st_mode) != 0o700:
+            return False
+        o = os.path.join(path, OWNER_FILE)
+        if not stat.S_ISREG(os.lstat(o).st_mode):
+            return False
+        return open(o).read().split() == [str(os.getpid()), proc_starttime(), str(os.geteuid())]
+    except (OSError, IndexError):
+        return False
+
+
+def remove_owned_staging_tree(path):
+    if owns_staging_tree(path):
+        shutil.rmtree(path, True)
+
+
 def pm_tmp_dir(create=False):
     env_dir = os.environ.get("GA10X_PM_TMPDIR")
     if env_dir:
@@ -64,17 +98,18 @@ def pm_tmp_dir(create=False):
     if create:
         dst = tempfile.mkdtemp(prefix="ga10x-pm-", dir="/tmp")
         os.chmod(dst, 0o700)
+        write_owner(dst)
         os.environ["GA10X_PM_TMPDIR"] = dst
-        os.environ["GA10X_PM_TMPDIR_OWNED"] = "1"  # the re-exec'd top-level process removes the tree (see main)
-        atexit.register(shutil.rmtree, dst, True)
+        atexit.register(remove_owned_staging_tree, dst)  # only if this process incarnation still owns it
         return dst
     return None
 
 
 def own_staging_tree_after_reexec():
-    """The re-exec'd top-level run removes the tree the first process staged (its atexit never ran)."""
-    if os.environ.get("GA10X_PM_TMPDIR_OWNED") == "1" and os.environ.get("GA10X_PM_TMPDIR"):
-        atexit.register(shutil.rmtree, os.environ["GA10X_PM_TMPDIR"], True)
+    """Deletion rights come from the owner file, never from the environment (an explicit GA10X_PM_TMPDIR is never removed)."""
+    dst = os.environ.get("GA10X_PM_TMPDIR")
+    if dst and owns_staging_tree(dst):
+        atexit.register(remove_owned_staging_tree, dst)
         return True
     return False
 
@@ -1130,9 +1165,11 @@ class ProcView:
         if self.mnt:
             u = subprocess.run(["umount", self.mnt], capture_output=True, text=True)
             if u.returncode:
-                # still mounted: do not rmdir under a live mount; report unless another error is propagating
+                # still mounted: do not rmdir under a live mount; always report it
+                msg = f"umount {self.mnt} failed rc={u.returncode}: {u.stderr.strip()}"
                 if exc[0] is None:
-                    raise RuntimeError(f"umount {self.mnt} failed rc={u.returncode}: {u.stderr.strip()}")
+                    raise RuntimeError(msg)
+                print(f"WARNING: {msg} (another error is propagating)", file=sys.stderr, flush=True)
                 return
             try:
                 os.rmdir(self.mnt)
@@ -1325,6 +1362,12 @@ def has_9p_root_or_repo():
         return False
 
 
+def pm_test_selected():
+    cur = open("/sys/power/pm_test").read().split()
+    sel = [t[1:-1] for t in cur if t.startswith("[") and t.endswith("]")]
+    return sel[0] if sel else (cur[0] if cur else "none")
+
+
 def pm_cycle(name, nv, st):
     if has_9p_root_or_repo():
         stage_pm_tmp()
@@ -1347,6 +1390,9 @@ def pm_cycle(name, nv, st):
                 raise orig_err from e
             wrote_pm_test = True
             try:
+                # narrow the window: someone else clearing the test mode would turn this into a real suspend
+                if pm_test_selected() != "devices":
+                    raise RuntimeError("pm_test no longer 'devices' right before the suspend request: refusing")
                 with open("/sys/power/state", "w") as f:
                     f.write("freeze")  # resumes by itself after the test delay
             except OSError as e:
@@ -1381,6 +1427,8 @@ def pm_cycle(name, nv, st):
         cmd = ([ld, "--inhibit-cache", "--library-path", dst, rtcwake]
                if dst and rtcwake.startswith(dst + "/") and os.path.exists(ld)
                else [rtcwake]) + ["-m", name, "-s", "8"]
+        if os.path.exists("/sys/power/pm_test") and pm_test_selected() != "none":
+            raise RuntimeError("pm_test changed away from 'none' right before the suspend request: refusing")
         r = subprocess.run(cmd, cwd="/tmp", capture_output=True, text=True, timeout=90)
         if r.returncode:
             raise RuntimeError(f"rtcwake -m {name} failed rc={r.returncode}: {r.stderr.strip()[:200]}")
