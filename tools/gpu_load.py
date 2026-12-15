@@ -20,6 +20,17 @@ except (OSError, ValueError) as e:
     sys.exit(f"failed to read /proc/sys/kernel/tainted ({e}): stop")
 if taint & 128:
     sys.exit(f"kernel oops taint ({taint}): stop")
+# hidepid hides other users' tasks, so a stuck root-owned nvidia task would be invisible to the scan below
+try:
+    with open("/proc/self/mounts") as f:
+        for ln in f:
+            m = ln.split()
+            if len(m) > 3 and m[1] == "/proc" and m[2] == "proc" and any(
+                    o in ("hidepid=1", "hidepid=2", "hidepid=invisible", "hidepid=noaccess") for o in m[3].split(",")):
+                if os.geteuid() != 0:
+                    sys.exit("/proc is mounted with hidepid: other users' tasks are hidden, the D-state gate cannot pass: stop")
+except OSError as e:
+    sys.exit(f"failed to read /proc/self/mounts ({e}): stop")
 for stat_path in glob.glob("/proc/[0-9]*/stat"):
     try:
         st = open(stat_path).read()

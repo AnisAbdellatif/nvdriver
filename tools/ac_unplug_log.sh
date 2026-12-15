@@ -25,6 +25,9 @@ health_gate() {
   local taint procs
   taint=$(cat /proc/sys/kernel/tainted 2>/dev/null) || { echo "failed to read /proc/sys/kernel/tainted: stop" >&2; return 1; }
   if [ $((taint & 128)) -ne 0 ]; then echo "kernel oops taint ($taint): stop" >&2; return 1; fi
+  if [ "$(id -u)" -ne 0 ] && awk '$2=="/proc" && $3=="proc" && $4 ~ /(^|,)hidepid=(1|2|invisible|noaccess)(,|$)/ {f=1} END {exit !f}' /proc/self/mounts; then
+    echo "/proc is mounted with hidepid: other users' tasks are hidden, the D-state gate cannot pass: stop" >&2; return 1
+  fi
   procs=$(ps -eo stat,comm 2>/dev/null) || { echo "process list unavailable: stop" >&2; return 1; }
   if grep -qE '^D.*(nv_open_q|nvidia)' <<<"$procs"; then echo "D-state nvidia task: stop" >&2; return 1; fi
 }
@@ -52,7 +55,8 @@ B() {
     sleep 0.1; n=$((n + 1))
   done
   wait "$p"; rc=$?
-  cat "$o"; rm -f "$o"
+  cat "$o" || { [ "$rc" -ne 0 ] || rc=1; }
+  rm -f "$o"
   return "$rc"
 }
 GPU_IDX=${CUDA_VISIBLE_DEVICES:-0}
