@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32, attachment: *mut u64) -> i32;
     fn nv_rs_rmapi_kernel_close_gpu(attachment: u64);
+    fn nv_rs_modeset_open_refused_log(gpu_id: u32, opens: u32);
     fn nv_rs_rmapi_os_free_pages(token: u64);
 }
 
@@ -636,6 +637,16 @@ pub unsafe extern "C" fn nv_rs_modeset_enumerate_gpus(gpu_info: *mut NvGpuInfo) 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, _sp: *mut core::ffi::c_void) -> i32 {
     unsafe {
+        let close_debt = || {
+            let _guard = LockGuard::acquire();
+            reg_mut().close_debt(gpu_id)
+        };
+        // Before the RM API open, which would boot the GPU; registry.open_gpu decides.
+        let debt = close_debt();
+        if debt != 0 {
+            nv_rs_modeset_open_refused_log(gpu_id, debt);
+            return -16; // -EBUSY
+        }
         let mut attachment = 0;
         let rc = nv_rs_rmapi_kernel_open_gpu(gpu_id, &mut attachment);
         if rc != 0 {

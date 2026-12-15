@@ -819,6 +819,15 @@ void nv_rs_modeset_dma_drain(void)
 		pr_warn("nvidia_rs: drained %u parked buffer(s), the GPU is gone\n", drained);
 }
 
+/* An open of a GPU whose removed predecessor still has modeset opens (modeset_ffi.rs). */
+void nv_rs_modeset_open_refused_log(u32 gpu_id, u32 opens);
+void nv_rs_modeset_open_refused_log(u32 gpu_id, u32 opens)
+{
+	pr_warn_ratelimited("nvidia_rs: modeset open of GPU %04x:%02x:%02x refused: %u open(s) of the GPU removed from that address remain; close its DRM and modeset clients, then unbind and bind the GPU again\n",
+			    gpu_id >> 16, (gpu_id >> 8) & 0xffU, gpu_id & 0xffU, opens);
+}
+
+EXPORT_SYMBOL(nv_rs_modeset_open_refused_log);
 EXPORT_SYMBOL(nv_rs_modeset_dma_park);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);

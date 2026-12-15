@@ -67,3 +67,17 @@ same delay, where stock re-checks every 5 s.
 Stock FINE can power down with idle clients; COARSE only when no client holds the GPU. This driver treats both as
 coarse (a client always keeps D0). The mode is reported as configured. The difference keeps the GPU in D0 longer and
 never suspends where stock would not.
+
+## Removing a GPU that KMS still has open: deliberate difference
+Stock, from the shipped 580.178.04 module source `[S]`:
+- `nv_pci_remove` (`nvidia/nv-pci.c`) calls `nvidia_modeset_remove(gpu_id)`, then waits, 500 ms at a time and without
+  a limit, until `usage_count` is 0. External GPUs skip the wait. `nv_pci_shutdown` calls the modeset remove and does
+  not wait.
+- `nv_drm_remove` (`nvidia-drm/nvidia-drm-drv.c`) unplugs the DRM device and then frees its KMS device
+  (`nvKms->freeDevice`), also while user space still has the DRM node open. So the wait normally ends at once.
+- `nvidia_dev_get` / `nvidia_dev_put` (`nvidia/nv.c`) know a GPU only by its `gpu_id`.
+
+This driver keeps the KMS device until the last DRM file is closed (`nv_rs_drm_release`). The stock wait would hang
+the unbind for as long as a compositor keeps its file open. Instead remove does not wait, and the modeset registry
+refuses new opens of that `gpu_id` with -EBUSY until the opens taken on the removed GPU are closed. The full match is
+to free the KMS device in the DRM remove path, as stock does; that is a known limit of this change.
