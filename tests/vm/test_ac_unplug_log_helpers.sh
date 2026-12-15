@@ -201,11 +201,14 @@ LI='echo pci_bus_id=0000:01:00.0;'
 o=$(ov 1 "$LI sleep 4"); grep -q "AC 1 -> 0" <<<"$o" && grep -q "never printed load_ready=1" <<<"$o" || fail "identity without ready not reported unverified"
 o=$(ov 1 "$LI sleep 2; echo load_ready=1; sleep 5"); grep -q "AC 1 -> 0" <<<"$o" && ! grep -q unverified <<<"$o" || fail "ready then unplug not verified: $o"
 o=$(ov 0.5 "$LI exit 0"); grep -q "never printed load_ready=1" <<<"$o" || fail "load exiting before ready not reported"
-t0=$(date +%s); o=$(AC_UNPLUG_READY_WAIT=2 ov 0.5 "$LI sleep 5"); [ $(( $(date +%s) - t0 )) -lt 25 ] || fail "ready wait not bounded"
+# bounded: the load records its start, the unplug (prompt + 0.5 s) must come ~2 s after it, not after the load ended (12 s)
+o=$(AC_UNPLUG_READY_WAIT=2 E2E_D=3 ov 0.5 "$LI date +%s > $T/ls; sleep 12")
+ut=$(sed -n 's/^AC 1 -> 0 at //p' <<<"$o" | head -1); [ -n "$ut" ] || fail "ready timeout: no transition recorded"
+[ $(( $(date -d "${ut%.*}" +%s) - $(cat "$T/ls") )) -lt 8 ] || fail "ready wait not bounded (unplug came $(( $(date -d "${ut%.*}" +%s) - $(cat "$T/ls") )) s after the load started)"
 grep -q "never printed load_ready=1" <<<"$o" || fail "ready timeout not reported"
 grep -q 'UNPLUG NOW' "$T/e2e.out" || fail "prompt not printed after the ready timeout"
 # F3: transition recorded in the LAST sample iteration; only the final wait loop sees the load running after it
-o=$(E2E_D=3 E2E_I=2 ov 1 "$LD sleep 6"); grep -q "AC 1 -> 0" <<<"$o" || fail "final-loop case: no transition recorded"
+o=$(E2E_D=4 E2E_I=2 ov 1 "$LD sleep 6"); grep -q "AC 1 -> 0" <<<"$o" || fail "final-loop case: no transition recorded"
 grep -q "unverified" <<<"$o" && fail "final wait loop did not count the load running after the transition"
 e2e 'echo pci_bus_id=0000:01:00.0; exit 3'; rc=$?
 [ $rc -eq 1 ] && ! grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "failed load gave rc=$rc or printed done"; }

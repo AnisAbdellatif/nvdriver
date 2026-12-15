@@ -254,8 +254,8 @@ if [ $# -gt 0 ]; then
   # (AC_UNPLUG_READY_WAIT is a test hook, seconds)
   RW=${AC_UNPLUG_READY_WAIT:-30}; case $RW in ''|*[!0-9]*) RW=30;; esac
   for i in $(seq $((RW * 5))); do
-    if grep -q 'load_ready=1' "$OUT/load.log" 2>/dev/null; then LOAD_READY=1; break; fi
-    load_verdict >/dev/null 2>&1; [ $? -eq 1 ] || break # an exited load stays "active" (RemainAfterExit): ask for its verdict
+    if grep -qE '^(gpu_load )?load_ready=1$' "$OUT/load.log" 2>/dev/null; then LOAD_READY=1; break; fi
+    load_verdict; [ $? -eq 1 ] || break # an exited load stays "active" (RemainAfterExit): ask for its verdict
     sleep 0.2
   done
 fi
