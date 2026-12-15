@@ -907,7 +907,8 @@ class VfioParityDiffTests(unittest.TestCase):
         tele = _smi_block("1530 MHz") + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\n"
         ok = {"state": "passed", "passed": True}
         self.assertTrue(_compare(ok, "PASS c ok\n" + tele, ok, "PASS c ok\n" + tele)["passed"])  # control
-        for stock, rust in (("FAIL c bad\n", "PASS c ok\n"), ("PASS c ok\n", "FAIL c bad\n")):
+        for stock, rust in (("FAIL c bad\n", "PASS c ok\n"), ("PASS c ok\n", "FAIL c bad\n"),
+                            ("FAIL c bad\n", "FAIL c bad\n")):  # both arms failing the same check is not parity
             with self.subTest(stock=stock):
                 res = _compare(ok, stock + tele, ok, rust + tele)
                 self.assertFalse(res["passed"])
