@@ -88,9 +88,6 @@ if ! B nvidia-smi -i "$GPU_IDX" -q -d POWER,CLOCK,PERFORMANCE >> "$OUT/before.tx
 fi
 sync
 
-PIDS=()
-LOAD_PID=""
-LOAD_PGID=""  # survives the leader being reaped: workers of the group may outlive it
 # PCI bus id as domain(4 hex):bus:dev.fn, lowercase; nvidia-smi prints an 8-digit domain, CUDA a 4-digit one
 norm_bdf() {
   local b=${1,,} d rest
@@ -98,100 +95,113 @@ norm_bdf() {
   case $d in ''|*[!0-9a-f]*) echo "$b"; return;; esac
   printf '%04x:%s\n' "$((16#$d))" "$rest"
 }
-# The load runs with one TERM-ignoring anchor (sleep) in its group: while it lives the kernel cannot recycle the
-# group id, so LOAD_PGID is ours until stop_group KILLs the anchor. group_workers lists the OTHER members.
-ANCHOR_ARG=100000 # finite: an anchor leaked by a SIGKILLed logger ends by itself after ~28 h
-# the anchor is double-forked so the load never sees an unexpected child
-launch_load() { setsid bash -c '( (trap "" TERM; exec sleep '"$ANCHOR_ARG"') & ) ; exec "$@"' load "$@" > "$OUT/load.log" 2>&1 & }
-# members of process group $1 (selected by pgid, the same id stop_group signals) other than the anchor
-group_workers() {
-  ps -eo pgid=,args= 2>/dev/null | awk -v g="$1" -v a="sleep $ANCHOR_ARG" '$1==g { $1=""; sub(/^ /,""); if ($0!=a) f=1 } END{exit !f}'
+# Processes (the load and the event helpers) run as transient user units: systemd owns them, so there are no pids,
+# groups or signals here. A unit name is fixed BEFORE its start and registered for cleanup first, so stopping a unit
+# that never started is harmless. KillMode=control-group takes every descendant down with the unit.
+UNIT_PREFIX="acul-$(basename "$OUT" | tr -c 'A-Za-z0-9\n' '-')"
+UNITS=()
+SC() { timeout -k 2 15 systemctl --user "$@"; }
+# run_unit SUFFIX LOGFILE [-p PROP]... -- CMD ARGS...
+run_unit() {
+  local n="$UNIT_PREFIX-$1" log=$2; shift 2
+  case $log in /*) ;; *) log=$PWD/$log;; esac
+  UNITS+=("$n.service")
+  local props=() env=()
+  while [ "${1:-}" = -p ]; do props+=(-p "$2"); shift 2; done
+  [ "${1:-}" = -- ] && shift
+  local v; for v in PATH LD_LIBRARY_PATH CUDA_DEVICE_ORDER CUDA_VISIBLE_DEVICES; do [ -z "${!v+x}" ] || env+=("--setenv=$v=${!v}"); done
+  timeout -k 2 15 systemd-run --user --quiet --unit="$n" -p TimeoutStopSec=5 \
+    -p "StandardOutput=append:$log" -p "StandardError=append:$log" \
+    --working-directory="$PWD" "${env[@]}" "${props[@]}" -- "$@"
 }
-# TERM, short grace, then KILL, then reap: a workload ignoring TERM must not hang cleanup
-stop_group() {
-  local pid=$1 i
-  # the group, not just the leader: a wrapper may exit while its worker keeps loading the GPU
-  # before the child has run setsid its group does not exist yet: fall back to the pid while we still own it
-  kill -TERM -- -"$pid" 2>/dev/null || { [ "${LOAD_PID:-}" = "$pid" ] && kill -TERM "$pid" 2>/dev/null; } || return 0
-  for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- -"$pid" 2>/dev/null || break; sleep 0.2; done
-  kill -0 -- -"$pid" 2>/dev/null && kill -KILL -- -"$pid" 2>/dev/null
-  # bounded: a member stuck in D state survives KILL and must not stall the helper teardown
-  for i in $(seq 25); do
-    kill -0 -- -"$pid" 2>/dev/null || { wait "$pid" 2>/dev/null; return 0; }
-    sleep 0.2
-  done
-  echo "load group $pid still alive 5 s after KILL (unkillable?): verify the GPU is idle before retrying" >&2
-  return 1
+# one `show` read; sets U_LOAD ("loaded"), U_ACTIVE, U_SUB, U_RESULT, U_STATUS, U_TASKS; fails when unreadable
+unit_show() {
+  local out k v
+  U_LOAD="" U_ACTIVE="" U_SUB="" U_RESULT="" U_STATUS="" U_TASKS=""
+  out=$(SC show -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p TasksCurrent "$1" 2>/dev/null) || return 1
+  while IFS="=" read -r k v; do
+    case $k in LoadState) U_LOAD=$v;; ActiveState) U_ACTIVE=$v;; SubState) U_SUB=$v;; Result) U_RESULT=$v;; ExecMainStatus) U_STATUS=$v;; TasksCurrent) U_TASKS=$v;; esac
+  done <<<"$out"
+  [ "$U_LOAD" = loaded ] && [ -n "$U_ACTIVE" ] && [ -n "$U_STATUS" ]
 }
-stop_helpers() {
-  local p
-  for p in "${PIDS[@]}"; do
-    kill -TERM "$p" 2>/dev/null || continue
-    sleep 0.1
-    kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null
-    wait "$p" 2>/dev/null || true
+# load verdict: 0 finished by itself with status 0 and nothing left in its cgroup, 1 still running,
+# 2 failed (nonzero status, timeout, workers left behind) or unreadable
+load_verdict() {
+  unit_show "$LOAD_UNIT" || { echo "cannot read the state of $LOAD_UNIT" >&2; return 2; }
+  case "$U_ACTIVE/$U_SUB" in
+    active/running|activating/*) return 1;;
+    active/exited)
+      [ "$U_RESULT" = success ] && [ "$U_STATUS" = 0 ] || { echo "load ended with result $U_RESULT status $U_STATUS" >&2; return 2; }
+      case $U_TASKS in 0|"[not set]") return 0;; *) echo "load left $U_TASKS process(es) running in its unit: result unknown" >&2; return 2;; esac;;
+    *) echo "load unit is $U_ACTIVE/$U_SUB result $U_RESULT status $U_STATUS (see $OUT/load.log)" >&2; return 2;;
+  esac
+}
+unit_active() { SC is-active -q "$1"; }
+helpers_alive() { local u; for u in "${UNITS[@]}"; do [ "$u" = "$LOAD_UNIT.service" ] || unit_active "$u" || return 1; done; }
+# stop every registered unit (stopping one that never started is harmless), then clear failed state;
+# 1 when a unit is still active afterwards
+stop_units() {
+  local u bad=0
+  for u in "${UNITS[@]}"; do
+    SC stop "$u" >/dev/null 2>&1
+    if unit_active "$u"; then echo "unit $u is still active after stop" >&2; bad=1; fi
+    SC reset-failed "$u" >/dev/null 2>&1
   done
-  PIDS=()
+  UNITS=()
+  return $bad
 }
 cleanup() {
-  local bad=0
-  trap '' INT TERM HUP # a second signal must not interrupt the group teardown and leak the anchor
-  if [ -n "$LOAD_PGID" ]; then stop_group "$LOAD_PGID" || bad=1; LOAD_PGID=""; LOAD_PID=""; fi
-  stop_helpers
-  [ "$bad" -eq 0 ] || exit 1  # an unkillable load must not end in a success status
+  trap '' INT TERM HUP
+  stop_units || exit 1 # an unstoppable unit must not end in a success status
 }
 trap cleanup EXIT
 
-command -v acpi_listen >/dev/null && { acpi_listen > "$OUT/acpi_events.log" 2>&1 & PIDS+=($!); }
-udevadm monitor -k -u -s power_supply -p > "$OUT/uevents.log" 2>&1 & PIDS+=($!)
-journalctl -k -f -o short-precise --no-pager > "$OUT/kernel.log" 2>&1 & PIDS+=($!)
-helpers_alive() {
-  local p
-  for p in "${PIDS[@]}"; do kill -0 "$p" 2>/dev/null || return 1; done
-}
+command -v systemd-run >/dev/null && command -v systemctl >/dev/null \
+  && case $(SC is-system-running 2>/dev/null) in running|degraded) true;; *) false;; esac \
+  || { echo "no user systemd (systemd-run/systemctl --user): this logger runs its helpers and load as user units; refusing" >&2; exit 1; }
+LOAD_UNIT=""
+command -v acpi_listen >/dev/null && { run_unit acpi "$OUT/acpi_events.log" -- acpi_listen || { echo "cannot start acpi_listen unit" >&2; exit 1; }; }
+run_unit udev "$OUT/uevents.log" -- udevadm monitor -k -u -s power_supply -p || { echo "cannot start udevadm unit" >&2; exit 1; }
+run_unit klog "$OUT/kernel.log" -- journalctl -k -f -o short-precise --no-pager || { echo "cannot start journalctl unit" >&2; exit 1; }
 sleep 1
-helpers_alive || { echo "a logger helper (acpi_listen/udevadm/journalctl) exited at start; see $OUT/*.log" >&2; sync; exit 1; }
+helpers_alive || { echo "a logger helper unit (acpi_listen/udevadm/journalctl) exited at start; see $OUT/*.log" >&2; sync; exit 1; }
 if [ $# -gt 0 ]; then
-  health_gate || { sync; exit 1; }  # the baseline and the delay above come first; re-check before the workload opens the GPU
+  health_gate || { sync; exit 1; } # the baseline and the delay above come first; re-check before the workload opens the GPU
   if ! SMI_BUS=$(B nvidia-smi -i "$GPU_IDX" --query-gpu=pci.bus_id --format=csv,noheader 2>&1); then
     echo "nvidia-smi bus id query failed: $SMI_BUS" >&2; sync; exit 1
   fi
   SMI_BUS=${SMI_BUS%%$'\n'*}
   health_gate || { sync; exit 1; }
-  launch_load "$@"
-  LOAD_PID=$!; LOAD_PGID=$LOAD_PID
-  echo "load pid $LOAD_PID: $*"
+  LOAD_UNIT="$UNIT_PREFIX-load"
+  # RuntimeMaxSec gives every load a deadline: capture window plus margin, then TERM/KILL of the whole unit
+  run_unit load "$OUT/load.log" -p RemainAfterExit=yes -p "RuntimeMaxSec=$((DUR + 60))" -- "$@" || { echo "cannot start the load unit" >&2; sync; exit 1; }
+  echo "load unit $LOAD_UNIT.service: $*"
   # the load must report which GPU it really uses (gpu_load.py prints pci_bus_id=<bdf>); wait up to 30 s
   LOAD_BUS=""
   for i in $(seq 150); do
     LOAD_BUS=$(grep -o 'pci_bus_id=[0-9a-fA-F:.]*' "$OUT/load.log" 2>/dev/null | head -1)
-    [ -z "$LOAD_BUS" ] && kill -0 "$LOAD_PID" 2>/dev/null || break
+    [ -z "$LOAD_BUS" ] && unit_active "$LOAD_UNIT.service" || break
     sleep 0.2
   done
   LOAD_BUS=${LOAD_BUS#pci_bus_id=}
   if [ -z "$LOAD_BUS" ]; then
-    echo "gpu identity not verified: nvidia-smi sampled $SMI_BUS, the load did not report a bus id" | tee -a "$OUT/before.txt" >&2
+    echo "gpu identity not verified: nvidia-smi sampled $SMI_BUS, the load did not report a bus id" | tee -a "$OUT/before.txt" >&2 \
+      || { echo "cannot record the identity result" >&2; exit 1; }
   elif [ "$(norm_bdf "$LOAD_BUS")" != "$(norm_bdf "$SMI_BUS")" ]; then
     echo "gpu mismatch: nvidia-smi samples $SMI_BUS but the load runs on $LOAD_BUS" | tee -a "$OUT/before.txt" >&2
     sync; exit 1
   else
-    echo "gpu identity verified: $SMI_BUS (nvidia-smi) == $LOAD_BUS (load)" >> "$OUT/before.txt"
+    echo "gpu identity verified: $SMI_BUS (nvidia-smi) == $LOAD_BUS (load)" >> "$OUT/before.txt" \
+      || { echo "cannot record the identity result" >&2; exit 1; }
   fi
 fi
 
 Q=timestamp,power.draw,power.limit,power.max_limit,clocks.sm,clocks.mem,pstate,temperature.gpu,utilization.gpu,clocks_throttle_reasons.active
 echo "t_epoch,ac,bat_status,bat_w,$Q" > "$OUT/samples.csv" || { echo "cannot write samples.csv" >&2; exit 1; }
 echo "logging to $OUT for ${DUR}s -- UNPLUG NOW (after the load ramps up), replug at the end"
-check_load() {
-  if [ -n "$LOAD_PID" ] && ! kill -0 "$LOAD_PID" 2>/dev/null; then
-    wait "$LOAD_PID"
-    load_rc=$?
-    LOAD_PID=""
-    if [ "$load_rc" -ne 0 ]; then
-      echo "load exited with status $load_rc" >&2
-      sync; exit 1
-    fi
-  fi
+check_load() { # mid-run: an already failed load ends the run; the result that counts is read after the final report
+  [ -n "$LOAD_UNIT" ] || return 0
+  load_verdict; [ $? -le 1 ] || { sync; exit 1; }
 }
 END=$(( $(date +%s) + DUR )); prev=1
 while [ "$(date +%s)" -lt "$END" ]; do
@@ -227,24 +237,16 @@ if ! { date -Is; B nvidia-smi -i "$GPU_IDX" -q -d POWER,CLOCK,PERFORMANCE; } > "
   echo "final nvidia-smi report incomplete (see $OUT/after.txt): capture is missing its last GPU snapshot" >&2
   sync; exit 1
 fi
-# last step that touches the GPU is done: collect the load's exit status once, after it
-for i in $(seq 150); do [ -n "$LOAD_PID" ] && kill -0 "$LOAD_PID" 2>/dev/null || break; sleep 0.2; done
-if [ -n "$LOAD_PID" ] && kill -0 "$LOAD_PID" 2>/dev/null; then
-  echo "load still running after the final report: its result is unknown, stopping it; run FAILED" >&2
-  stop_group "$LOAD_PGID" && LOAD_PGID=""; sync; exit 1
-fi
-check_load # exits 1 on a nonzero status; a load collected earlier had status 0
-# the leader is gone: workers of its group may still run (bounded wait); anything left means result unknown
-for i in $(seq 50); do group_workers "$LOAD_PGID" >/dev/null || break; sleep 0.2; done
-if [ -n "$LOAD_PGID" ] && group_workers "$LOAD_PGID" >/dev/null; then
-  echo "load leader exited but members of its group still run: result unknown, stopping them; run FAILED" >&2
-  stop_group "$LOAD_PGID" && LOAD_PGID=""; sync; exit 1
+# last step that touches the GPU is done: read the load's result, only a load that finished by itself with
+# status 0 and left nothing running passes; one still running after a bounded wait is unknown, hence a failure
+if [ -n "$LOAD_UNIT" ]; then
+  for i in $(seq 150); do load_verdict; v=$?; [ "$v" -eq 1 ] || break; sleep 0.2; done
+  [ "$v" -eq 0 ] || { echo "load result is not a clean finish (verdict $v): run FAILED" >&2; sync; exit 1; }
 fi
 # the wait above can be long: re-check the helpers and the driver before declaring success
 helpers_alive || { echo "a logger helper exited during the final wait; capture incomplete" >&2; sync; exit 1; }
 health_gate || { sync; exit 1; }
-if [ -n "$LOAD_PGID" ]; then stop_group "$LOAD_PGID" || { sync; exit 1; }; LOAD_PGID=""; fi # kills the anchor
 # stop and reap the helpers first so their logs are complete, then flush everything
-stop_helpers
+stop_units || { sync; exit 1; }
 sync "$OUT"/* || { echo "final flush of $OUT to disk failed" >&2; exit 1; }
 echo "done: $OUT"
