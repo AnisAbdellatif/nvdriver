@@ -956,7 +956,7 @@ struct nv_rs_kms_memory { int unused; };
 struct nv_rs_gem_object { int kind; struct sg_table *import_sgt; struct nv_rs_kms_memory *kms_mem; };
 struct nv_rs_drm_fb { struct drm_framebuffer base; struct nv_rs_gem_object *nv_gem; bool has_modifier; };
 struct nv_rs_kms_head_commit { u32 head, dpy_id, connector_type, sor_index; uint8_t enable, tearing;
-    struct { u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal, vdisplay, vsync_start, vsync_end,
+    struct nv_rs_kms_mode_timings { u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal, vdisplay, vsync_start, vsync_end,
              vtotal, flags; } mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem; u64 primary_dma_addr, fb_modifier;
     u32 fb_width, fb_height, fb_pitch, fb_format, fb_offset, cursor_w, cursor_h; s32 cursor_x, cursor_y; };
@@ -1006,8 +1006,16 @@ static int commit_head(void *k, struct nv_rs_kms_head_commit *c)
     return commit_rc;
 }
 static int quiesce_scanout(void *k) { (void)k; quiesces++; return quiesce_rc; }
-static struct { int (*commit_head)(void *, struct nv_rs_kms_head_commit *); int (*quiesce_scanout)(void *); }
-    nv_kms = { commit_head, quiesce_scanout };
+struct nv_rs_kms_device;
+static int validate_rc;
+static int validate_mode(void *k, u32 dpy_id, u32 type, u32 sor, const struct nv_rs_kms_mode_timings *m, u32 fmt)
+{
+    assert(k && dpy_id == 4 && type == 2 && sor == 1 && m->hdisplay == 1920 && fmt == 24);
+    return validate_rc;
+}
+static struct { int (*commit_head)(void *, struct nv_rs_kms_head_commit *); int (*quiesce_scanout)(void *);
+                __typeof__(&validate_mode) validate_mode; }
+    nv_kms = { commit_head, quiesce_scanout, validate_mode };
 #define usleep_range(a, b) ((void)0)
 #define list_empty(h) ((h)->next == (h))
 #define drm_crtc_vblank_off(c) ((void)(c))
@@ -1128,10 +1136,20 @@ int main(int argc, char **argv)
         break;
     case 5: { /* updates that never confirm: pins stop at the bound until a disable is confirmed */
         static struct nv_rs_drm_fb many[40];
+        static struct drm_format_info format = { 24 };
+        struct drm_connector_state on_crtc = { &c.base };
         struct list_head *l;
         int held = 0, pinned = 0, i;
 
         reset(true, -ETIMEDOUT);
+        crtc_state.adjusted_mode.hdisplay = 1920;
+        nd.num_connectors = 1;
+        nd.connectors[0].base.state = &on_crtc;
+        nd.connectors[0].info.dpy_id = 4;
+        nd.connectors[0].info.type = 2;
+        nd.connectors[0].info.sor_index = 1;
+        for (i = 0; i < 40; i++)
+            many[i].base.format = &format;
         cs.fb = NULL; cs.visible = false;
         off_rc = -EBUSY;
         for (i = 0; i < 40; i++) {
@@ -1147,6 +1165,23 @@ int main(int argc, char **argv)
         ps.fb = &many[3].base; /* an fb that is already pinned needs no disable */
         nv_rs_crtc_atomic_flush(&c.base, &state);
         assert(commits == 17 && offs == 25);
+        /* Nothing that can fail may follow the disable: the head stays on and every pin is kept. */
+        off_rc = 0;
+        for (i = 0; i < 6; i++) {
+            bool worker = i & 1;
+
+            alloc_fail_at = i < 4 ? 1 + i / 2 : 0;
+            validate_rc = i < 4 ? 0 : -EINVAL;
+            ps.fb = &many[30].base; crtc_state.event = &ev;
+            if (worker)
+                nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+            else
+                nv_rs_crtc_atomic_flush(&c.base, &state);
+            assert(commits == 17 && offs == 25 && nodes == 16 && alloc_fail_at == 0);
+            assert(c.active_primary_fb == &pfb.base && pfb.base.refs == 2 && many[3].base.refs >= 1);
+            assert(c.has_pending_commit == (i != 5) && c.pending_lock == 0 && depth == 0);
+        }
+        validate_rc = 0;
         off_rc = -EINPROGRESS; /* scanout off, monitor power-off failed: still recovers */
         ps.fb = &many[30].base; /* the disable is confirmed: only the new fb is pinned */
         nv_rs_crtc_atomic_flush(&c.base, &state);

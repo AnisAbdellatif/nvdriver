@@ -3511,7 +3511,10 @@ static bool nv_rs_head_is_off(int disable_rc)
 	return disable_rc == 0 || disable_rc == -EINPROGRESS;
 }
 
+/* Everything that can fail comes before the forced disable, so a refusal never leaves the
+ * head dark. The caller unreserves `spare` on failure too. */
 static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
+					 const struct nv_rs_kms_head_commit *next,
 					 struct drm_framebuffer *primary,
 					 struct drm_framebuffer *cursor,
 					 struct nv_rs_inflight_fb *spare[NV_RS_INFLIGHT_RESERVE])
@@ -3520,6 +3523,11 @@ static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
 	bool new_primary = primary != NULL, new_cursor = cursor != NULL;
 	unsigned int i, held = 0;
 
+	for (i = 0; i < NV_RS_INFLIGHT_RESERVE; i++) {
+		spare[i] = kzalloc(sizeof(*spare[i]), GFP_KERNEL);
+		if (!spare[i])
+			return -ENOMEM;
+	}
 	list_for_each_entry(n, &nv_crtc->inflight_fbs, link) {
 		held++;
 		if (n->fb == primary)
@@ -3528,29 +3536,24 @@ static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
 			new_cursor = false;
 	}
 	if (held >= NV_RS_INFLIGHT_MAX && (new_primary || new_cursor)) {
+		struct nv_rs_kms_device *kms_dev = to_nv_drm_dev(nv_crtc->base.dev)->kms_dev;
 		struct nv_rs_kms_head_commit off;
+		int rc;
 
-		/* The next commit finds the head off and lights it again with a full modeset. */
+		/* Relighting the head is a full modeset: refuse here what that would refuse, while
+		 * the head is still on. The confirmed disable leaves both channels drained. */
+		rc = nv_kms.validate_mode(kms_dev, next->dpy_id, next->connector_type,
+					  next->sor_index, &next->mode, next->fb_format);
 		memset(&off, 0, sizeof(off));
 		off.head = nv_crtc->head;
-		if (!nv_rs_head_is_off(nv_kms.commit_head(to_nv_drm_dev(nv_crtc->base.dev)->kms_dev,
-							  &off)))
-			return -EBUSY;
+		if (rc == 0 && !nv_rs_head_is_off(nv_kms.commit_head(kms_dev, &off)))
+			rc = -EBUSY;
+		if (rc != 0)
+			return rc;
 		nv_rs_crtc_clear_inflight_locked(nv_crtc);
 		nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);
 	}
-
-	for (i = 0; i < NV_RS_INFLIGHT_RESERVE; i++) {
-		spare[i] = kzalloc(sizeof(*spare[i]), GFP_KERNEL);
-		if (!spare[i])
-			break;
-	}
-	if (i == NV_RS_INFLIGHT_RESERVE)
-		return 0;
-	while (i--)
-		kfree(spare[i]);
-	memset(spare, 0, NV_RS_INFLIGHT_RESERVE * sizeof(*spare));
-	return -ENOMEM;
+	return 0;
 }
 
 static void nv_rs_crtc_clear_pending_locked(struct nv_rs_drm_crtc *nv_crtc,
@@ -3602,7 +3605,8 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 		mutex_unlock(&nv_crtc->pending_lock);
 		return;
 	}
-	rc = nv_rs_inflight_reserve_locked(nv_crtc, nv_crtc->pending_primary_fb,
+	rc = nv_rs_inflight_reserve_locked(nv_crtc, &nv_crtc->pending_commit,
+					   nv_crtc->pending_primary_fb,
 					   nv_crtc->pending_cursor_fb, spare);
 	reserved = rc == 0;
 	if (reserved)
@@ -3791,7 +3795,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			int rc, tries;
 
 			mutex_lock(&nv_crtc->pending_lock);
-			rc = nv_rs_inflight_reserve_locked(nv_crtc, ps ? ps->fb : NULL,
+			rc = nv_rs_inflight_reserve_locked(nv_crtc, &commit, ps ? ps->fb : NULL,
 							   (cs && cs->visible) ? cs->fb : NULL,
 							   spare);
 			mutex_unlock(&nv_crtc->pending_lock);
@@ -3965,10 +3969,13 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 						break;
 					}
 				}
-				/* A full snapshot may have more displays than fit in conns.  A virtual
-				 * fallback record KMS no longer reports was retired by physical displays:
-				 * it no longer makes the device virtual-only for the scanout check. */
-				if (i == count && count < NV_RS_KMS_MAX_CONNECTORS) {
+				/* A full snapshot may have more displays than fit in conns. KMS never
+				 * mixes virtual fallbacks with physical displays, so a physical record
+				 * retires a missing fallback even then: it no longer makes the device
+				 * virtual-only for the scanout check. */
+				if (i == count &&
+				    (count < NV_RS_KMS_MAX_CONNECTORS ||
+				     (nv_conn->info.is_virtual && !conns[0].is_virtual))) {
 					nv_conn->info.connected = 0;
 					nv_conn->info.is_virtual = 0;
 				}
