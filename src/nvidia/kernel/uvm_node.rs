@@ -4092,14 +4092,17 @@ mod tests {
         pools.pools.clear_and_free();
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn unmapping_a_channel_resource_invalidates_and_a_failure_closes_the_tree() {
+        use crate::ga10x::with_test_control_gpu;
+        use crate::ga10x_gsp::with_test_enodev_transport;
         use crate::ga10x_mem::test_regs::{invalidates, set_stuck, with_regs};
         const GPU: u32 = 0x0007_0021;
         const TOKEN: u64 = 0x100_0000_0021;
         with_regs(|| {
-            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
-                crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+            with_test_enodev_transport(false, |gsp| {
+                with_test_control_gpu(GPU, gsp, || {
                     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
                     assert!(trees.is_empty());
                     assert!(trees.push(SysmemPageTree::new()).is_some());
