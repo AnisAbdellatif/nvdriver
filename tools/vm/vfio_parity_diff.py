@@ -435,7 +435,8 @@ def build_guest_probe_command(workload_cmd: str) -> str:
         'dev_id=$(basename "$(readlink -f "$h/device" 2>/dev/null)" 2>/dev/null || basename "$h"); '
         'for f in "$h"/*_input "$h"/*_average "$h"/*_mhz "$h"/*_pct "$h"/*_cap; do '
         '[ -r "$f" ] || continue; '
-        'val=$(timeout 5 cat "$f" 2>/dev/null); [ $? = 0 ] && [ -n "$val" ] || { hw_to=$((hw_to+1)); continue; }; '
+        'val=$(timeout 5 cat "$f" 2>/dev/null); rc=$?; '
+        '[ $rc = 0 ] && [ -n "$val" ] || { case $rc in 0|124|137|143) hw_to=$((hw_to+1));; esac; continue; }; '
         'echo "$hn@$dev_id:${f##*/}=$val"; '
         'done; '
         'done; '
@@ -918,7 +919,7 @@ def run_vfio_arm(
     try:
         if flag is not None:
             flag.check()
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
         if phase is not None:
             phase["guest"] = True  # a runner exists from here on: later problems are errored, never refused
         while True:

@@ -671,6 +671,7 @@ class VfioParityDiffTests(unittest.TestCase):
                 "def term(*a):\n"
                 "    open(d + '/report.json', 'w').write(json.dumps({'state': 'errored', 'phase': 'hardware', 'passed': False,\n"
                 "        'live_children': [{'role': 'qemu', 'pid': 4242, 'holds_lock': True}]}))\n"
+                "    sys.stdout.buffer.write(b'\\xff not utf-8\\n'); sys.stdout.flush()\n"
                 "    sys.exit(1)\n"
                 "signal.signal(signal.SIGTERM, term)\n"
                 "open(d + '/up', 'w').write('1')\n"
@@ -1421,7 +1422,7 @@ class ReviewRoundTests(unittest.TestCase):
     def test_a_hung_hwmon_read_is_named_not_dropped(self) -> None:
         # whatever a staged `timeout` returns for an expired read (124, 143 from a TERM, or 0 with nothing printed),
         # a read that gave no complete value is counted; the quote in the directory name must not matter either
-        for how in ("exit 124", "exit 143", "exit 0"):
+        for how in ("exit 124", "exit 143", "exit 0", "exit 1"):
             with self.subTest(how=how), tempfile.TemporaryDirectory(prefix='q"x') as td:
                 hw = Path(td) / "hwmon0"
                 hw.mkdir()
@@ -1436,7 +1437,8 @@ class ReviewRoundTests(unittest.TestCase):
                 env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}"}
                 cmd = _no_host(vdiff.build_guest_probe_command("true").replace("nvidia-smi -q -x", "true"), td)
                 r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
-                self.assertIn("NV_PARITY_HWMON_TIMEOUTS=1", r.stdout, how)
+                # a read that fails at once (a channel answering -ENODATA) is no timeout: dropped, not counted
+                self.assertIn(f"NV_PARITY_HWMON_TIMEOUTS={0 if how == 'exit 1' else 1}", r.stdout, how)
                 self.assertIn("temp2_input=41000", r.stdout)  # the other channel is still captured
         log = "PASS a ok\n" + _smi_block("1 MHz") + _HW + "NV_PARITY_HWMON_TIMEOUTS=1\n"
         res = _compare(self.OK, log, self.OK, log)

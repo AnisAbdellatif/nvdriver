@@ -1034,7 +1034,7 @@ def decide_state(*, phase: str, guest_started: bool, live_children: bool, signal
     `phase` is "prepare" (nothing has touched the lock, a unbind or QEMU yet) or "hardware".
     Precedence: a child that is not confirmed gone (`live_children`, or `teardown_unconfirmed` when a child may
     exist but none could be named) always wins (`errored`; the
-    report lists it); then a seen signal; then an exception (`refused` if the guest was never started
+    report lists a known child, and for an unnamed one only `error` says that QEMU may still be running); then a seen signal; then an exception (`refused` if the guest was never started
     or the run never left "prepare", else `errored`); then a timeout; a run that ended before the
     guest boot marker is `errored` (never a verdict); only then passed/failed."""
     if live_children or teardown_unconfirmed:  # no PID is known, but nobody confirmed that the hardware side is gone
