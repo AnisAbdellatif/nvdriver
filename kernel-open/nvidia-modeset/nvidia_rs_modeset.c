@@ -7565,7 +7565,8 @@ static int kms_open_for_rm_device(u32 rm_device_id,
 		*out_dev = NULL;
 		return -ENODEV;
 	}
-	/* Stock looks at attached GPUs only. */
+	/* Stock looks at attached GPUs only: nvkms-rm.c OpenDevice() compares deviceInstance over
+	 * GET_ATTACHED_IDS and GET_ID_INFO, and opens the GPU only after a match. */
 	if (rm_device_id < kms_enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS))
 		return -ENODEV;
 	if (!virtual_display)
@@ -8947,6 +8948,8 @@ static long nv_rs_modeset_free_swap_group(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
+/* Once the owner lock is dropped, FREE_DEVICE can free the table index and the next GPU get it: a
+ * caller asking for the index holds that lock until it is done with it. */
 static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f,
 					  u32 device_handle,
 					  u32 *out_rm_dev_id,
@@ -8957,6 +8960,8 @@ static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f,
 	struct nv_rs_kms_device_slot *dev;
 	bool found = false;
 
+	if (out_rm_dev_id)
+		lockdep_assert_held(&nv_rs_modeset_owner_lock);
 	mutex_lock(&f->lock);
 	dev = nv_rs_modeset_find_device_locked(f, device_handle);
 	if (dev) {
@@ -8974,6 +8979,7 @@ static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f,
 	return found;
 }
 
+/* Same rule for the index as nv_rs_modeset_get_device_info(). */
 static bool nv_rs_modeset_find_conn_type(struct nv_rs_modeset_file *f,
 					 u32 device_handle, u32 disp_handle,
 					 u32 dpy_id, u32 *out_rm_dev_id,
@@ -8983,6 +8989,8 @@ static bool nv_rs_modeset_find_conn_type(struct nv_rs_modeset_file *f,
 	bool found = false;
 	u32 i;
 
+	if (out_rm_dev_id)
+		lockdep_assert_held(&nv_rs_modeset_owner_lock);
 	mutex_lock(&f->lock);
 	dev = nv_rs_modeset_find_device_locked(f, device_handle);
 	if (dev && disp_handle >= 1u && disp_handle <= dev->num_disps) {
@@ -10759,7 +10767,7 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 	if (rc)
 		return rc;
 	if (!nv_rs_modeset_find_conn_type(f, req.device_handle, req.disp_handle,
-					  req.dpy_id, &rm_dev_id, NULL))
+					  req.dpy_id, NULL, NULL))
 		return -EINVAL;
 	{
 		struct nv_rs_nvkms_attr_valid_values vv;
@@ -10790,6 +10798,7 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 		     nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev_slot->table_index, 3u))) {
 			authorized = true;
 			kms_dev = dev_slot->kms_dev;
+			rm_dev_id = dev_slot->table_index;
 		}
 		if (!authorized) {
 			mutex_unlock(&f->lock);
@@ -10819,7 +10828,11 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 		return 0;
 	}
 	mutex_lock(&nv_rs_modeset_owner_lock);
-	rc = nv_rs_nvkms_dpy_attr_set(rm_dev_id, req.dpy_id, req.attr, req.value);
+	if (nv_rs_modeset_find_conn_type(f, req.device_handle, req.disp_handle, req.dpy_id,
+					 &rm_dev_id, NULL))
+		rc = nv_rs_nvkms_dpy_attr_set(rm_dev_id, req.dpy_id, req.attr, req.value);
+	else
+		rc = -EINVAL;
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	if (rc)
 		return rc == -EOPNOTSUPP ? -ENODEV : rc;
@@ -10843,11 +10856,12 @@ static long nv_rs_modeset_get_dpy_attribute(struct nv_rs_modeset_file *f,
 	rc = nv_rs_nvkms_validate_get_dpy_attribute(p->address, p->size, req[0], req[1], req[2]);
 	if (rc)
 		return rc;
-	if (!nv_rs_modeset_find_conn_type(f, req[0], req[1], req[2], &rm_dev_id, &conn_type))
-		return -EINVAL;
 
 	mutex_lock(&nv_rs_modeset_owner_lock);
-	rc = nv_rs_nvkms_dpy_attr_get(rm_dev_id, req[2], req[3], &val);
+	if (nv_rs_modeset_find_conn_type(f, req[0], req[1], req[2], &rm_dev_id, &conn_type))
+		rc = nv_rs_nvkms_dpy_attr_get(rm_dev_id, req[2], req[3], &val);
+	else
+		rc = -EINVAL;
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	if (rc)
 		return rc;
@@ -10958,8 +10972,6 @@ static long nv_rs_modeset_set_disp_attribute(struct nv_rs_modeset_file *f,
 		return rc;
 	if (!nv_rs_modeset_has_disp(f, req.device_handle, req.disp_handle))
 		return -EINVAL;
-	if (!nv_rs_modeset_get_device_info(f, req.device_handle, &rm_dev_id, NULL, NULL, NULL))
-		return -EINVAL;
 	{
 		struct nv_rs_nvkms_attr_valid_values vv;
 
@@ -10973,7 +10985,10 @@ static long nv_rs_modeset_set_disp_attribute(struct nv_rs_modeset_file *f,
 			return -EINVAL;
 	}
 	mutex_lock(&nv_rs_modeset_owner_lock);
-	rc = nv_rs_nvkms_disp_attr_set(rm_dev_id, req.disp_handle, req.attr, req.value);
+	if (nv_rs_modeset_get_device_info(f, req.device_handle, &rm_dev_id, NULL, NULL, NULL))
+		rc = nv_rs_nvkms_disp_attr_set(rm_dev_id, req.disp_handle, req.attr, req.value);
+	else
+		rc = -EINVAL;
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	if (rc)
 		return rc == -EOPNOTSUPP ? -ENODEV : rc;
@@ -10999,11 +11014,11 @@ static long nv_rs_modeset_get_disp_attribute(struct nv_rs_modeset_file *f,
 		return rc;
 	if (!nv_rs_modeset_has_disp(f, req[0], req[1]))
 		return -EINVAL;
-	if (!nv_rs_modeset_get_device_info(f, req[0], &rm_dev_id, NULL, NULL, NULL))
-		return -EINVAL;
-
 	mutex_lock(&nv_rs_modeset_owner_lock);
-	rc = nv_rs_nvkms_disp_attr_get(rm_dev_id, req[1], req[2], &val);
+	if (nv_rs_modeset_get_device_info(f, req[0], &rm_dev_id, NULL, NULL, NULL))
+		rc = nv_rs_nvkms_disp_attr_get(rm_dev_id, req[1], req[2], &val);
+	else
+		rc = -EINVAL;
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	if (rc)
 		return rc;
@@ -11571,10 +11586,11 @@ static long nv_rs_modeset_set_fliplock_group(struct nv_rs_modeset_file *f,
 		return rc;
 	if (!nv_rs_modeset_has_disp_head(f, req[0], req[1], req[2]))
 		return -EINVAL;
-	if (!nv_rs_modeset_get_device_info(f, req[0], &rm_dev_id, NULL, NULL, NULL))
-		return -EINVAL;
 	mutex_lock(&nv_rs_modeset_owner_lock);
-	rc = nv_rs_nvkms_fliplock_set(rm_dev_id, req[2], req[3]);
+	if (nv_rs_modeset_get_device_info(f, req[0], &rm_dev_id, NULL, NULL, NULL))
+		rc = nv_rs_nvkms_fliplock_set(rm_dev_id, req[2], req[3]);
+	else
+		rc = -EINVAL;
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	if (rc)
 		return rc;
@@ -11675,10 +11691,11 @@ static long nv_rs_modeset_580_cmd_64(struct nv_rs_modeset_file *f,
 	rc = nv_rs_nvkms_validate_580_cmd_64(p->address, p->size, req[0]);
 	if (rc)
 		return rc;
-	if (!nv_rs_modeset_get_device_info(f, req[0], &rm_dev_id, NULL, NULL, NULL))
-		return -EINVAL;
 	mutex_lock(&nv_rs_modeset_owner_lock);
-	rc = nv_rs_nvkms_cmd64_mark(rm_dev_id, req[1]);
+	if (nv_rs_modeset_get_device_info(f, req[0], &rm_dev_id, NULL, NULL, NULL))
+		rc = nv_rs_nvkms_cmd64_mark(rm_dev_id, req[1]);
+	else
+		rc = -EINVAL;
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	if (rc)
 		return rc;

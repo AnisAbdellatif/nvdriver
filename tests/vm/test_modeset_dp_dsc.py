@@ -4863,7 +4863,7 @@ static int mock_open_rc = 0;
 /* the RM device instance of mock_gpu_ids[i]; ~0U: not attached */
 static u32 mock_instances[4] = {{ 0U, 0, 0, 0 }};
 static u32 mock_reattached_as = ~0U;    /* the open attaches the GPU under this one */
-static int closes;
+static int closes, opens;
 static int nv_rs_modeset_gpu_of_instance(u32 inst, u32 *gpu_id) {{
     for (u32 i = 0; i < mock_gpu_count; i++)
         if (mock_instances[i] == inst) {{
@@ -4890,6 +4890,7 @@ static u32 kms_enumerate_gpus(u32 *out, u32 max) {{
     return n;
 }}
 static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev) {{
+    opens++;
     if (gpu_id == 0x10U) {{
         if (mock_open_rc != 0) return mock_open_rc;
         *out_dev = &mock_dev_phys;
@@ -4969,6 +4970,16 @@ int main(void) {{
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
     assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL && f.devices[2].table_index == NV_RS_KMS_MAX_GPUS && rep->num_disps == 0U);
 
+    /* A registered GPU that is not attached has no instance: nothing is opened, as in stock
+     * (nvkms-rm.c OpenDevice), although its open would succeed. */
+    mock_instances[0] = ~0U;
+    req->rm_device_id = 0U;
+    opens = 0;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV && !f.devices[3].in_use && opens == 0);
+    virtual_display = true;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV && !f.devices[3].in_use && opens == 0);
+    virtual_display = false;
+
     /* 4. A, B and C had instances 0, 1 and 2. A was removed, so C took its place in the
      * enumeration: instance 1 still is B, and 0 is nobody. */
     u32 inst = ~0U;
@@ -5001,6 +5012,158 @@ int main(void) {{
             probe = Path(tmp) / "alloc_dev_probe"
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+
+    def test_table_index_is_looked_up_and_used_under_one_owner_lock_section(self):
+        """A FREE_DEVICE that gets the owner lock first frees the table index, and the next GPU gets it.
+        Every ioctl that asks for an index must then fail and leave that GPU's entry alone."""
+        src = MODESET_SOURCE.read_text(encoding="utf-8")
+        code = "\n".join(extract_function(src, name) for name in (
+            "static bool nv_rs_modeset_get_device_info(",
+            "static bool nv_rs_modeset_find_conn_type(",
+            "static bool nv_rs_modeset_has_disp(",
+            "static bool nv_rs_modeset_has_disp_head(",
+            "static long nv_rs_modeset_set_dpy_attribute(",
+            "static long nv_rs_modeset_get_dpy_attribute(",
+            "static long nv_rs_modeset_set_disp_attribute(",
+            "static long nv_rs_modeset_get_disp_attribute(",
+            "static long nv_rs_modeset_set_fliplock_group(",
+            "static long nv_rs_modeset_580_cmd_64("))
+        harness = f"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t s64;
+#define __user
+enum {{ NV_RS_KMS_CONN_DP, NV_RS_KMS_CONN_HDMI, NV_RS_KMS_CONN_DVI, NV_RS_KMS_CONN_VGA }};
+
+struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; }};
+struct nv_rs_nvkms_attr_valid_values {{ u32 value_type, flags; s64 min_or_mask, max_val; }};
+struct nv_rs_kms_device {{ bool gpu_left; }};
+struct nv_rs_kms_device_slot {{
+    bool in_use;
+    u32 table_index, num_disps, num_heads, num_conns;
+    struct nv_rs_kms_device *kms_dev;
+    struct {{ u32 dpy_id, type; }} conns[1];
+}};
+struct nv_rs_modeset_file {{ int lock; struct nv_rs_kms_device_slot slot; }};
+
+static struct nv_rs_modeset_file f;
+static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;
+static bool freed_by_other; /* FREE_DEVICE runs just before the next owner lock section */
+static u32 used, uses;      /* the table index the last table access had */
+
+static void mutex_lock(int *m) {{
+    assert(!*m);
+    if (m == &nv_rs_modeset_owner_lock) {{
+        assert(!f.lock && !nv_rs_kms_lock);
+        if (freed_by_other)
+            f.slot.in_use = false;
+    }}
+    *m = 1;
+}}
+static void mutex_unlock(int *m) {{ assert(*m); *m = 0; }}
+#define lockdep_assert_held(m) assert(*(m))
+static int copy_from_user(void *d, const void *s, size_t n) {{ memcpy(d, s, n); return 0; }}
+static int copy_to_user(void *d, const void *s, size_t n) {{ memcpy(d, s, n); return 0; }}
+static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_rs_modeset_file *file, u32 h) {{
+    assert(file->lock);
+    return file->slot.in_use && h == 1U ? &file->slot : NULL;
+}}
+static struct nv_rs_kms_device *kms_dev_get(struct nv_rs_kms_device *d) {{ return d; }}
+static bool nv_rs_modeset_is_owner_locked(struct nv_rs_modeset_file *file, struct nv_rs_kms_device_slot *s) {{
+    (void)file; (void)s; return true;
+}}
+static bool nv_rs_nvkms_perm_has(u64 file, u32 i, u32 t) {{ (void)file; (void)i; (void)t; return false; }}
+static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{
+    (void)d; (void)dpy; (void)on; return 0;
+}}
+static void kms_dp_cancel_pending_power_off_locked(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; }}
+
+#define VALIDATE(name, ...) static int nv_rs_nvkms_validate_##name(u64 a, u32 s, __VA_ARGS__)
+VALIDATE(set_dpy_attribute, u32 d, u32 h, u32 y) {{ (void)a; (void)s; (void)d; (void)h; (void)y; return 0; }}
+VALIDATE(get_dpy_attribute, u32 d, u32 h, u32 y) {{ (void)a; (void)s; (void)d; (void)h; (void)y; return 0; }}
+VALIDATE(set_disp_attribute, u32 d, u32 h) {{ (void)a; (void)s; (void)d; (void)h; return 0; }}
+VALIDATE(get_disp_attribute, u32 d, u32 h) {{ (void)a; (void)s; (void)d; (void)h; return 0; }}
+VALIDATE(set_fliplock_group, u32 d, u32 h, u32 e) {{ (void)a; (void)s; (void)d; (void)h; (void)e; return 0; }}
+VALIDATE(580_cmd_64, u32 d) {{ (void)a; (void)s; (void)d; return 0; }}
+static int attr_valid(u32 attr, struct nv_rs_nvkms_attr_valid_values *vv) {{
+    (void)attr; vv->flags = 2U; vv->max_val = 3; return 0;
+}}
+#define nv_rs_nvkms_dpy_attr_valid attr_valid
+#define nv_rs_nvkms_disp_attr_valid attr_valid
+static int table_access(u32 i) {{
+    assert(nv_rs_modeset_owner_lock);
+    used = i;
+    uses++;
+    return 0;
+}}
+#define nv_rs_nvkms_dpy_attr_set(i, ...) table_access(i)
+#define nv_rs_nvkms_dpy_attr_get(i, ...) table_access(i)
+#define nv_rs_nvkms_disp_attr_set(i, ...) table_access(i)
+#define nv_rs_nvkms_disp_attr_get(i, ...) table_access(i)
+#define nv_rs_nvkms_fliplock_set(i, ...) table_access(i)
+#define nv_rs_nvkms_cmd64_mark(i, ...) table_access(i)
+
+{code}
+
+static struct nv_rs_kms_device gpu;
+static long call(long (*fn)(struct nv_rs_modeset_file *, const struct nv_rs_kms_ioctl_params *),
+                 u32 size, const u32 req[4], bool freed) {{
+    u32 buf[16] = {{ 0 }};
+    struct nv_rs_kms_ioctl_params p = {{ (u64)(uintptr_t)buf, size }};
+    long rc;
+
+    memcpy(buf, req, 4U * sizeof(u32));
+    memset(&f, 0, sizeof(f));
+    f.slot = (struct nv_rs_kms_device_slot){{
+        .in_use = true, .table_index = 7U, .num_disps = 1U, .num_heads = 1U, .num_conns = 1U,
+        .kms_dev = &gpu, .conns = {{{{ .dpy_id = 2U, .type = NV_RS_KMS_CONN_DP }}}},
+    }};
+    freed_by_other = freed;
+    used = ~0U;
+    uses = 0U;
+    rc = fn(&f, &p);
+    assert(!nv_rs_modeset_owner_lock && !nv_rs_kms_lock && !f.lock);
+    return rc;
+}}
+
+int main(void) {{
+    static const struct {{
+        long (*fn)(struct nv_rs_modeset_file *, const struct nv_rs_kms_ioctl_params *);
+        u32 size, req[4];
+        long freed_rc;
+    }} c[] = {{
+        {{ nv_rs_modeset_set_dpy_attribute, 32U, {{ 1U, 1U, 2U, 5U }}, -EINVAL }},
+        {{ nv_rs_modeset_set_dpy_attribute, 32U, {{ 1U, 1U, 2U, 29U }}, -EPERM }}, /* DPMS */
+        {{ nv_rs_modeset_get_dpy_attribute, 24U, {{ 1U, 1U, 2U, 5U }}, -EINVAL }},
+        {{ nv_rs_modeset_set_disp_attribute, 32U, {{ 1U, 1U, 5U, 0U }}, -EINVAL }},
+        {{ nv_rs_modeset_get_disp_attribute, 24U, {{ 1U, 1U, 5U, 0U }}, -EINVAL }},
+        {{ nv_rs_modeset_set_fliplock_group, 20U, {{ 1U, 1U, 0U, 3U }}, -EINVAL }},
+        {{ nv_rs_modeset_580_cmd_64, 12U, {{ 1U, 4U, 0U, 0U }}, -EINVAL }},
+    }};
+
+    for (u32 i = 0; i < sizeof(c) / sizeof(c[0]); i++) {{
+        assert(call(c[i].fn, c[i].size, c[i].req, false) == 0 && uses == 1U && used == 7U);
+        assert(call(c[i].fn, c[i].size, c[i].req, true) == c[i].freed_rc && uses == 0U);
+    }}
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "table_index_probe"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
