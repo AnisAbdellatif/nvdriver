@@ -86,6 +86,7 @@ step qualification_cargo python3 tests/offline/test_qualification_cargo.py
 step evidence_json python3 tests/offline/test_evidence_json.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
 step ctrl_ext_commands python3 tools/check_ctrl_ext_commands.py
+step test_nvkms_idle_base_channel python3 tests/vm/test_nvkms_idle_base_channel.py
 step modules make modules
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
@@ -107,7 +108,10 @@ else
     step guest python3 tools/vm/run_guest.py
     step guest_iommu python3 tools/vm/run_guest.py --iommu
 fi
-step result_gate sh -c 'python3 tests/vm/test_result_gate.py && python3 tests/vm/test_nvkms_idle_base_channel.py'
+step result_gate python3 tests/vm/test_result_gate.py
+step run_guest_report python3 tests/vm/test_run_guest_report.py
+step git_isolation python3 tests/offline/test_git_isolation.py
+step guest_poweroff_marker python3 tests/offline/test_guest_poweroff_marker.py
 # A fresh tree needs the compat32 probe before the live control test can run.
 if [ "$SKIP_LIVE" = "1" ]; then
     skip_step live "--offline / NV_RS_SKIP_LIVE=1"
