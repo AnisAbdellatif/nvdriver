@@ -174,7 +174,7 @@ cleanup() {
   local u
   trap '' INT TERM HUP PIPE # a closed pipe (| tee) must not end the teardown either
   if ! stop_units; then
-    sleep 2
+    sleep 2 # retry once; the retained units are tried newest first again
     stop_units || {
       echo "units still running, stop them yourself:" >&2
       for u in "${UNITS[@]}"; do echo "  systemctl --user stop $u" >&2; done
