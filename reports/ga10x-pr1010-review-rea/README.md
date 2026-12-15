@@ -94,6 +94,8 @@ only as a guide to name what the binary does.
 - [S] stock prints the entries only in DEBUG builds (`NV_PRINTF(LEVEL_INFO)` under `#if defined(DEBUG)`) and otherwise
   stores them (`rcdbAddRcDiagRecFromGsp`). Fixed: the per-record and per-entry lines (up to 4 x 201 per RC event) now
   go through `nv_rs_ga10x_error_ratelimited` (`dev_err_ratelimited`); the one-line RC summary is kept.
+- The journal is decoded for the 580 firmware only (event header 0x2c bytes, same in 595.45.04). The header of
+  615.71.09 is 0x3c bytes and that of 620.85.02 is 0x40, with other fields at those offsets, so nothing is decoded there.
 
 ## Round 2, F1 and F4: L2 eviction of GPU-cached (`VOL = 0`) system memory at map and at unmap
 Tags: [A] objdump of `nv-kernel.o_binary` 580.178.04, [S] open source of the same version.
@@ -153,16 +155,19 @@ Every call in `uvm_node.rs` that reaches changed code for a managed range, on a 
   context is reasoned only: no test runs it with a stuck register.
 - A stuck FB flush costs 100 ms and a stuck invalidate 200 ms of busy-waiting under the node lock. Callers that free no
   page when it fails use `flush_for_release`: the release of a channel, a channel group, a space or a kernel channel, the
-  retry of a quarantined space, and the UVM unmaps of a channel resource, an external mapping and a semaphore pool. After a timeout the next of them waits 10 ms per
+  retry of a quarantined space, and the UVM unmaps of a channel resource and a semaphore pool. After a timeout the next of them waits 10 ms per
   register (`STUCK_RETRY_US`, the rule L2 already had) until one completes. Not a stock limit. The invalidate is written
   only after the previous one finished, so the short wait can skip it; every other caller keeps the full limits, because
-  some free their pages whatever the result.
+  some free their pages whatever the result. The unmap of a UVM external mapping keeps them too: after a failure
+  its memory stays pinned and nothing tries the unmap again.
+- A register that reads as a bus-loss or PRI-fault word does not count as idle in the FB flush and L2 waits: the wait runs
+  to its limit and fails, and the memory is kept. Stock only tests the busy bits, so this is stricter than stock.
 - The RM unmap of one mapping (`ga10x_unmap_root` and the pre-unmap of `NV_ESC_RM_UNMAP_MEMORY_DMA`) still pays the full
   limits for each call, as on master. New there is the L2 evict once GPU-cached system memory was mapped.
 - The total for a GPU that never answers is still long. Calculated upper bounds at 20 ms each, not measured: 256 channel
-  groups and 256 spaces about 10 s, 2048 channels with a Falcon context buffer about 41 s, each UVM channel resource (up
-  to 10 per channel) 20 ms, and the external mappings of one UVM file (up to 16384) about 5.5 minutes, against about 55
-  minutes on master with a stuck invalidate.
+  groups and 256 spaces about 10 s, 2048 channels with a Falcon context buffer about 41 s, and each UVM channel resource (up
+  to 10 per channel) 20 ms. Each external mapping of a UVM file costs about 300 ms while the GPU stays bound, against
+  200 ms on master: 100 mappings about 30 s, the maximum of 16384 about 82 minutes, against about 55 on master.
 
 Buffers kept after a failure (`free_or_leak`) are a known limit. At most one Falcon buffer or three GR buffers stay per
 failed release. They are in the kernel-side area, which is fixed at boot:
