@@ -26,9 +26,9 @@ try:
         for ln in f:
             m = ln.split()
             if len(m) > 3 and m[1] == "/proc" and m[2] == "proc" and any(
-                    o in ("hidepid=1", "hidepid=2", "hidepid=invisible", "hidepid=noaccess") for o in m[3].split(",")):
+                    o.startswith("hidepid=") and o[8:] not in ("0", "off") for o in m[3].split(",")):
                 if os.geteuid() != 0:
-                    sys.exit("/proc is mounted with hidepid: other users' tasks are hidden, the D-state gate cannot pass: stop")
+                    sys.exit("/proc is mounted with hidepid: other users' tasks are hidden, the D-state gate cannot pass (run as root): stop")
 except OSError as e:
     sys.exit(f"failed to read /proc/self/mounts ({e}): stop")
 for stat_path in glob.glob("/proc/[0-9]*/stat"):
