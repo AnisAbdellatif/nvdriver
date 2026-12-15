@@ -204,6 +204,30 @@ DC:
     ret;
 }
 
+.visible .entry spin_inc_u32(.param .u64 pp, .param .u32 pn, .param .u64 pcyc)
+{
+    .reg .pred %p<3>; .reg .b32 %r<8>; .reg .b64 %rd<8>;
+    ld.param.u64 %rd4, [pcyc];
+    mov.u64 %rd5, %clock64;
+SP:
+    mov.u64 %rd6, %clock64;
+    sub.u64 %rd7, %rd6, %rd5;
+    setp.lt.u64 %p2, %rd7, %rd4;
+    @%p2 bra SP;
+    mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x;
+    mad.lo.s32 %r4, %r1, %r2, %r3;
+    ld.param.u32 %r5, [pn];
+    setp.ge.u32 %p1, %r4, %r5;
+    @%p1 bra DC;
+    ld.param.u64 %rd1, [pp];
+    mul.wide.u32 %rd2, %r4, 4; add.s64 %rd3, %rd1, %rd2;
+    ld.global.u32 %r6, [%rd3];
+    add.u32 %r6, %r6, 1;
+    st.global.u32 [%rd3], %r6;
+DC:
+    ret;
+}
+
 .visible .entry bad_write(.param .u64 pbad)
 {
     .reg .b32 %r<2>; .reg .b64 %rd<2>;
@@ -720,7 +744,8 @@ def tail(cp):
     return ((cp.stdout or "") + (cp.stderr or "")).strip()[-800:]
 
 
-IPC_PRE_INCS = 512  # parent-side increments the child must observe through the imported event
+IPC_PRE_INCS = 1  # parent-side increment the child must observe through the imported event
+IPC_SPIN_CYCLES = 6_000_000_000  # keeps that kernel running (seconds) while the child starts, so only the imported-event wait orders the child
 
 
 def check_ipc(g):
@@ -739,8 +764,7 @@ def check_ipc(g):
         # producer work queued BEFORE the event is recorded and NOT synchronized here: the child's imported-event
         # wait is the only thing that orders its read after these increments. The child is spawned after the
         # record, so the event is recorded when it opens it.
-        for _ in range(IPC_PRE_INCS):
-            g.launch("inc_u32", n // 256, 256, None, d, ctypes.c_uint32(n))
+        g.launch("spin_inc_u32", n // 256, 256, None, d, ctypes.c_uint32(n), ctypes.c_uint64(IPC_SPIN_CYCLES))
         c.call("cuEventRecord", ev, None)
         cp = run_child(["ipc", "--mem-handle", bytes(mh.reserved).hex(), "--evt-handle", bytes(eh.reserved).hex()])
         if cp.returncode != 0 or "IPC_CHILD_OK" not in cp.stdout:
