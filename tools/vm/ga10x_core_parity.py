@@ -998,6 +998,7 @@ def require_same_gpu(st, cuda_busid):
     nvml_busid = st.get("busid", "")
     if not nvml_busid or bdf_key(cuda_busid) != bdf_key(nvml_busid):
         raise RuntimeError(f"CUDA device 0 is {cuda_busid!r} but NVML index 0 is {nvml_busid!r}: not the same GPU")
+    return None
 
 
 def check_nvml_power(nv, st):
@@ -1065,7 +1066,7 @@ def check_hwmon(nv, st):
     bdf = st.get("busid") or os.environ.get("GA10X_BDF", "")
     d = find_hwmon(bdf)
     if not d:
-        raise RuntimeError(f"no /sys/class/hwmon/hwmon* with name == nvdriver" + (f" bound to {bdf}" if bdf else ""))
+        raise RuntimeError("no /sys/class/hwmon/hwmon* with name == nvdriver" + (f" bound to {bdf}" if bdf else ""))
 
     def rd(f):
         try:
@@ -1502,11 +1503,7 @@ def main():
         g = Gpu()
         print(f"CUDA device: {g.name} sm_{g.sm[0]}{g.sm[1]}", flush=True)
         if nv and st.get("busid"):
-            try:
-                require_same_gpu(st, cuda_ordinal0_busid(g.cu))
-            except Exception as e:
-                r.rows.append(("cuda_nvml_same_gpu", "FAIL", False))
-                print(f"CHECK cuda_nvml_same_gpu: FAIL {e}", flush=True)
+            r.run("cuda_nvml_same_gpu", lambda: require_same_gpu(st, cuda_ordinal0_busid(g.cu)) or f"pci={st['busid']}")
         if nv and st.get("nvml_name") and st["nvml_name"] != g.name:
             r.rows.append(("cuda_nvml_name", "FAIL", False))
             print(f"CHECK cuda_nvml_name: FAIL CUDA '{g.name}' != NVML '{st['nvml_name']}'", flush=True)
