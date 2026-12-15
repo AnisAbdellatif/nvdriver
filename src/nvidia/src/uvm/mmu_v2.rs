@@ -753,9 +753,29 @@ mod tests {
             "pub(crate) fn ga10x_flush(",
             "pub(crate) fn ga10x_flush_all(",
         ] {
-            let flush = body(route, f);
-            let drain = flush.find("fb_flush()").unwrap();
-            assert!(drain < flush.find("tlb_invalidate(0)").unwrap(), "{f}");
+            assert!(
+                body(route, f).contains("flush_and_invalidate(0, true)"),
+                "{f}"
+            );
+        }
+        let mem = include_str!("../../kernel/ga10x_mem.rs");
+        for (f, drain, invalidate) in [
+            (
+                "pub fn flush_and_invalidate(",
+                "fb_flush()",
+                "tlb_invalidate_downgrade(pdb)",
+            ),
+            (
+                "pub fn flush_for_release(",
+                "fb_flush_within(true)",
+                "tlb_invalidate_downgrade_within(pdb, true)",
+            ),
+        ] {
+            let flush = body(mem, f);
+            assert!(
+                flush.find(drain).unwrap() < flush.find(invalidate).unwrap(),
+                "{f}"
+            );
         }
         // a timed out flush keeps managed backing pending (uvm_node::managed_tlb_flushed)
         let rmapi = include_str!("../../kernel/rmapi_node.rs");
