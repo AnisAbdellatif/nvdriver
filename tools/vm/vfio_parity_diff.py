@@ -607,7 +607,7 @@ def main(argv: list[str] | None = None) -> int:
         _refuse_bad_outputs(ap, [("-o", out_path)], [Path(args.stock_report), Path(args.rust_report), s_log_path, r_log_path])
         out_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            out_fd = _rvg().open_output(out_path)  # held to the end: truncated now, written by fd, never by name
+            out_fd = _rvg().open_output(out_path)  # flocked to the end; replaced only at the final write, by fd
         except ValueError as exc:
             ap.error(f"-o {exc}")
     else:
@@ -630,12 +630,12 @@ def main(argv: list[str] | None = None) -> int:
         live_inputs = [Path(x) for x in (args.romfile, args.stock_kmods_dir) if x]
         _refuse_bad_outputs(ap, [("-o", out_path), ("run report", s_rep_path), ("run log", s_log_path),
                                  ("run report", r_rep_path), ("run log", r_log_path)], live_inputs)
+        lock_fd = _rvg().lock_exclusive(f"parity-{tag}")  # one parity run per BDF list: arm paths are shared
         out_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            out_fd = _rvg().open_output(out_path)  # held to the end: truncated now, written by fd, never by name
+            out_fd = _rvg().open_output(out_path)  # flocked to the end; replaced only at the final write, by fd
         except ValueError as exc:
             ap.error(f"-o {exc}")
-        lock_fd = _rvg().lock_exclusive(f"parity-{tag}")  # one parity run per BDF list: arm paths are shared
         s_rep, s_log = run_vfio_arm(
             "stock",
             bdfs,
@@ -665,14 +665,13 @@ def main(argv: list[str] | None = None) -> int:
             log_out=r_log_path,
         )
 
-    if not args.compare_only:
-        os.close(lock_fd)
     diff_report = compare_artifacts(s_rep, s_log, r_rep, r_log)
     diff_report["bdfs"] = bdfs
     # The arms may have created files at the output path (e.g. the cached guest kernel): re-check.
     diff_report = {"_nv_rs_output": f"vfio_parity_diff {_rvg().OUTPUT_MARKER}", **diff_report}
-    with os.fdopen(out_fd, "w") as out_f:
-        out_f.write(json.dumps(diff_report, indent=2) + "\n")
+    _rvg().write_output(out_fd, json.dumps(diff_report, indent=2) + "\n")
+    if not args.compare_only:
+        os.close(lock_fd)  # released only after the verdict is on disk
     print(json.dumps(diff_report, indent=2))
     return 0 if diff_report["passed"] else 1
 

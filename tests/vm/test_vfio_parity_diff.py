@@ -455,6 +455,18 @@ class VfioParityDiffTests(unittest.TestCase):
             arm.assert_not_called()
             self.assertIn("input directory", msg)
 
+    def test_failed_live_run_keeps_the_previous_verdict(self) -> None:
+        rvg = vdiff._rvg()
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "diff.json"
+            out.write_text(json.dumps({"_nv_rs_output": rvg.OUTPUT_MARKER, "passed": True}))
+            before = out.read_text()
+            with mock.patch.object(vdiff, "run_vfio_arm", side_effect=RuntimeError("child refused")), \
+                    mock.patch.object(rvg, "lock_exclusive", return_value=os.open(os.devnull, os.O_RDONLY)):
+                with self.assertRaises(RuntimeError):
+                    vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "-o", str(out)])
+            self.assertEqual(out.read_text(), before)
+
     def test_explicit_stock_fail_in_either_arm_invalidates_result(self) -> None:
         ok = {"passed": True}
         for stock, rust in (("FAIL c bad\n", "PASS c ok\n"), ("PASS c ok\n", "FAIL c bad\n")):
