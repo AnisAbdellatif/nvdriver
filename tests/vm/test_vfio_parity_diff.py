@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,8 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/vm"))
 
-import vfio_parity_diff as vdiff  # noqa: E402
-
+import vfio_parity_diff as vdiff
 
 SAMPLE_SMI_XML = """<?xml version="1.0" ?>
 <!DOCTYPE nvidia_smi_log SYSTEM "nvsmi_device_v12.dtd">
@@ -567,7 +566,8 @@ class VfioParityDiffTests(unittest.TestCase):
         for stuck, note in ((False, ""), (True, "KILLed")):
             calls.clear()
             kw = {}
-            with mock.patch.object(vdiff.subprocess, "Popen", side_effect=lambda cmd, **k: (kw.update(k), Child(stuck))[1]):
+            child = Child(stuck)
+            with mock.patch.object(vdiff.subprocess, "Popen", side_effect=lambda cmd, _c=child, _kw=kw, **k: (_kw.update(k), _c)[1]):
                 with self.assertRaises(rvg.Interrupted) as cm:
                     vdiff.run_vfio_arm("stock", ["0000:01:00.0"], "true", **args)
             self.assertTrue(kw["start_new_session"])

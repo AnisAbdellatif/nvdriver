@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
@@ -628,9 +627,8 @@ def main(argv: list[str] | None = None) -> int:
         captured_bdfs = r_rep.get("bdfs") or s_rep.get("bdfs")
         if args.bdf and isinstance(captured_bdfs, list) and captured_bdfs and list(args.bdf) != captured_bdfs:
             ap.error(f"--bdf {list(args.bdf)} does not match the captured bdfs {captured_bdfs}")
-        if not args.bdf:
-            if isinstance(captured_bdfs, list) and captured_bdfs:
-                bdfs = [str(b) for b in captured_bdfs]
+        if not args.bdf and isinstance(captured_bdfs, list) and captured_bdfs:
+            bdfs = [str(b) for b in captured_bdfs]
         s_log_path = Path(args.stock_log or s_rep.get("log", ""))
         r_log_path = Path(args.rust_log or r_rep.get("log", ""))
         if _same_file(s_log_path, r_log_path):
