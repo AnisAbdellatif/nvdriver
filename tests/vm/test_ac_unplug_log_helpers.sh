@@ -5,10 +5,11 @@ set -u
 SRC="$(cd "$(dirname "$0")/../.." && pwd)/tools/ac_unplug_log.sh"
 T=$(mktemp -d)
 UNITS=()
-cleanup() { stop_units 2>/dev/null; rm -rf "$T"; }
+# stop_units keeps unconfirmed names, so one retry (with the real SC, even if a test replaced it) can finish the job
+cleanup() { eval "$(sed -n '/^SC() /p' "$SRC")"; stop_units 2>/dev/null || { sleep 2; stop_units 2>/dev/null; }; rm -rf "$T"; }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
-for f in B norm_bdf proc_hides_tasks unit_show load_verdict helpers_alive stop_units run_unit; do eval "$(sed -n "/^$f() {/,/^}/p" "$SRC")"; done
+for f in B norm_bdf proc_hides_tasks unit_show cgroup_empty load_verdict helpers_alive stop_units run_unit; do eval "$(sed -n "/^$f() {/,/^}/p" "$SRC")"; done
 eval "$(sed -n '/^SC() /p;/^unit_active() /p' "$SRC")"
 
 # B passes output and the exit status through, even a nonzero one
@@ -33,12 +34,23 @@ bash "$SRC" -d 5 -- true >/dev/null 2>"$T/err"; [ $? -eq 2 ] || fail "load witho
 grep -q 'needs -P' "$T/err" || fail "refusal message"
 bash "$SRC" -d 5 -P >/dev/null 2>&1; [ $? -eq 2 ] || fail "-P without a load not refused"
 
+# cgroup_empty: "?" (unread) is no proof; an empty name, a missing directory or populated 0 are
+CGROOT=$T/cg; mkdir -p "$CGROOT/g1" "$CGROOT/g2"
+printf 'populated 1\nfrozen 0\n' > "$CGROOT/g1/cgroup.events"; printf 'populated 0\nfrozen 0\n' > "$CGROOT/g2/cgroup.events"
+U_CG="?"; cgroup_empty && fail "unread ControlGroup accepted"
+U_CG=""; cgroup_empty || fail "empty ControlGroup refused"
+U_CG=/gone; cgroup_empty || fail "missing cgroup directory refused"
+U_CG=/g1; cgroup_empty && fail "populated 1 accepted"
+U_CG=/g2; cgroup_empty || fail "populated 0 refused"
+mkdir "$CGROOT/g3"; U_CG=/g3; cgroup_empty && fail "unreadable cgroup.events accepted"
+unset CGROOT
+
 # unit handling needs a user systemd: skip visibly without one
 case $(systemctl --user is-system-running 2>/dev/null) in
   running|degraded) ;;
   *) echo "SKIP: no user systemd, unit tests not run"; echo "ac_unplug_log helpers: ok (units skipped)"; exit 0;;
 esac
-OUT=$T; UNIT_PREFIX="actest-$$-$(date +%s)"; LOAD_UNIT=""
+GPU_IDX=2; OUT=$T; UNIT_PREFIX="actest-$$-$(date +%s)"; LOAD_UNIT=""
 verdict_of() { # SUFFIX [-p PROP...] -- CMD: start a load unit and return its verdict after SETTLE seconds
   local s=$1; shift
   LOAD_UNIT="$UNIT_PREFIX-$s"
@@ -55,6 +67,11 @@ grep -q 'running in its unit' "$T/fork.err" || fail "worker message"
 SETTLE=10 verdict_of ign -p RuntimeMaxSec=2 -p TimeoutStopSec=2 -- sh -c 'trap "" TERM; while :; do sleep 1; done'
 [ $? -eq 2 ] || fail "deadline did not end a TERM-ignoring load"
 verdict_of lit -- echo '${HOME}x $$'; grep -qF '${HOME}x $$' "$T/lit.log" || fail "load argv was expanded by systemd"
+# the GPU selection is explicit, whatever the caller (or the user manager) has
+CUDA_VISIBLE_DEVICES=7 verdict_of env -- sh -c 'echo "$CUDA_VISIBLE_DEVICES $CUDA_DEVICE_ORDER"'; grep -qx '2 PCI_BUS_ID' "$T/env.log" || fail "CUDA selection not explicit: $(cat "$T/env.log")"
+# a clean exited unit reports no tasks and no cgroup: accepted only through the second proof
+U_CG="?"; verdict_of cg -- true; [ $? -eq 0 ] || fail "clean exit refused"
+unit_show "$LOAD_UNIT"; [ "$U_TASKS" = "[not set]" ] && [ -z "$U_CG" ] || echo "note: this systemd reports tasks '$U_TASKS' cgroup '$U_CG'"
 LOAD_UNIT="$UNIT_PREFIX-nonexistent"; load_verdict 2>/dev/null; [ $? -eq 2 ] || fail "unreadable state accepted"
 # helpers_alive: a helper that exited is noticed, a running one is not a failure
 stop_units || fail "stop_units after the load cases"
@@ -69,7 +86,53 @@ run_unit h3 "$T/h3.log" -- sleep 30 || fail "start h3"
 SC() { return 1; }
 stop_units 2>/dev/null && fail "unconfirmed stop treated as stopped"
 eval "$(sed -n '/^SC() /p' "$SRC")"
-UNITS=("$UNIT_PREFIX-h3.service"); stop_units || fail "cleanup of h3"
+[ "${#UNITS[@]}" -eq 1 ] || fail "unconfirmed unit forgotten (${#UNITS[@]} left)"
+stop_units || fail "retry of the retained unit"
 [ "$(systemctl --user list-units --all --plain --no-legend "$UNIT_PREFIX-*" | wc -l)" = 0 ] || {
   systemctl --user list-units --all --plain --no-legend "$UNIT_PREFIX-*" >&2; fail "units left after stop_units"; }
+
+# end-to-end with stub binaries in a private PATH (no GPU, no real nvidia-smi): success, failure, INT and TERM
+STUB=$T/stub; mkdir -p "$STUB" "$T/ps/ACAD" "$T/ps/BAT1" "$T/out"
+printf 1 > "$T/ps/ACAD/online"; printf Discharging > "$T/ps/BAT1/status"; printf 15000000 > "$T/ps/BAT1/power_now"
+cat > "$STUB/nvidia-smi" <<'S'
+#!/bin/sh
+case "$*" in
+  *pci.bus_id*) echo 00000000:01:00.0;;
+  *--query-gpu=*) echo "2026/12/15 10:00:00.000, 20.0, 80.0, 90.0, 300, 400, P8, 40, 0, 0x0";;
+  *) echo "stub nvidia-smi report";;
+esac
+S
+printf '#!/bin/sh\necho "nvidia 1 0"\n' > "$STUB/lsmod"
+for t in acpi_listen udevadm journalctl; do printf '#!/bin/sh\nexec sleep 600\n' > "$STUB/$t"; done
+chmod +x "$STUB"/*
+base_of() { basename "$(ls -d "$T"/out/*/ | tail -1)"; }
+units_left() { systemctl --user list-units --all --plain --no-legend "acul-$(echo "$1" | tr -c 'A-Za-z0-9\n' '-')*" | wc -l; }
+e2e() { # EXTRA_SH_FOR_LOAD ; runs the script with stubs, SIGNAL after N seconds if SIG is set
+  rm -rf "$T/out"/*; : > "$T/e2e.out"
+  python3 - "$SRC" "$T" "$STUB" "$1" "${SIG:-}" "${SIG_AFTER:-3}" <<'PY'
+import os, signal, subprocess, sys, time
+src, t, stub, load, sig, after = sys.argv[1:7]
+env = dict(os.environ, PATH=f"{stub}:{os.environ['PATH']}", AC_UNPLUG_PS=f"{t}/ps", AC_UNPLUG_OUT=f"{t}/out")
+env.pop("CUDA_VISIBLE_DEVICES", None)
+p = subprocess.Popen(["bash", src, "-d", "6", "-i", "0.5", "-P", "--", "sh", "-c", load], env=env,
+                     stdout=open(f"{t}/e2e.out", "w"), stderr=subprocess.STDOUT, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+if sig:
+    time.sleep(float(after)); p.send_signal(getattr(signal, "SIG" + sig))
+sys.exit(p.wait(timeout=90))
+PY
+}
+e2e 'echo pci_bus_id=0000:01:00.0; sleep 2'; rc=$?
+[ $rc -eq 0 ] && grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "stub run did not finish cleanly (rc=$rc)"; }
+D=$(ls -d "$T"/out/*/ | tail -1); [ "$(wc -l < "$D/samples.csv")" -ge 3 ] || fail "no samples recorded"
+grep -q 'identity verified' "$D/before.txt" || fail "identity not recorded"
+[ "$(units_left "$(base_of)")" = 0 ] || fail "units left after a normal run"
+e2e 'echo pci_bus_id=0000:01:00.0; exit 3'; rc=$?
+[ $rc -eq 1 ] && ! grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "failed load gave rc=$rc or printed done"; }
+[ "$(units_left "$(base_of)")" = 0 ] || fail "units left after a failed load"
+for sg in INT:130 TERM:143; do
+  SIG=${sg%%:*} SIG_AFTER=3 e2e 'echo pci_bus_id=0000:01:00.0; sleep 30'; rc=$?
+  [ $rc -eq "${sg##*:}" ] || { cat "$T/e2e.out" >&2; fail "SIG${sg%%:*} gave rc=$rc, want ${sg##*:}"; }
+  grep -q '^done:' "$T/e2e.out" && fail "done printed after SIG${sg%%:*}"
+  [ "$(units_left "$(base_of)")" = 0 ] || fail "units left after SIG${sg%%:*}"
+done
 echo "ac_unplug_log helpers: ok"

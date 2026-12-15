@@ -53,14 +53,15 @@ health_gate || exit 1
 command -v nvidia-smi >/dev/null || { echo "no nvidia-smi"; exit 1; }
 lsmod | grep -q '^nvidia ' || { echo "stock nvidia not loaded; this logs the stock baseline only"; exit 1; }
 
-PS=/sys/class/power_supply
+PS=${AC_UNPLUG_PS:-/sys/class/power_supply} # override: host tests with fake supplies
 AC=$(ls -d $PS/A* 2>/dev/null | head -1); BAT=$(ls -d $PS/BAT* 2>/dev/null | head -1)
 [ -n "$AC" ] && [ -n "$BAT" ] || { echo "no AC/battery supply found"; exit 1; }
 [ "$(cat "$AC/online")" = 1 ] || { echo "start on AC"; exit 1; }
 
 # unique per run: two runs in the same second must not share (and truncate) a directory
-mkdir -p reports/ac-unplug-stock || exit 1
-OUT=$(mktemp -d "reports/ac-unplug-stock/$(date +%Y%m%d-%H%M%S).XXXXXX") || { echo "cannot create output dir"; exit 1; }
+OUTROOT=${AC_UNPLUG_OUT:-reports/ac-unplug-stock} # override: host tests
+mkdir -p "$OUTROOT" || exit 1
+OUT=$(mktemp -d "$OUTROOT/$(date +%Y%m%d-%H%M%S).XXXXXX") || { echo "cannot create output dir"; exit 1; }
 # -k: escalate to KILL, a TERM-ignoring nvidia-smi must not stall the failure handlers
 # bounded wait too: a child stuck in D state survives KILL and timeout would wait for it forever
 B() {
@@ -112,7 +113,9 @@ run_unit() {
   local props=() env=()
   while [ "${1:-}" = -p ]; do props+=(-p "$2"); shift 2; done
   [ "${1:-}" = -- ] && shift
-  local v; for v in PATH LD_LIBRARY_PATH CUDA_DEVICE_ORDER CUDA_VISIBLE_DEVICES; do [ -z "${!v+x}" ] || env+=("--setenv=$v=${!v}"); done
+  local v; for v in PATH LD_LIBRARY_PATH; do [ -z "${!v+x}" ] || env+=("--setenv=$v=${!v}"); done
+  # the effective GPU selection is always passed explicitly: the user manager may carry its own CUDA_VISIBLE_DEVICES
+  env+=(--setenv=CUDA_DEVICE_ORDER=PCI_BUS_ID "--setenv=CUDA_VISIBLE_DEVICES=$GPU_IDX")
   timeout -k 2 15 systemd-run --user --quiet --unit="$n" -p TimeoutStopSec=5 -p TasksAccounting=yes -p "LimitNOFILE=$(ulimit -Sn):$(ulimit -Hn)" --expand-environment=no \
     -p "StandardOutput=append:$log" -p "StandardError=append:$log" \
     --working-directory="$PWD" "${env[@]}" "${props[@]}" -- "$@"
@@ -120,12 +123,20 @@ run_unit() {
 # one `show` read; sets U_LOAD ("loaded"), U_ACTIVE, U_SUB, U_RESULT, U_STATUS, U_TASKS; fails when unreadable
 unit_show() {
   local out k v
-  U_LOAD="" U_ACTIVE="" U_SUB="" U_RESULT="" U_STATUS="" U_TASKS=""
-  out=$(SC show -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p TasksCurrent "$1" 2>/dev/null) || return 1
+  U_LOAD="" U_ACTIVE="" U_SUB="" U_RESULT="" U_STATUS="" U_TASKS="" U_CG="?"
+  out=$(SC show -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p TasksCurrent -p ControlGroup "$1" 2>/dev/null) || return 1
   while IFS="=" read -r k v; do
-    case $k in LoadState) U_LOAD=$v;; ActiveState) U_ACTIVE=$v;; SubState) U_SUB=$v;; Result) U_RESULT=$v;; ExecMainStatus) U_STATUS=$v;; TasksCurrent) U_TASKS=$v;; esac
+    case $k in LoadState) U_LOAD=$v;; ActiveState) U_ACTIVE=$v;; SubState) U_SUB=$v;; Result) U_RESULT=$v;; ExecMainStatus) U_STATUS=$v;; TasksCurrent) U_TASKS=$v;; ControlGroup) U_CG=$v;; esac
   done <<<"$out"
   [ "$U_LOAD" = loaded ] && [ -n "$U_ACTIVE" ] && [ -n "$U_STATUS" ]
+}
+# true when the unit's cgroup holds no process: systemd dropped it (empty ControlGroup, what it reports for a unit
+# whose processes are all gone), the directory is gone, or cgroup.events says populated 0; "?" (unread) is no proof
+cgroup_empty() {
+  [ "$U_CG" != "?" ] || return 1
+  [ -n "$U_CG" ] || return 0
+  [ -d "${CGROOT:-/sys/fs/cgroup}$U_CG" ] || return 0
+  grep -qx 'populated 0' "${CGROOT:-/sys/fs/cgroup}$U_CG/cgroup.events" 2>/dev/null
 }
 # load verdict: 0 finished by itself with status 0 and nothing left in its cgroup, 1 still running,
 # 2 failed (nonzero status, timeout, workers left behind) or unreadable
@@ -135,7 +146,8 @@ load_verdict() {
     active/running|activating/*) return 1;;
     active/exited)
       [ "$U_RESULT" = success ] && [ "$U_STATUS" = 0 ] || { echo "load ended with result $U_RESULT status $U_STATUS" >&2; return 2; }
-      case $U_TASKS in 0|"[not set]") return 0;; *) echo "load left $U_TASKS process(es) running in its unit: result unknown" >&2; return 2;; esac;;
+      # "[not set]" is what systemd reports for an exited unit with no cgroup: it needs the second proof
+      case $U_TASKS in 0) return 0;; "[not set]") cgroup_empty && return 0; echo "cannot prove the load's cgroup is empty: result unknown" >&2; return 2;; *) echo "load left $U_TASKS process(es) running in its unit: result unknown" >&2; return 2;; esac;;
     *) echo "load unit is $U_ACTIVE/$U_SUB result $U_RESULT status $U_STATUS (see $OUT/load.log)" >&2; return 2;;
   esac
 }
@@ -144,20 +156,30 @@ helpers_alive() { local u; for u in "${UNITS[@]}"; do [ "$u" = "$LOAD_UNIT.servi
 # stop every registered unit (stopping one that never started is harmless), then clear failed state;
 # 1 when a unit is still active afterwards
 stop_units() {
-  local u bad=0 i st
+  local u i st keep=()
   for ((i = ${#UNITS[@]} - 1; i >= 0; i--)); do # newest first: the load before the helpers that log it
     u=${UNITS[i]}
     SC stop "$u" >/dev/null 2>&1
     st=$(SC is-active "$u" 2>/dev/null) # only a definite inactive/failed counts as stopped (a hung systemctl does not)
-    case $st in inactive|failed) ;; *) echo "unit $u is not confirmed stopped (state '${st:-unknown}')" >&2; bad=1;; esac
-    SC reset-failed "$u" >/dev/null 2>&1
+    case $st in
+      inactive|failed) SC reset-failed "$u" >/dev/null 2>&1;;
+      *) echo "unit $u is not confirmed stopped (state '${st:-unknown}')" >&2; keep+=("$u");;
+    esac
   done
-  UNITS=()
-  return $bad
+  UNITS=("${keep[@]}") # only confirmed units leave the list, so EXIT cleanup can retry the others
+  [ ${#UNITS[@]} -eq 0 ]
 }
 cleanup() {
+  local u
   trap '' INT TERM HUP
-  stop_units || { sync "$OUT"/* 2>/dev/null; exit 1; } # an unstoppable unit must not end in a success status
+  if ! stop_units; then
+    sleep 2
+    stop_units || {
+      echo "units still running, stop them yourself:" >&2
+      for u in "${UNITS[@]}"; do echo "  systemctl --user stop $u" >&2; done
+      sync "$OUT"/* 2>/dev/null; exit 1
+    }
+  fi
   sync "$OUT"/* 2>/dev/null # best effort: the helpers are stopped, keep what they logged
 }
 trap cleanup EXIT

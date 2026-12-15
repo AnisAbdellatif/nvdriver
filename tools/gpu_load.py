@@ -9,7 +9,8 @@ except (IndexError, ValueError):
 if not math.isfinite(DURATION) or DURATION <= 0:  # nan/inf/zero/negative would run no load or never stop
     sys.exit("SECONDS must be a finite number > 0")
 # hard deadline outside the CUDA calls: a hung cuInit/cuCtxSynchronize cannot be stopped by the loop check below,
-# the default SIGALRM action ends the process regardless
+# the default SIGALRM action ends a process that is running or in an interruptible wait; a task stuck in an
+# uninterruptible (D state) kernel wait cannot be ended by any signal, so this is a deadline, not a guarantee
 signal.alarm(math.ceil(DURATION) + 30)
 
 # Health gate from AGENTS.md section 2: never open /dev/nvidia* on a sick driver.
