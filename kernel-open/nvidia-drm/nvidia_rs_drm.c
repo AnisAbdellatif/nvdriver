@@ -421,6 +421,7 @@ struct nv_rs_drm_connector {
 	struct drm_connector base;
 	struct drm_encoder encoder;
 	struct nv_rs_kms_connector_info info;
+	atomic64_t hpd_gen; /* hotplug interrupts seen, whether or not a reprobe found a change */
 };
 
 struct nv_rs_drm_device {
@@ -3651,6 +3652,28 @@ static bool nv_rs_head_is_off(int disable_rc)
 	return disable_rc == 0 || disable_rc == -EINPROGRESS;
 }
 
+/* Changes with every hotplug interrupt, status change and EDID change of this display. Both
+ * counters only grow, so their sum repeats only if neither moved. */
+static u64 nv_rs_drm_sink_epoch(struct nv_rs_drm_device *nv_dev, u32 dpy_id)
+{
+	u32 i;
+
+	for (i = 0; i < nv_dev->num_connectors; i++)
+		if (nv_dev->connectors[i].info.dpy_id == dpy_id)
+			return READ_ONCE(nv_dev->connectors[i].base.epoch_counter) +
+			       (u64)atomic64_read(&nv_dev->connectors[i].hpd_gen);
+	return 0;
+}
+
+/* Reads the sink epoch again for every attempt: the sink can change during the forced disable
+ * or while the flip was deferred. */
+static int nv_rs_drm_light_head(struct nv_rs_drm_device *nv_dev,
+				struct nv_rs_kms_head_commit *commit)
+{
+	commit->sink_epoch = nv_rs_drm_sink_epoch(nv_dev, commit->dpy_id);
+	return nv_kms.commit_head(nv_dev->kms_dev, commit);
+}
+
 /* Allocation and mode validation come before the forced disable, so failing them leaves the head
  * on. A disable that times out after queuing the detach, and link training when the head is lit
  * again, cannot be tested first and can leave it dark; KMS then lets the configuration it last
@@ -3667,10 +3690,6 @@ static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(nv_crtc->base.dev);
 	unsigned int i, held = 0, added;
 
-	/* Read before any validation, so a sink change during one is seen by the next. */
-	for (i = 0; i < nv_dev->num_connectors; i++)
-		if (nv_dev->connectors[i].info.dpy_id == next->dpy_id)
-			next->sink_epoch = READ_ONCE(nv_dev->connectors[i].base.epoch_counter);
 	for (i = 0; i < NV_RS_INFLIGHT_RESERVE; i++) {
 		spare[i] = kzalloc(sizeof(*spare[i]), GFP_KERNEL);
 		if (!spare[i])
@@ -3690,6 +3709,7 @@ static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
 
 		/* Relighting the head is a full modeset: refuse here what that would refuse, while
 		 * the head is still on. The confirmed disable leaves both channels drained. */
+		next->sink_epoch = nv_rs_drm_sink_epoch(nv_dev, next->dpy_id);
 		rc = nv_kms.validate_commit(nv_dev->kms_dev, next);
 		memset(&off, 0, sizeof(off));
 		off.head = nv_crtc->head;
@@ -3761,7 +3781,7 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 					   nv_crtc->pending_cursor_fb, spare);
 	reserved = rc == 0;
 	if (reserved)
-		rc = nv_kms.commit_head(nv_dev->kms_dev, &nv_crtc->pending_commit);
+		rc = nv_rs_drm_light_head(nv_dev, &nv_crtc->pending_commit);
 	if (rc == 0) {
 		nv_rs_inflight_unreserve(spare);
 		ev = nv_crtc->pending_event;
@@ -3973,7 +3993,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			mutex_unlock(&nv_crtc->pending_lock);
 			reserved = rc == 0;
 			for (tries = 0; reserved && tries < 3; tries++) {
-				rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+				rc = nv_rs_drm_light_head(nv_dev, &commit);
 				if (rc != -EBUSY)
 					break;
 				usleep_range(1000, 2000);
@@ -4945,12 +4965,17 @@ static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 static void nv_rs_drm_cb_hotplug(u32 gpu_id, u32 dpy_mask)
 {
 	struct nv_rs_drm_device *nv_dev;
+	u32 i;
 
-	(void)dpy_mask;
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev)
-			drm_kms_helper_hotplug_event(nv_dev->dev);
+		if (nv_dev->gpu_id != gpu_id || !modeset || !nv_dev->dev)
+			continue;
+		/* Before the event, whose reprobe can be slow or find nothing changed. */
+		for (i = 0; i < nv_dev->num_connectors; i++)
+			if (dpy_mask == 0U || (nv_dev->connectors[i].info.dpy_id & dpy_mask))
+				atomic64_inc(&nv_dev->connectors[i].hpd_gen);
+		drm_kms_helper_hotplug_event(nv_dev->dev);
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
 }

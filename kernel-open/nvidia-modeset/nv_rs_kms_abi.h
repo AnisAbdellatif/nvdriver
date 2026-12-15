@@ -194,7 +194,7 @@ struct nv_rs_kms_head_commit {
 	u8  enable;
 	u8  tearing;
 	u8  pad[2];
-	u64 sink_epoch;       /* changes whenever this display's status or EDID does */
+	u64 sink_epoch;       /* changes with every hotplug, status or EDID change of this display */
 	struct nv_rs_kms_mode_timings mode;
 	struct nv_rs_kms_memory *primary_mem;
 	u64 primary_dma_addr; /* Fallback DMA address for foreign DMA-BUF FBs */
