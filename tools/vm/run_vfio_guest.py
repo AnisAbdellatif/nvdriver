@@ -20,6 +20,7 @@ import fcntl
 import hashlib
 import json
 import lzma
+import math
 import os
 import re
 import select
@@ -995,6 +996,7 @@ def build_initramfs(
     mount_block: str = "",
     stage_virtio: bool = False,
     stock_kmods_dir: Optional[Path] = None,
+    repo_rw: bool = False,
 ) -> None:
     fs = out_dir / "root"
     if fs.exists():
@@ -1042,8 +1044,18 @@ def build_initramfs(
 
     if not VMLINUZ.exists():
         VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
-        sh(f"sudo -n cat /boot/vmlinuz-{kver} > {VMLINUZ}")
+        # Same-directory temp file + rename: never write through a pre-placed link at VMLINUZ.
+        fd_, tmp_ = tempfile.mkstemp(dir=VMLINUZ.parent, prefix=".vmlinuz.")
+        try:
+            with os.fdopen(fd_, "wb") as tmp_f:
+                subprocess.run(["sudo", "-n", "cat", f"/boot/vmlinuz-{kver}"], stdout=tmp_f, check=True)
+            os.chmod(tmp_, 0o644)
+            os.replace(tmp_, VMLINUZ)
+        finally:
+            if os.path.exists(tmp_):
+                os.unlink(tmp_)
 
+    repo_mount_opts = "" if repo_rw else "ro,"
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
     staged_stock = False
     if driver == "stock" and stock_kmods_dir is not None:
@@ -1154,7 +1166,7 @@ echo "NV_RS_VFIO_BOOT_OK"
 
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
 {mount_block}
-mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
+mount -t 9p -o trans=virtio,version=9p2000.L,{repo_mount_opts}msize=1048576 repo /repo
 export PATH="/bin:/usr/bin:/usr/sbin"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
 
@@ -1334,6 +1346,7 @@ def build_qemu_cmd(
     pcie_switch: bool = True,
     acpi_ssdt: Optional[Path] = None,
     companions: Optional[Dict[str, List[str]]] = None,
+    repo_rw: bool = False,
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable."""
     qemu_cmd = [
@@ -1384,7 +1397,8 @@ def build_qemu_cmd(
             ]
             qemu_cmd += vfio_slot_device_args(bdf, comps, rp_id, rombar_off=rombar_off, romfile=romfile)
     qemu_cmd += [
-        "-virtfs", f"local,path={root},mount_tag=repo,security_model=none",
+        # Read-only on the QEMU side AND in the guest mount: the guest alone could remount rw.
+        "-virtfs", f"local,path={root},mount_tag=repo,security_model=none" + ("" if repo_rw else ",readonly=on"),
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
         *extra_args,
         "-kernel", str(vmlinuz),
@@ -1404,6 +1418,8 @@ def run_qemu_streaming(
     """Run QEMU and stream stdout+stderr directly to `log_out` with fsync so guest dmesg
     survives a mid-VM host panic or power loss. `digest` (a hashlib object) receives exactly the
     bytes written to the log, so a report can bind the log content it was derived from."""
+    if not (math.isfinite(timeout) and timeout > 0):
+        raise ValueError(f"timeout must be a positive finite number, got {timeout!r}")
     log_out.parent.mkdir(parents=True, exist_ok=True)
     chunks: List[bytes] = []
     timed_out = False
@@ -1774,6 +1790,12 @@ def main() -> int:
         help="Host PCI BDF to pass through (may be repeated; default: 0000:b3:00.0)",
     )
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
+    ap.add_argument(
+        "--repo-rw",
+        action="store_true",
+        help="export the checkout read-write to the guest (default: read-only; the guest then cannot "
+        "alter the runner, workloads or evidence). Needed only for a --cmd that writes under /repo",
+    )
     ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
     ap.add_argument(
         "--home-mount",
@@ -1824,6 +1846,8 @@ def main() -> int:
         help="Command to execute inside the guest VM ($GPU_BDF is the first GPU BDF, $GPU_BDFS is comma-separated)",
     )
     args = ap.parse_args()
+    if args.timeout <= 0:
+        ap.error("--timeout must be a positive number of seconds")
     if args.stock_kmods_dir and args.driver != "stock":
         ap.error("--stock-kmods-dir requires --driver stock")
     if args.self_check:
@@ -1901,6 +1925,7 @@ def main() -> int:
         mount_block,
         bool(args.extra_blk),
         stock_kmods_dir=stock_kmods_dir,
+        repo_rw=args.repo_rw,
     )
 
     acpi_ssdt: Optional[Path] = None
@@ -1921,6 +1946,7 @@ def main() -> int:
         pcie_switch=use_pcie_switch(bdfs),
         acpi_ssdt=acpi_ssdt,
         companions=companions,
+        repo_rw=args.repo_rw,
     )
 
     # The build above may have created files at the output paths (kernel, initramfs, SSDT): re-check.
@@ -1938,7 +1964,7 @@ def main() -> int:
     ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
     t0 = time.monotonic()
     log_digest = hashlib.sha256()
-    out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout), digest=log_digest, log_fd=log_fd)
+    out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, args.timeout, digest=log_digest, log_fd=log_fd)
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
     run_rc = None
     for line in out.splitlines():
@@ -1983,6 +2009,7 @@ def main() -> int:
             "home_mount": args.home_mount,
             "extra_blk": list(args.extra_blk),
             "ram_mb": ram_mb,
+            "repo_rw": bool(args.repo_rw),
             "cpu": os.environ.get("NV_RS_VM_CPU"),
         },
     }

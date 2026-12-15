@@ -600,6 +600,19 @@ class BuildQemuCmdTests(unittest.TestCase):
         self.assertEqual(cpu, vfio.DEFAULT_GUEST_CPU)
         self.assertIn("host-phys-bits-limit=39", cpu)
 
+    def test_repo_export_is_read_only_by_default(self) -> None:
+        def repo_arg(cmd):
+            (a,) = [x for x in cmd if x.startswith("local,") and "mount_tag=repo," in x + ","]
+            return a
+        self.assertIn(",readonly=on", repo_arg(self._cmd(["0000:01:00.0"])))
+        self.assertNotIn("readonly", repo_arg(self._cmd(["0000:01:00.0"], repo_rw=True)))
+
+    def test_guest_mounts_repo_read_only_unless_opted_out(self) -> None:
+        import inspect
+        src = inspect.getsource(vfio.build_initramfs)
+        self.assertIn("repo_mount_opts = \"\" if repo_rw else \"ro,\"", src)
+        self.assertIn("{repo_mount_opts}msize=1048576 repo /repo", src)
+
     def test_explicit_cpu_wins(self) -> None:
         cmd = self._cmd(["0000:01:00.0"], cpu="host,host-phys-bits=on")
         self.assertEqual(cmd[cmd.index("-cpu") + 1], "host,host-phys-bits=on")
@@ -841,6 +854,12 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
                 got = vfio.alias_refusal([("--log-out", target), ("--report-out", rep)], inputs)
                 self.assertEqual(got is not None, bad, (target, got))
             self.assertIn("same file", vfio.alias_refusal([("a", rep), ("b", rep)], []))
+
+    def test_streaming_timeout_must_be_finite_and_positive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            for bad in (float("nan"), float("inf"), 0, -1):
+                with self.assertRaises(ValueError):
+                    vfio.run_qemu_streaming([sys.executable, "-c", "pass"], Path(td) / "t.log", bad)
 
     def test_streaming_log_refuses_swapped_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as td:
