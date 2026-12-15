@@ -6395,7 +6395,9 @@ impl<A: RmAlloc> Table<A> {
             self.drop_mappings(client, handle, |mapping| {
                 release_video_mapping(os, gpu, mapping);
             });
-            let _ = self.remove(client, handle);
+            if self.remove(client, handle).is_some() && !self.has_backing_ref(gpu, obj.backing) {
+                self.release_video_scatter(obj.backing);
+            }
         }
     }
     /// Returns `true` if any remaining live memory handle or FD export slot still references
@@ -7377,6 +7379,37 @@ mod tests {
                 pte_kind: 0,
             }
         ));
+    }
+
+    /// A KMS scanout buffer outlives its removed GPU: the replacement must not see its frames as taken.
+    #[test]
+    fn remove_client_gpu_frees_the_frames_of_the_removed_gpu_only() {
+        const KMS: u32 = crate::rmapi::server::INTERNAL_CLIENT_MODESET_VRAM;
+        let object = |client, gpu, handle: u32| Object {
+            client,
+            handle,
+            gpu,
+            size: PAGE_4K,
+            backing: Backing::Video {
+                offset: u64::from(handle) << 20,
+                bytes: PAGE_4K,
+                page: PAGE_4K,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let mut table: Table = Table::new();
+        for (client, gpu, handle) in [(KMS, 2, 1), (KMS, 2, 2), (KMS, 3, 3), (7, 3, 4)] {
+            table.insert(object(client, gpu, handle)).unwrap();
+        }
+        table.remove_client_gpu(&mut NoOs, KMS, 2);
+        assert!(table.video_extent(2, 0).is_none());
+        assert!(table.video_extent(3, 1).is_some() && table.video_extent(3, 2).is_none());
+        table.remove_client_gpu(&mut NoOs, KMS, 3);
+        assert!(table.find(7, 4).is_some() && table.video_extent(3, 1).is_none());
     }
 
     #[test]

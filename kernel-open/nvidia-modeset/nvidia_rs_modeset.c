@@ -56,7 +56,7 @@ extern u32 nv_rs_modeset_enumerate_gpus(void *gpu_info);
 extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_open_refused_log(u32 gpu_id, u32 opens);
-extern bool nv_rs_rmapi_kernel_gpu_attached(u32 gpu_id);
+extern bool nv_rs_rmapi_kernel_gpu_starts(u32 gpu_id);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
@@ -1273,6 +1273,31 @@ static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 
 static void kms_revoke_bar1(u32 gpu_id, bool include_static);
 
+/* Drops the register mappings and every "hardware is set up" flag, so that no later ioctl, commit or
+ * close reaches registers that may be someone else's.  Every register user takes nv_rs_kms_lock,
+ * which the caller holds, and checks disp_bar0. */
+static void kms_drop_register_access(struct nv_rs_kms_device *dev)
+{
+	u32 i;
+
+	if (dev->disp_bar0)
+		iounmap(dev->disp_bar0);
+	if (dev->disp_fe)
+		iounmap(dev->disp_fe);
+	dev->disp_bar0 = NULL;
+	dev->disp_fe = NULL;
+	dev->rm_disp_ready = false;
+	dev->hw_channels_ready = false;
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+		dev->heads[i].hw_dsc_enabled = false;
+		dev->heads[i].hw_detach_pending = false;
+	}
+	dev->dsc_teardown_sink_mask = 0U;
+	dev->dsc_teardown_fec_mask = 0U;
+	dev->dsc_teardown_fec_ready_mask = 0U;
+	dev->dsc_pending_power_off_mask = 0U;
+}
+
 /* A GPU bound later at the same address must not get a device of the removed one: that device has
  * the old RM client and no open or power reference on the new GPU.  The open lock waits out an open
  * that has not published its device yet. */
@@ -1285,7 +1310,12 @@ static void kms_mark_gpu_gone(u32 gpu_id, bool left)
 	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
 		if (dev->gpu_id == gpu_id) {
 			dev->gpu_gone = true;
-			dev->gpu_left = left;
+			/* Never back to false: a replacement can be removed as well
+			 * while this device is still open. */
+			if (left && !dev->gpu_left) {
+				dev->gpu_left = true;
+				kms_drop_register_access(dev);
+			}
 		}
 	}
 	mutex_unlock(&nv_rs_kms_lock);
@@ -2376,11 +2406,12 @@ static int kms_open_device_as(u32 gpu_id, bool unbound, struct nv_rs_kms_device 
 			 * still counts as one with a display. */
 			rc = nv_rs_modeset_query_gpu_caps(gpu_id, &dev->caps);
 			/* A GPU whose probe has not attached its owner yet (the DRM probe
-			 * callback of a hot bind) did not start, so a missing session is no
-			 * failure there: refusing would cost it its only DRM probe. */
+			 * callback of a hot bind), or that runs with runtime_engines=0, did
+			 * not start, so a missing session is no failure there: refusing
+			 * would cost it its only DRM probe. */
 			if (rc == 0 && !kms_init_rm_display_session(dev) &&
 			    dev->caps.display_present &&
-			    nv_rs_rmapi_kernel_gpu_attached(gpu_id))
+			    nv_rs_rmapi_kernel_gpu_starts(gpu_id))
 				rc = -EIO;
 			if (rc != 0) {
 				pr_warn("nvidia_rs_modeset: no display session for gpu_id=%u (%d)\n",
@@ -2716,25 +2747,9 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 
-	if (dev->gpu_left) {
-		/* Removal stopped this GPU.  Its registers and gpu_id may be someone else's now. */
-		if (dev->disp_bar0)
-			iounmap(dev->disp_bar0);
-		if (dev->disp_fe)
-			iounmap(dev->disp_fe);
-		dev->disp_bar0 = NULL;
-		dev->disp_fe = NULL;
-		dev->rm_disp_ready = false;
-		dev->hw_channels_ready = false;
-		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-			dev->heads[i].hw_dsc_enabled = false;
-			dev->heads[i].hw_detach_pending = false;
-		}
-		dev->dsc_teardown_sink_mask = 0U;
-		dev->dsc_teardown_fec_mask = 0U;
-		dev->dsc_teardown_fec_ready_mask = 0U;
-		dev->dsc_pending_power_off_mask = 0U;
-	}
+	/* Again: a retiring session may have handed this device its sink cleanups since. */
+	if (dev->gpu_left)
+		kms_drop_register_access(dev);
 
 	/* Quiesce the display engine before the DMA-backed push buffers are
 	 * freed.  A ring left with in-flight methods keeps the display PBDMA
@@ -6998,6 +7013,10 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 
 	hs = &dev->heads[commit->head];
 	mutex_lock(&nv_rs_kms_lock);
+	if (dev->gpu_left) {
+		mutex_unlock(&nv_rs_kms_lock);
+		return -ENODEV;
+	}
 	if (dev->h_client != 0U)
 		kms_dp_adopt_retained_cleanups_locked(dev);
 	ret = kms_hw_commit_head(dev, commit);
@@ -9047,7 +9066,7 @@ static long nv_rs_modeset_move_cursor(struct nv_rs_modeset_file *f,
 		return -EOPNOTSUPP;
 	}
 	mutex_lock(&nv_rs_kms_lock);
-	if (!kms_dev->gpu_left && kms_dev->disp_bar0 && kms_dev->cursor_ready[req.head] &&
+	if (kms_dev->disp_bar0 && kms_dev->cursor_ready[req.head] &&
 	    kms_dev->caps.cursor_channel_class != 0) {
 		void __iomem *cur_ctrl = kms_dev->disp_bar0 + 0x58000U +
 					 req.head * NV_UDISP_CHANNEL_STRIDE;

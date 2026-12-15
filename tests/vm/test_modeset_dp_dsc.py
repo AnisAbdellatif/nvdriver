@@ -2565,6 +2565,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {retain_masks_fn}
 {retain_fn}
 {close_dependencies(source)}
+{extract_function(source, "static void kms_drop_register_access(")}
 {close_fn}
 
 static struct nv_rs_kms_device *make_dev(u32 *bar0, u32 *pb) {{
@@ -3195,7 +3196,7 @@ static int mock_caps_rc, caps_queries;
 static int mock_gpu_open_rc, gpu_opens, gpu_open_calls;
 static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{ (void)g; caps_queries++; if (mock_caps_rc) return mock_caps_rc; memset(c, 0, sizeof(*c)); c->max_heads = 2; c->display_present = mock_display_present && !(mock_fuse_read_by_open && gpu_open_calls); c->bar0_phys = 0x1000; c->bar0_size = 0x1000000; return 0; }}
 static bool mock_attached = true;
-static bool nv_rs_rmapi_kernel_gpu_attached(u32 g) {{ (void)g; return mock_attached; }}
+static bool nv_rs_rmapi_kernel_gpu_starts(u32 g) {{ (void)g; return mock_attached; }}
 static u32 refused_gpu, refused_opens;
 static void nv_rs_modeset_open_refused_log(u32 g, u32 n) {{ refused_gpu = g; refused_opens = n; }}
 static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; gpu_open_calls++; gpu_opens += mock_gpu_open_rc == 0; return mock_gpu_open_rc; }}
@@ -3302,6 +3303,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 #define nv_rs_modeset_dma_reclaim(gpu) ((void)(gpu))
 {extract_function(source, "static bool kms_release_stopped_retained_sessions(")}
 {extract_function(source, "static void kms_map_disp_bar0(")}
+{extract_function(source, "static void kms_drop_register_access(")}
 {extract_function(source, "static void kms_mark_gpu_gone(")}
 {open_fn}
 {close_fn}
@@ -3456,10 +3458,9 @@ int main(void) {{
     assert(kms_open_device(0x40U, &next_dev) == -EBUSY && next_dev == NULL && gone_dev->refcount == 2U);
     assert(refused_gpu == 0x40U && refused_opens == 2U);
     kms_close_device(gone_dev);
-    /* Once the removal callbacks are done its registers may be another driver's: the close touches
-     * none (a write or a push-buffer detach aborts) and hands no sink state to the next GPU. */
-    kms_mark_gpu_gone(0x40U, true);
-    assert(kms_dev_get(gone_dev) == NULL);
+    /* Once the removal callbacks are done its registers may be another driver's: an ioctl or commit
+     * already past kms_dev_get() finds no mapping, the close touches none (a write or a push-buffer
+     * detach aborts) and hands no sink state to the next GPU. */
     gone_dev->disp_bar0 = ioremap(0, 0);
     gone_dev->disp_fe = ioremap(0, 0);
     gone_dev->rm_disp_ready = gone_dev->hw_channels_ready = gone_dev->core_ch_ready = true;
@@ -3467,7 +3468,17 @@ int main(void) {{
     gone_dev->heads[0].hw_dpy_id = gone_dev->dsc_teardown_sink_mask = 0x800U;
     gone_dev->dsc_pending_power_off_mask = 0x800U;
     mmio_reads = 0U;
+    kms_mark_gpu_gone(0x40U, true);
+    assert(gone_dev->disp_bar0 == NULL && gone_dev->disp_fe == NULL && !gone_dev->hw_channels_ready);
+    assert(kms_dev_get(gone_dev) == NULL);
+    /* The refused replacement is removed too, in both steps: the old device stays off limits. */
+    kms_mark_gpu_gone(0x40U, false);
+    assert(gone_dev->gpu_left && kms_dev_get(gone_dev) == NULL);
+    kms_mark_gpu_gone(0x40U, true);
+    gone_dev->dsc_pending_power_off_mask = 0x800U;  /* handed over late by a retiring session */
+    u32 power_calls = pwr_set_calls;
     kms_close_device(gone_dev);
+    assert(pwr_set_calls == power_calls);
     assert(mmio_reads == 0U && live_maps == maps_before);
     assert(kms_open_device(0x40U, &next_dev) == 0 && next_dev != NULL && !next_dev->gpu_gone);
     assert(next_dev->dsc_teardown_sink_mask == 0U && next_dev->dsc_pending_power_off_mask == 0U);

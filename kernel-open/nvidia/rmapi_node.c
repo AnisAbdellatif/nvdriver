@@ -11150,11 +11150,12 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
                                     PCI_SLOT(pdev->devfn), pdev);
 }
 
-/* False between node registration and the end of probe, when an open cannot start the GPU yet. */
-bool nv_rs_rmapi_kernel_gpu_attached(u32 gpu_id);
-bool nv_rs_rmapi_kernel_gpu_attached(u32 gpu_id)
+/* Whether an in-kernel open starts the GPU. It does not with runtime_engines=0, or between node
+ * registration and the end of probe. */
+bool nv_rs_rmapi_kernel_gpu_starts(u32 gpu_id);
+bool nv_rs_rmapi_kernel_gpu_starts(u32 gpu_id)
 {
-    bool attached = false;
+    bool starts = false;
     int minor;
 
     if (!nv_rs_rmapi_state)
@@ -11163,11 +11164,11 @@ bool nv_rs_rmapi_kernel_gpu_attached(u32 gpu_id)
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, (gpu_id >> 16) & 0xffffU,
                                   (u8)((gpu_id >> 8) & 0xffU), (u8)(gpu_id & 0xffU));
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live)
-        attached = nv_rs_rmapi_gpu_nodes[minor].owner != NULL;
+        starts = nv_rs_rmapi_gpu_nodes[minor].owner != NULL && nv_rs_runtime_engines();
     mutex_unlock(&nv_rs_rmapi_lock);
-    return attached;
+    return starts;
 }
-EXPORT_SYMBOL(nv_rs_rmapi_kernel_gpu_attached);
+EXPORT_SYMBOL(nv_rs_rmapi_kernel_gpu_starts);
 
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, u64 *attachment);
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, u64 *attachment)

@@ -18,7 +18,7 @@ NAMES = [
     "static void nv_rs_rmapi_pm_adopt_kernel_opens(struct nv_rs_rmapi_gpu_node *node)\n{",
     "int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)\n{",
     "static u64 nv_rs_rmapi_attachment(int minor)\n{",
-    "bool nv_rs_rmapi_kernel_gpu_attached(u32 gpu_id)\n{",
+    "bool nv_rs_rmapi_kernel_gpu_starts(u32 gpu_id)\n{",
     "int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, u64 *attachment)\n{",
     "void nv_rs_rmapi_kernel_close_gpu(u64 attachment)\n{",
     "static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file *file)\n{",
@@ -82,7 +82,8 @@ static void pm_runtime_mark_last_busy(struct device *d) { (void)d; }
 static void pm_runtime_put_autosuspend(struct device *d) { d->usage--; }
 static void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *o) { return o; }
 static u32 nv_rs_gpu_pm_rtd3_mode(void *s) { return ((struct nv_rs_gpu_owner *)s)->mode; }
-static bool nv_rs_runtime_engines(void) { return true; }
+static bool engines = true;
+static bool nv_rs_runtime_engines(void) { return engines; }
 static int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *o) { (void)o; return 0; }
 static int nv_rs_rmapi_gpu_minor(void *s, u32 d, u8 b, u8 l) { (void)s; (void)d; (void)b; (void)l; return 1; }
 static int nv_rs_rmapi_gpu_open(void *s, u32 m) { (void)s; (void)m; return 0; }
@@ -223,14 +224,17 @@ static void run(u32 mode)
     u64 at = 0;
 
     *node = (struct nv_rs_rmapi_gpu_node){ .live = true, .pdev = &gpu };
-    assert(!nv_rs_rmapi_kernel_gpu_attached(0x100));
+    assert(!nv_rs_rmapi_kernel_gpu_starts(0x100));
     assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &at));    /* stays open over the attach */
     assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &at));    /* closed before the attach */
     nv_rs_rmapi_kernel_close_gpu(at);
     assert(gpu.dev.usage == 0);
     assert(!nv_rs_rmapi_node_gpu_runtime(&gpu, &owner));
     assert(gpu.dev.usage == held);                  /* RTD3 on: the early open now holds D0 */
-    assert(nv_rs_rmapi_kernel_gpu_attached(0x100));
+    assert(nv_rs_rmapi_kernel_gpu_starts(0x100));
+    engines = false;                                /* runtime_engines=0 */
+    assert(!nv_rs_rmapi_kernel_gpu_starts(0x100));
+    engines = true;
     assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &at));
     assert(gpu.dev.usage == 2 * held);
     nv_rs_rmapi_kernel_close_gpu(at);
@@ -269,7 +273,7 @@ static void run(u32 mode)
     assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &at));
     assert(!nv_rs_rmapi_node_gpu_runtime(&gpu, &owner) && gpu.dev.usage == held);
     nv_rs_rmapi_node_gpu_remove_dev(0, 1, 0, &gpu);
-    assert(gpu.dev.usage == 0 && !nv_rs_rmapi_kernel_gpu_attached(0x100));
+    assert(gpu.dev.usage == 0 && !nv_rs_rmapi_kernel_gpu_starts(0x100));
     nv_rs_rmapi_kernel_close_gpu(at);
     assert(gpu.dev.usage == 0 && node->pm_refs == 0);
 }
