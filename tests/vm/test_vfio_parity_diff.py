@@ -75,7 +75,8 @@ _CFG = {"cmd": "w", "tree": _TREE, "kernel_sha256": "k", "ignored_inputs": {"a":
 def _compare(stock_report, stock_log, rust_report, rust_log):
     """compare_artifacts with the recorded experiment both arms of a real run carry."""
     def full(r):
-        return {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), **r}
+        return {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), "stock": {"uvm_loaded": True}, **r}
+    stock_report = {"stock": {"uvm_loaded": True}, **stock_report}
     return vdiff.compare_artifacts(full(stock_report), stock_log, full(rust_report), rust_log)
 
 
@@ -97,7 +98,7 @@ class VfioParityDiffTests(unittest.TestCase):
             "PASS nvml_identity RTX 4060",
             "PASS cuda_vec_add ok",
             vdiff.SMI_XML_START,
-            SAMPLE_SMI_XML.format(driver_version="580.178.04-rust", reserved="240 MiB", temp="44 C", power="11.20 W"),
+            SAMPLE_SMI_XML.format(driver_version="580.178.04", reserved="240 MiB", temp="44 C", power="11.20 W"),
             vdiff.SMI_XML_END,
             vdiff.HWMON_START,
             "nvdriver:temp1_input=44000",
@@ -365,7 +366,7 @@ class VfioParityDiffTests(unittest.TestCase):
             self.assertFalse(res["passed"], cfg)
             self.assertIn(why, json.dumps(res["strict_diffs"]))
         cfg = {**_CFG, "home_mount": "/h", "home_mount_stat": {"size": 1, "mtime_ns": 2}}
-        full = lambda c: {"state": "passed", "passed": True, "bdfs": ["0000:01:00.0"], "config": c}  # noqa: E731
+        full = lambda c: {"state": "passed", "passed": True, "bdfs": ["0000:01:00.0"], "config": c, "stock": {"uvm_loaded": True}}  # noqa: E731
         res = vdiff.compare_artifacts(full(cfg), tele, full(cfg), tele, same_invocation=True)
         self.assertTrue(res["passed"])  # one invocation: path, size and mtime equal
         res = vdiff.compare_artifacts(full(cfg), tele, full({**cfg, "home_mount_stat": {"size": 1, "mtime_ns": 3}}), tele,
@@ -497,6 +498,121 @@ class VfioParityDiffTests(unittest.TestCase):
                                         volatile_fields={"clocks_event_reasons"})
         self.assertEqual((strict, len(vol)), ([], 1))
 
+    # ---- strict versions, listed volatile values, unit-keeping detail signature, stock UVM ----
+    def _smi_tele(self, **kw) -> str:
+        args = {"driver_version": "580.178.04", "reserved": "1 MiB", "temp": "1 C", "power": "1 W", **kw}
+        return f"{vdiff.SMI_XML_START}\n{SAMPLE_SMI_XML.format(**args)}\n{vdiff.SMI_XML_END}\n"
+
+    def test_driver_version_must_be_equal_and_ignored_differences_stay_listed(self) -> None:
+        ok = {"state": "passed", "passed": True}
+        same = _compare(ok, "PASS a\n" + self._smi_tele(), ok, "PASS a\n" + self._smi_tele(temp="9 C"))
+        self.assertTrue(same["passed"])
+        self.assertTrue(any("temp" in d["field"] for d in same["volatile_deltas"]), same["volatile_deltas"])  # ignored, but listed
+        bad = _compare(ok, "PASS a\n" + self._smi_tele(), ok, "PASS a\n" + self._smi_tele(driver_version="999.1.2"))
+        self.assertFalse(bad["passed"])
+        self.assertIn("smi.driver_version", [d["field"] for d in bad["strict_diffs"]])
+
+    def test_volatile_text_must_be_on_the_fields_value_list(self) -> None:
+        vol = {"performance_state", "clocks_event_reasons"}
+        for stock, rust in (("P0", "P8"), ("P12", "P0")):
+            strict, v = vdiff.diff_nested({"performance_state": stock}, {"performance_state": rust}, volatile_fields=vol)
+            self.assertEqual((strict, len(v)), ([], 1), (stock, rust))
+        for rust in ("garbage", "P", "PX", "p0 ", "Not Active"):
+            strict, v = vdiff.diff_nested({"performance_state": "P0"}, {"performance_state": rust}, volatile_fields=vol)
+            self.assertTrue(strict and not v, rust)
+        strict, v = vdiff.diff_nested({"clocks_event_reasons": {"x": "Active"}}, {"clocks_event_reasons": {"x": "Not Active"}}, volatile_fields=vol)
+        self.assertEqual((strict, len(v)), ([], 1))
+        strict, _ = vdiff.diff_nested({"clocks_event_reasons": {"x": "Active"}}, {"clocks_event_reasons": {"x": "weird"}}, volatile_fields=vol)
+        self.assertTrue(strict)
+        strict, _ = vdiff.diff_nested({"other": "a"}, {"other": "b"}, volatile_fields={"other"})  # no value list: strict
+        self.assertTrue(strict)
+
+    def test_detail_units_are_part_of_the_signature(self) -> None:
+        ok = {"state": "passed", "passed": True}
+        tele = self._smi_tele()
+        for a, b in (("5 ms", "5 us"), ("12 W", "12 MHz"), ("1 C", "1 W")):
+            res = _compare(ok, f"PASS t took {a}\n" + tele, ok, f"PASS t took {b}\n" + tele)
+            self.assertFalse(res["passed"], (a, b))
+        res = _compare(ok, "PASS t took 5 ms\n" + tele, ok, "PASS t took 9 ms\n" + tele)
+        self.assertTrue(res["passed"])
+        self.assertEqual([d["check"] for d in res["volatile_check_details"]], ["t"])
+
+    def test_stock_uvm_missing_or_unknown_is_never_a_plain_pass(self) -> None:
+        ok = {"state": "passed", "passed": True}
+        log = "PASS a\n" + self._smi_tele()
+
+        def run(stock_rec, cmd="w"):
+            cfg = {**_CFG, "cmd": cmd}
+            rep = {"bdfs": ["0000:01:00.0"], "config": cfg, **ok}
+            return vdiff.compare_artifacts({**rep, "stock": stock_rec}, log, rep, log)
+        self.assertTrue(run({"uvm_loaded": True})["passed"])
+        suite = run({"uvm_loaded": False}, cmd=vdiff.resolve_default_workload_cmd())
+        custom = run({"uvm_loaded": False})
+        for res, word in ((suite, "default suite"), (custom, "WITHOUT UVM")):
+            self.assertFalse(res["passed"])
+            self.assertIs(res["stock_uvm_loaded"], False)
+            self.assertTrue(any(d["field"] == "stock.uvm_loaded" and word in d["problem"] for d in res["strict_diffs"]), res["strict_diffs"])
+        for rec in (None, {}, {"uvm_loaded": None}, {"uvm_loaded": "yes"}, {"uvm_loaded": 1}):
+            res = run(rec)
+            self.assertFalse(res["passed"], rec)
+            self.assertIsNone(res["stock_uvm_loaded"])
+
+    def test_compare_only_refuses_a_stock_run_without_uvm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (s, _), (r, _) = self._pair(p, s=dict(report_extra={"stock": {"uvm_loaded": False}}))
+            out = p / "o"
+            self.assertEqual(vdiff.main(self._co(s, r, "--out-dir", str(out))), 1)
+            rep = json.loads((out / "parity.json").read_text())
+            self.assertFalse(rep["passed"])
+            self.assertIs(rep["stock_uvm_loaded"], False)
+
+    def test_runner_notes_reach_the_user_and_a_dead_runner_names_the_pidfile(self) -> None:
+        err = vdiff._runner_error("live_unknown", "stock", mock.Mock(returncode=-9, pid=7),
+                                  {"state": "started", "phase": "hardware", "qemu_pidfile": "/var/tmp/x/qemu.pid"}, "")
+        self.assertIn("/var/tmp/x/qemu.pid", str(err))
+
+    def test_an_unexpected_exception_leaves_no_runner_process_group_behind(self) -> None:
+        import signal
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            stub = Path(td) / "runner.py"
+            stub.write_text(
+                "import os, signal, sys, time\n"
+                "d = sys.argv[sys.argv.index('--out-dir') + 1]\n"
+                "os.makedirs(d, exist_ok=True)\n"
+                "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+                "open(d + '/pid.tmp', 'w').write(str(os.getpid())); os.rename(d + '/pid.tmp', d + '/pid')\n"
+                "time.sleep(300)\n")
+            arm = Path(td) / "arm"
+
+            class Boom:
+                n = 0
+
+                def check(self):  # fine before Popen; after the runner announced itself, an unrelated error
+                    self.n += 1
+                    if self.n >= 2:
+                        deadline = time.monotonic() + 10
+                        while not (arm / "pid").exists() and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        raise ValueError("boom")
+            pgid = None
+            try:
+                with mock.patch.object(vdiff, "RUN_VFIO", stub):
+                    with self.assertRaises(ValueError):
+                        vdiff.run_vfio_arm("rust", ["0000:01:00.0"], "w", timeout=5, rombar_off=False, romfile=None,
+                                           stock_kmods_dir=None, acpi_pr3=False, with_companions=False, modparams="",
+                                           arm_dir=arm, flag=Boom())
+                pgid = int((arm / "pid").read_text())
+                with self.assertRaises(ProcessLookupError):  # the runner was its own session leader: its group is gone
+                    os.killpg(pgid, 0)
+            finally:
+                if pgid:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
     def test_suite_verdict_alone_decides_with_identical_arms(self) -> None:
         # Both arms carry the same valid telemetry and the SAME summaries, so only `suite_failed` can fail the result.
         base = ("PASS smoke ok\n" + _smi_block("1530 MHz")
@@ -521,6 +637,7 @@ class VfioParityDiffTests(unittest.TestCase):
         log.write_text(log_text if log_text is not None else f"PASS smoke ok\n{name}\n")
         body = {"passed": True, "state": "passed", "driver": driver,
                 "stock_module_version": "580.178.04" if driver == "stock" else None, "bdfs": list(bdfs),
+        "stock": {"uvm_loaded": True} if driver == "stock" else None,
                 "log_sha256": log_sha or hashlib.sha256(log.read_bytes()).hexdigest(),
                 "config": {**_CFG, "modparams": "", **(config or {})}}
         body.update(report_extra or {})
@@ -896,7 +1013,7 @@ class VfioParityDiffTests(unittest.TestCase):
         return f"PASS a ok\n{before}{vdiff.SMI_XML_START}\n{xml}\n{vdiff.SMI_XML_END}\n"
 
     def _cmp2(self, stock_log, rust_log, *, bdfs=("0000:01:00.0", "0000:02:00.0")):
-        rep = {"state": "passed", "passed": True, "bdfs": list(bdfs), "config": dict(_CFG)}
+        rep = {"state": "passed", "passed": True, "bdfs": list(bdfs), "config": dict(_CFG), "stock": {"uvm_loaded": True}}
         return vdiff.compare_artifacts(dict(rep), stock_log, dict(rep), rust_log)
 
     def test_smi_gpus_are_matched_by_id_one_per_selected_card_and_only_from_the_probe_block(self) -> None:
@@ -932,17 +1049,17 @@ class VfioParityDiffTests(unittest.TestCase):
         for where in ("report", "config"):
             for val in (True, None, 0, "false", 1):
                 def full(r, where=where, val=val):
-                    rep = {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), **r}
+                    rep = {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), "stock": {"uvm_loaded": True}, **r}
                     (rep if where == "report" else rep["config"])["repo_rw"] = val
                     return rep
-                res = vdiff.compare_artifacts(full(ok), log, {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), **ok}, log)
+                res = vdiff.compare_artifacts(full(ok), log, {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), "stock": {"uvm_loaded": True}, **ok}, log)
                 self.assertFalse(res["passed"], (where, val))
                 self.assertTrue(any("repo_rw" in d["field"] for d in res["strict_diffs"]), (where, val))
-        both = {"bdfs": ["0000:01:00.0"], "config": {**_CFG, "repo_rw": True}, **ok}  # identical, so only the rule itself can refuse
+        both = {"bdfs": ["0000:01:00.0"], "config": {**_CFG, "repo_rw": True}, "stock": {"uvm_loaded": True}, **ok}  # identical, so only the rule itself can refuse
         res = vdiff.compare_artifacts(both, log, both, log)
         self.assertFalse(res["passed"])
         self.assertTrue(any(d["field"].startswith("config.repo_rw.") for d in res["strict_diffs"]))
-        clean = {"bdfs": ["0000:01:00.0"], "config": {**_CFG, "repo_rw": False}, **ok}  # an explicit false is the old read-only run
+        clean = {"bdfs": ["0000:01:00.0"], "config": {**_CFG, "repo_rw": False}, "stock": {"uvm_loaded": True}, **ok}  # an explicit false is the old read-only run
         self.assertTrue(vdiff.compare_artifacts(clean, log, clean, log)["passed"])
         with tempfile.TemporaryDirectory() as td:  # --compare-only goes through the same function
             p = Path(td)
@@ -957,7 +1074,7 @@ class VfioParityDiffTests(unittest.TestCase):
         log = "PASS a ok\n" + _smi_block("1 MHz")
         def cmp_with(**cfg):
             c = {**_CFG, **cfg}
-            rep = {"bdfs": ["0000:01:00.0"], "config": c, **ok}
+            rep = {"bdfs": ["0000:01:00.0"], "config": c, "stock": {"uvm_loaded": True}, **ok}
             return vdiff.compare_artifacts(dict(rep), log, dict(rep), log)
         self.assertTrue(cmp_with()["passed"])
         for k, bad in (("kernel_sha256", None), ("ignored_inputs", {"a": None}), ("host_userspace", {"/usr/bin/nvidia-smi": None}),
@@ -967,7 +1084,7 @@ class VfioParityDiffTests(unittest.TestCase):
             self.assertTrue(any(k in d["field"] for d in res["strict_diffs"]), k)
         for k in ("kernel_sha256", "host_firmware", "guest_devices", "ignored_inputs", "host_userspace"):  # key absent in both
             c = {x: v for x, v in _CFG.items() if x != k}
-            rep = {"bdfs": ["0000:01:00.0"], "config": c, **ok}
+            rep = {"bdfs": ["0000:01:00.0"], "config": c, "stock": {"uvm_loaded": True}, **ok}
             self.assertFalse(vdiff.compare_artifacts(dict(rep), log, dict(rep), log)["passed"], k)
 
     def test_run_vfio_arm_forwards_every_experiment_flag_and_starts_its_own_session(self) -> None:

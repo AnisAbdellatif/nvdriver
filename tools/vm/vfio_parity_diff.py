@@ -39,10 +39,9 @@ GSP_UP_RE = re.compile(r"ga10x:\s*GSP-RM up:.*?result\s+([0-9a-fA-F]+)\s+")
 DEVICE_LINE_RE = re.compile(r"^DEVICE:\s+(.+)$")  # name, compute capability, VRAM: must be the same device
 PARITY_LINE_RE = re.compile(r"^\s*(PASS|FAIL|SKIP)\s+([A-Za-z0-9_.:-]+)(?:\s+(.*))?$")
 
+# driver_version / cuda_version are NOT here: both arms run the same host userspace (580.178.04), so any difference is real.
 VOLATILE_SMI_FIELDS = {
     "timestamp",
-    "driver_version",
-    "cuda_version",
     "temperature.gpu_temp",
     "temperature.gpu_temp_tlimit",
     "temperature.memory_temp",
@@ -70,6 +69,18 @@ VOLATILE_SMI_FIELDS = {
     "pci.pci_gpu_link_info.pcie_gen.device_current_link_gen",
     "pci.pci_gpu_link_info.pcie_gen.current_link_gen",
     "pci.pci_gpu_link_info.link_widths.current_link_width",
+}
+
+# A volatile field that is not a "<number>[ unit]" reading may differ only between the values listed here
+# (whole-value match); any other text, however it is spelled, stays strict. Every ignored difference is
+# listed in the output (`volatile_deltas`, `volatile_check_details`).
+VOLATILE_VALUE_PATTERNS = {
+    "timestamp": r"\w{3} \w{3}\s+\d{1,2} \d{2}:\d{2}:\d{2} \d{4}",
+    "performance_state": r"P\d{1,2}",
+    "gpu_power_readings.power_state": r"P\d{1,2}",
+    "power_readings.power_state": r"P\d{1,2}",
+    "clocks_event_reasons": r"(?:Not )?Active",
+    "clocks_throttle_reasons": r"(?:Not )?Active",
 }
 
 
@@ -277,11 +288,15 @@ def diff_nested(
     strict: list[dict[str, Any]] = []
     vol_deltas: list[dict[str, Any]] = []
 
-    def is_vol(path: str) -> bool:
+    def vol_entry(path: str) -> str | None:
         # A volatile entry names a field or a whole subtree, matched on whole path segments.
         normalized = re.sub(r"\[\d+\]", "", path)  # list indices are not part of a field name
         dotted = f".{normalized}."
-        return any(f".{vf}." in dotted for vf in volatile)
+        return next((vf for vf in sorted(volatile) if f".{vf}." in dotted), None)
+
+    def text_allowed(entry: str, *values: Any) -> bool:
+        pat = VOLATILE_VALUE_PATTERNS.get(entry)
+        return pat is not None and all(re.fullmatch(pat, str(v)) for v in values)
 
     if isinstance(stock, dict) and isinstance(rust, dict):
         for k in sorted(set(stock.keys()) | set(rust.keys())):
@@ -306,8 +321,12 @@ def diff_nested(
         # Only value drift is exempt: both sides scalar and of the same class, where a reading is
         # numeric only if the whole value is "<number>[ unit]" ("41 C"), not merely contains digits.
         both_scalar = not isinstance(stock, (dict, list)) and not isinstance(rust, (dict, list))
-        same_class = both_scalar and _value_class(stock) == _value_class(rust)
-        (vol_deltas if is_vol(prefix) and same_class else strict).append(entry)
+        s_cls = _value_class(stock) if both_scalar else None
+        entry_name = vol_entry(prefix)
+        # numeric: same unit; text: both values on the field's allowed list; sentinels and anything else: strict
+        ok = entry_name is not None and s_cls is not None and s_cls == _value_class(rust) and (
+            s_cls[0] == "num" or (s_cls[0] == "text" and text_allowed(entry_name, stock, rust)))
+        (vol_deltas if ok else strict).append(entry)
     return strict, vol_deltas
 
 
@@ -437,12 +456,31 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
 # a number with a clock/power/temperature/time unit (sizes and percentages are not volatile), and the existing volatile fields (elapsed_ms, duration_ms). Hex digests, integers
 # without a unit and all words must be equal.
 _VOLATILE_DETAIL = re.compile(
-    r"\b(?:elapsed_ms|duration_ms)=-?\d+(?:\.\d+)?"
-    r"|(?<![\w.])-?\d+(?:\.\d+)?\s*(?:W|C|MHz|GHz|ms|us)(?!\w)")
+    r"\b(?P<key>elapsed_ms|duration_ms)=-?\d+(?:\.\d+)?"
+    r"|(?<![\w.])-?\d+(?:\.\d+)?\s*(?P<unit>W|C|MHz|GHz|ms|us)(?!\w)")
+
+
+def uvm_problem(stock_report: Any) -> tuple[bool | None, dict[str, Any] | None]:
+    """(uvm_loaded, strict_diff) for the stock arm. The default suite needs UVM and a custom command may use it,
+    so a stock arm without nvidia-uvm.ko is never a plain pass; a report that does not say is refused."""
+    rec = stock_report.get("stock") if isinstance(stock_report, dict) else None
+    loaded = rec.get("uvm_loaded") if isinstance(rec, dict) else None
+    if not isinstance(loaded, bool):
+        return None, {"field": "stock.uvm_loaded", "problem": "the stock report does not record whether nvidia-uvm.ko was loaded"}
+    if loaded:
+        return True, None
+    cfg = stock_report.get("config")
+    cmd = (cfg.get("cmd") or "") if isinstance(cfg, dict) else ""
+    if resolve_default_workload_cmd() in cmd:
+        return False, {"field": "stock.uvm_loaded", "problem": "the default suite needs UVM and the stock arm ran without nvidia-uvm.ko: refused"}
+    return False, {"field": "stock.uvm_loaded", "problem": (
+        "custom command: the stock arm ran WITHOUT UVM (nvidia-uvm.ko missing from its module directory), "
+        "so the rust arm was not compared against a stock baseline that could serve UVM: not a pass")}
 
 
 def _detail_signature(detail: str) -> str:
-    return _VOLATILE_DETAIL.sub("<volatile>", detail)
+    """The detail with each volatile number replaced by a marker that keeps its key or unit (`5 ms` != `5 us`)."""
+    return _VOLATILE_DETAIL.sub(lambda m: f"<volatile:{m.group('key') or m.group('unit')}>", detail)
 
 
 def compare_artifacts(
@@ -551,6 +589,9 @@ def compare_artifacts(
 
     verdict_strict = [{"field": f"report.{arm}", "problem": why} for arm, rep in (("stock", stock_report), ("rust", rust_report))
                       if (why := verdict_problem(rep))]
+    uvm_loaded, uvm_strict = uvm_problem(stock_report)
+    if uvm_strict:
+        verdict_strict.append(uvm_strict)
     passed = (
         stock_report.get("passed") is True
         and rust_report.get("passed") is True
@@ -566,6 +607,7 @@ def compare_artifacts(
     )
     return {
         "passed": passed,
+        "stock_uvm_loaded": uvm_loaded,
         "stock": {
             "passed": stock_report.get("passed") is True,
             "clean_unload": stock_report.get("clean_unload"),
@@ -711,6 +753,8 @@ def _runner_error(outcome: str, driver: str, proc: subprocess.Popen[str], runner
         return rvg.QemuStillRunning(kids[0]["pid"] if kids else proc.pid, text, kids or None)
     if outcome == "live_unknown":
         text += "; the runner died in the hardware phase, so its QEMU or a host step may still be running"
+        if isinstance(runner, dict) and runner.get("qemu_pidfile"):
+            text += f" (QEMU's PID file: {runner['qemu_pidfile']})"
         return rvg.QemuStillRunning(proc.pid, text, [rvg.live_child("runner", proc.pid, True)])
     return RuntimeError(text)
 
@@ -801,6 +845,9 @@ def run_vfio_arm(
     finally:
         if proc is not None and not stopped and proc.poll() is None:  # any other way out: ask the runner to stop, never KILL it
             _stop_runner(proc, signal.SIGTERM)
+    for line in (out_text or "").splitlines():  # the runner's NOTE lines (e.g. no UVM) are for the user, not only the log
+        if line.startswith("NOTE:"):
+            print(f"{driver} runner {line}", file=sys.stderr, flush=True)
     report = _read_report(report_out)
     outcome = runner_outcome(report, proc.returncode, None)
     if outcome != "final":
