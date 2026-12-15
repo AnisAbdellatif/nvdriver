@@ -720,25 +720,33 @@ def tail(cp):
     return ((cp.stdout or "") + (cp.stderr or "")).strip()[-800:]
 
 
+IPC_PRE_INCS = 512  # parent-side increments the child must observe through the imported event
+
+
 def check_ipc(g):
     c, n = g.cu, 1024
     d, ev = None, None
     try:
         d = g.alloc(n * 4)
         g.h2d(d, struct.pack(f"<{n}I", *[i * 7 + 3 for i in range(n)]))
+        g.sync()
         mh = IpcHandle()
         c.call("cuIpcGetMemHandle", ctypes.byref(mh), d)
         ev = ctypes.c_void_p()
         c.call("cuEventCreate", ctypes.byref(ev), ctypes.c_uint(0x6))  # INTERPROCESS | DISABLE_TIMING
         eh = IpcHandle()
         c.call("cuIpcGetEventHandle", ctypes.byref(eh), ev)
+        # producer work queued BEFORE the event is recorded and NOT synchronized here: the child's imported-event
+        # wait is the only thing that orders its read after these increments. The child is spawned after the
+        # record, so the event is recorded when it opens it.
+        for _ in range(IPC_PRE_INCS):
+            g.launch("inc_u32", n // 256, 256, None, d, ctypes.c_uint32(n))
         c.call("cuEventRecord", ev, None)
-        c.call("cuEventSynchronize", ev)
         cp = run_child(["ipc", "--mem-handle", bytes(mh.reserved).hex(), "--evt-handle", bytes(eh.reserved).hex()])
         if cp.returncode != 0 or "IPC_CHILD_OK" not in cp.stdout:
             raise RuntimeError(f"IPC child failed rc={cp.returncode}: {tail(cp)}")
         got = list(struct.unpack(f"<{n}I", g.d2h(d, n * 4)))
-        if got != [i * 7 + 4 for i in range(n)]:
+        if got != [i * 7 + 3 + IPC_PRE_INCS + 1 for i in range(n)]:
             raise RuntimeError("parent did not observe the child's write through the IPC mapping")
         return "cuIpcGet/OpenMemHandle + Get/OpenEventHandle across child"
     finally:
@@ -1117,6 +1125,24 @@ def stage_pm_tmp():
             if os.path.exists(cand):
                 shutil.copy2(os.path.realpath(cand), os.path.join(dst, soname))
                 break
+    # every shared object this interpreter actually mapped (libpython, libffi, ...): the host /usr is covered later
+    try:
+        with open("/proc/self/maps") as f:
+            mapped = {l.split(None, 5)[5].strip() for l in f if len(l.split(None, 5)) == 6}
+    except OSError as e:
+        raise RuntimeError(f"cannot read /proc/self/maps to stage interpreter libraries: {e}") from e
+    for so in sorted(mapped):
+        base = os.path.basename(so)
+        if ".so" in base and so.startswith("/") and not so.startswith(py_dst) and "/lib-dynload/" not in so \
+                and not os.path.exists(os.path.join(dst, base)) and os.path.isfile(so) and "ld-linux" not in base:
+            shutil.copy2(os.path.realpath(so), os.path.join(dst, base))
+    # prove the staged interpreter starts from the staged files alone
+    ld = os.path.join(dst, "ld-linux-x86-64.so.2")
+    prefix = [ld, "--inhibit-cache", "--library-path", dst] if os.path.exists(ld) else []
+    chk = subprocess.run(prefix + [os.path.join(dst, "python3"), "-S", "-c", "import ctypes, subprocess, struct"],
+                         cwd="/tmp", env=ram_staged_env(dst), capture_output=True, text=True, timeout=30)
+    if chk.returncode:
+        raise RuntimeError(f"staged python cannot start from {dst}: {chk.stderr.strip()[:300]}")
     open(os.path.join(dst, "ready"), "w").write("1")
     return dst
 
@@ -1315,19 +1341,20 @@ def child_main(args):
         opened_mem = False
         try:
             mh = ipc_handle_from_bytes(bytes.fromhex(args.mem_handle))
+            eh = ipc_handle_from_bytes(bytes.fromhex(args.evt_handle))
             c.lib.cuIpcOpenMemHandle_v2.argtypes = [
                 ctypes.POINTER(ctypes.c_uint64), IpcHandle, ctypes.c_uint
             ]
             c.call("cuIpcOpenMemHandle_v2", ctypes.byref(p), mh, ctypes.c_uint(1))
             opened_mem = True
-            if list(struct.unpack(f"<{n}I", g.d2h(p, n * 4))) != [i * 7 + 3 for i in range(n)]:
-                raise RuntimeError("child: IPC buffer contents differ from parent's pattern")
-            g.launch("inc_u32", n // 256, 256, None, p, ctypes.c_uint32(n))
-            g.sync()
-            eh = ipc_handle_from_bytes(bytes.fromhex(args.evt_handle))
             c.lib.cuIpcOpenEventHandle.argtypes = [ctypes.POINTER(ctypes.c_void_p), IpcHandle]
             c.call("cuIpcOpenEventHandle", ctypes.byref(ev), eh)
-            c.call("cuEventSynchronize", ev)
+            c.call("cuEventSynchronize", ev)  # must order this process after the parent's queued increments
+            want = [i * 7 + 3 + IPC_PRE_INCS for i in range(n)]
+            if list(struct.unpack(f"<{n}I", g.d2h(p, n * 4))) != want:
+                raise RuntimeError("child: IPC buffer read before the parent's queued work finished (imported event wait did not order)")
+            g.launch("inc_u32", n // 256, 256, None, p, ctypes.c_uint32(n))
+            g.sync()
         finally:
             errs = []
             if ev.value:

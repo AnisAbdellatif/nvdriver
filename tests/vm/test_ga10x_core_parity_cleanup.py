@@ -73,11 +73,15 @@ def pm_cycle_cases():
         writes = []
 
         def fake_open(path, mode="r", *a, **k):
-            if path in fail_paths and "w" in mode and (fail_paths[path] is True or len(writes) >= fail_paths[path]):
-                raise OSError(5, "fake EIO")
+            spec = fail_paths.get(path)
+            fail = spec is not None and "w" in mode and len(writes) >= spec[1]
+            if fail and spec[0] == "open":
+                raise OSError(5, "fake EIO on open")
             if "w" in mode:
                 class W(io.StringIO):
                     def write(s, v):
+                        if fail:  # the open succeeded; the write itself fails
+                            raise OSError(5, "fake EIO on write")
                         writes.append((path, v))
                         return len(v)
                 return W()
@@ -93,12 +97,14 @@ def pm_cycle_cases():
                 return e, writes
         return None, writes
 
-    e, w = run({"/sys/power/state": True})
+    e, w = run({"/sys/power/state": ("write", 0)})
     must(type(e) is RuntimeError and "suspend failed" in str(e), e)
     must(("/sys/power/pm_test", "none") in w, w)  # restored
-    e, w = run({"/sys/power/pm_test": 1})  # second pm_test write (restore) fails
+    e, w = run({"/sys/power/pm_test": ("write", 1)})  # second pm_test write (restore) fails after open succeeds
     must(type(e) is RuntimeError and "failed to restore" in str(e), e)
-    e, w = run({"/sys/power/pm_test": True})
+    e, w = run({"/sys/power/pm_test": ("open", 0)})
+    must(isinstance(e, m.Skip), e)
+    e, w = run({"/sys/power/pm_test": ("write", 0)})  # open ok, write fails: still unavailable -> SKIP
     must(isinstance(e, m.Skip), e)
 
 
