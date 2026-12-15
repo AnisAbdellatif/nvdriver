@@ -1703,7 +1703,7 @@ def main() -> int:
     initramfs_path = out_dir / "initramfs.cpio.gz"
     log_out = Path(args.log_out) if args.log_out else ROOT / f"reports/vfio-guest-{tag}.log"
     report_out = Path(args.report_out) if args.report_out else ROOT / f"reports/vfio-guest-{tag}.json"
-    if log_out.resolve() == report_out.resolve():
+    if paths_alias(log_out, report_out):
         ap.error("--log-out and --report-out must name different files")
     protected = [VMLINUZ, initramfs_path, out_dir / "pr3-ssdt.aml"]
     if args.romfile:
