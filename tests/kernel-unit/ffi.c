@@ -26,12 +26,28 @@ void nv_rs_gpu_registry_unlock(size_t flags)
         abort();
 }
 
+// BAR0 of a test that calls nv_rs_test_regs(): every register reads 0 (idle) except `stuck`, which
+// reads all ones, and each clock read advances the clock by 1 ms. The tests run on one thread.
+static bool test_regs_on;
+static u32 test_regs_stuck, test_l2_evicts;
+static u64 test_clock_skew_ns;
+
+void nv_rs_test_regs(bool on, u32 stuck)
+{
+    test_regs_on = on;
+    test_regs_stuck = stuck;
+    test_l2_evicts = 0;
+}
+u32 nv_rs_test_l2_evicts(void) { return test_l2_evicts; }
+
 u64 nv_rs_clock_monotonic_ns(void)
 {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now))
         abort();
-    return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
+    if (test_regs_on)
+        test_clock_skew_ns += 1000000;
+    return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec + test_clock_skew_ns;
 }
 
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
@@ -411,6 +427,10 @@ static u32 *gsp_reg(u64 offset)
 }
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
+    if (!pci && test_regs_on) {
+        *value = offset == test_regs_stuck ? 0xffffffff : 0;
+        return 0;
+    }
     if (pci || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
@@ -422,6 +442,10 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
     if (pci)
         abort();
+    if (test_regs_on) {
+        test_l2_evicts += offset == 0xb80f00 && value == 1;
+        return 0;
+    }
     if (gsp_regs_on) {
         *gsp_reg(offset) = value;
         return 0;

@@ -946,6 +946,19 @@ pub fn flush_l2_sysmem_tu102<E>(
 /// Evidence: `reports/ga10x-pr1010-review-rea/README.md` (F5).
 pub const L2_CACHE_OP_TIMEOUT_US: u64 = 4_000_000;
 
+/// Time limit of an L2 cache operation after one that failed: callers hold the node mutex, so a
+/// stuck L2 must not cost each of them [`L2_CACHE_OP_TIMEOUT_US`]. Not a stock limit.
+pub const L2_CACHE_OP_RETRY_US: u64 = 10_000;
+
+/// The time limit of the next L2 cache operation; `stuck`: the last one failed.
+pub const fn l2_cache_op_limit_us(stuck: bool) -> u64 {
+    if stuck {
+        L2_CACHE_OP_RETRY_US
+    } else {
+        L2_CACHE_OP_TIMEOUT_US
+    }
+}
+
 /// GH100+ (MMU v3) L2 maintenance ticket registers `(issue, status)` read by `_nv041587rm`
 /// (`kmemsysCacheOp` poller, 580.178.04): the L2 clean (`0x10f810`/`0x10f814`) and the sysmem
 /// invalidate (`NV_VF_PRIV_L2_SYSMEM_INVALIDATE_ISSUE` = VF base `0xb80000` + `0xf10`/`0xf14`).

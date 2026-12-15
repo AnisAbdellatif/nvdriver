@@ -4052,7 +4052,7 @@ fn map_dma_ga10x(
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
             let kind = gpu_pte_kind(g, kind);
-            if !volatile && g.mem.flush_l2_sysmem().is_err() {
+            if !volatile && g.mem.prepare_cached_sysmem_map().is_err() {
                 // `virt_mem_allocator_gm107.c:2410` + `kmemsysNeedInvalidateGpuCacheOnMap_GV100`
                 // (NVIDIA Bug 3342220): evict stale GPU L2 sysmem lines before installing VOL=0 PTEs.
                 return Err((ST_TIMEOUT, 0, true));
@@ -4118,7 +4118,7 @@ fn map_dma_ga10x(
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
             let kind = gpu_pte_kind(g, kind);
-            if !volatile && g.mem.flush_l2_sysmem().is_err() {
+            if !volatile && g.mem.prepare_cached_sysmem_map().is_err() {
                 // `virt_mem_allocator_gm107.c:2410` + `kmemsysNeedInvalidateGpuCacheOnMap_GV100`
                 // (NVIDIA Bug 3342220): evict stale GPU L2 sysmem lines before installing VOL=0 PTEs.
                 return Err((ST_TIMEOUT, 0, true));

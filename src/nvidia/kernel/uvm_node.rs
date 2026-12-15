@@ -2345,6 +2345,10 @@ impl Backend for KernelUvmBackend {
         }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
+        #[cfg(not(nv_rs_edu_guest))]
+        if cached && !crate::ga10x::prepare_cached_sysmem_map(gpu_id) {
+            return Ok(nv_rs_core::rmapi::status::TIMEOUT);
+        }
         let result =
             map_external_sysmem_batched(tree, base, length, prot, cached, kind, |start, out| {
                 unsafe {
@@ -2613,6 +2617,10 @@ impl Backend for KernelUvmBackend {
         let Some(mapping_slot) = tree.semaphore_pool_slot(pool_idx) else {
             return Ok(status::NO_MEMORY);
         };
+        #[cfg(not(nv_rs_edu_guest))]
+        if cached && !crate::ga10x::prepare_cached_sysmem_map(tree.gpu_id) {
+            return Ok(nv_rs_core::rmapi::status::TIMEOUT);
+        }
         let pool = &mut table.pools.as_mut_slice()[pool_idx];
         for index in 0..pool.pages.len() {
             let cpu = pool.pages.as_slice()[index];

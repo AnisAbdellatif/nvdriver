@@ -71,7 +71,8 @@ only as a guide to name what the binary does.
   on a CPU-cached allocation, on pages whose kernel mapping is not UC (`nv_rs_rmapi_os_pages_kernel_uc`), and on
   shared/RUSD pages -> `SYS_COH`, where stock picks `SYS_NONCOH`. Stock's no-snoop choice relies on the client
   having asked for it; nvdriver keeps snooping where a no-snoop read could see stale CPU-cache data. SKED-reflected
-  sysmem is refused before this point (`map_direct`).
+  sysmem is refused before this point (`map_direct`). Pinned user pages (OS descriptors)
+  are always mapped `SYS_COH`.
 
 ## F8: RC journal record layout in `rpc_rc_triggered` and log volume
 
@@ -88,3 +89,28 @@ only as a guide to name what the binary does.
 - [S] stock prints the entries only in DEBUG builds (`NV_PRINTF(LEVEL_INFO)` under `#if defined(DEBUG)`) and otherwise
   stores them (`rcdbAddRcDiagRecFromGsp`). Fixed: the per-record and per-entry lines (up to 4 x 201 per RC event) now
   go through `nv_rs_ga10x_error_ratelimited` (`dev_err_ratelimited`); the one-line RC summary is kept.
+
+## Round 2, F1 and F4: L2 eviction of GPU-cached (`VOL = 0`) system memory at map and at unmap
+Tags: [A] objdump of `nv-kernel.o_binary` 580.178.04, [S] open source of the same version.
+
+| HAL slot (`_nv005925rm`) | selected for | function | result |
+|---|---|---|---|
+| `+0x1f0` `kmemsysNeedInvalidateGpuCacheOnMap` | GV100, Turing (mask word 0 `0xff000000`, word 1 `0x3ef`; decided at `0xbc7e9c`, `0xbc8ab0`) | `_nv041642rm` (`0x4c5280`) | `!vol && aperture in {PEER, NONCOH, COH}` |
+| same | GA100 and later | `_nv041641rm` (`0xbc7750`) | 0 |
+| `+0x1f8` `kmemsysNeedInvalidateGpuCacheOnUnmap` | Turing and earlier | `.text+0xbc8e50` | 0 |
+| same | GA100, GA10x, AD, GH, GB (word 1 `0xf9f8fc00`, word 2 `0xfe6`) | `_nv041644rm` (`0x4c6500`, source name `_T194`) | `!vol && (PEER \|\| NONCOH \|\| (COH && !bPlatformFullyCoherent))` |
+
+- [S] `virt_mem_allocator_gm107.c:2428`: the map side evicts before the PTE write. `:1482-1487`, `:1717`: the unmap
+  side does `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE)` after the PTE clear and TLB invalidate.
+- [S] `nv_gpu_ops.c:4286-4294`: for UVM's external PTEs RM evicts at map and returns `bNeedL2InvalidateAtUnmap`
+  from the unmap HAL; stock UVM then invalidates L2 itself at unmap (`uvm_map_external.c:1280`).
+- nvdriver before: evicted at map only, in two of the five places that install such PTEs, and the UVM bridge returned
+  `bNeedL2InvalidateAtUnmap = 0`. On GA10x the needed half (unmap) was missing.
+- nvdriver now: every place that installs a `VOL = 0` system-memory PTE on a GSP GPU goes through
+  `Ga10xMem::prepare_cached_sysmem_map`; every downgrade invalidate then evicts L2 after the TLB invalidate, and its
+  failure is a failed unmap (pages kept). The bridge returns the stock flag.
+- Differences from stock, all on the safe side: the map-side evict also runs on GA100 and later; the unmap-side evict
+  is decided per GPU (any such PTE since boot), not per mapping, and also runs on Turing; after an L2 operation
+  timed out, the next ones wait 10 ms instead of 4 s until one succeeds.
+- Not covered here: the native (pre-GSP) GV100 RM path does not evict at map, although stock's mask includes GV100.
+- Not run on hardware. Exercised by the kernel-unit register fixture (`ga10x_mem::tests`, `ga10x_objects::tests`).

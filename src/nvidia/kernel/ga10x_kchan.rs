@@ -726,7 +726,7 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
         }
     }
     if need_tlb {
-        if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate(0).is_err() {
+        if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate_downgrade(0).is_err() {
             let pci = g.pci;
             let s = ch(g, cfg);
             s.held = true;
@@ -742,10 +742,27 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
         }
         ch(g, cfg).tlb_pending = false;
     }
-    ch(g, cfg).held = false;
     let h = cfg.spec.handles;
-    objs::release_kernel_vas(g, h.client, h.vaspace);
+    let root = ch(g, cfg).vas_root;
+    // A quarantined root keeps the channel held, so the next release retries its invalidate here.
+    if !objs::release_kernel_vas(g, h.client, h.vaspace)
+        || (root != 0 && objs::retry_unretired_vas(g, root, 0) == Some(false))
+    {
+        let pci = g.pci;
+        let s = ch(g, cfg);
+        s.held = true;
+        ga10x_gsp::error(
+            pci,
+            cfg.notes.tlb_failed,
+            u64::from(s.chid),
+            u64::from(s.tsg),
+            0,
+            0,
+        );
+        return false;
+    }
     let s = ch(g, cfg);
+    s.held = false;
     s.vas_root = 0;
     let (pb_token, notifier, mthd, mthd_size, userd, userd_sysmem) = (
         s.pb_token,
@@ -804,4 +821,91 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
     s.inst = 0;
     s.build.channel = false;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ga10x_mem::test_regs::{set_stuck, with_regs};
+    use nv_rs_core::gpu::kchan::{Geometry, Handles};
+
+    /// The slot of this test's channel (the kernel-unit tests run on one thread).
+    static SLOT: core::sync::atomic::AtomicPtr<KernelCeChannel> =
+        core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+    #[test]
+    fn a_quarantined_space_keeps_the_channel_held_until_a_release_retires_it() {
+        let gpu_id = 0x0007_0031u32;
+        let cfg = KchanConfig {
+            spec: Spec {
+                handles: Handles {
+                    client: 0xc1e0_0001,
+                    device: 2,
+                    subdevice: 3,
+                    vaspace: 4,
+                    channel: 5,
+                    copy: 6,
+                    group: 7,
+                    error_notifier: 8,
+                    userd: 9,
+                },
+                request_flags: 0,
+                uvm_owned: false,
+                extra: None,
+                geometry: Geometry {
+                    channel_pages: 1,
+                    channel_size: 0x1000,
+                    gpfifo_offset: 0,
+                    gpfifo_entries: 1,
+                    pb_va: 0,
+                    notifier_va: 0,
+                    notifier_size: 0,
+                    zero_word: None,
+                    channel_cache: 0,
+                    userd_page: None,
+                },
+            },
+            request_userd_sysmem: false,
+            slot: |_| unsafe { &mut *SLOT.load(Ordering::Relaxed) },
+            pick_ce: |_| unreachable!(),
+            notes: KchanNotes {
+                copy_engine: b"\0",
+                chosen: b"\0",
+                rpc: b"\0",
+                mapped: b"\0",
+                built: b"\0",
+                userd: b"\0",
+                client_free: b"\0",
+                free_unconfirmed: b"\0",
+                tlb_failed: b"\0",
+                ids_kept: b"\0",
+            },
+        };
+        let mut chan: KernelCeChannel = unsafe { core::mem::zeroed() };
+        SLOT.store(&mut chan, Ordering::Relaxed);
+        with_regs(|| {
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let (mut map, root, userd) = ([0u64; 1], 0x1000_0000, 0x1000_1000);
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    g.mem.use_test_area(&mut map, root);
+                    objs::test_space(g, cfg.spec.handles.client, cfg.spec.handles.vaspace, root);
+                    let s = ch(g, &cfg);
+                    s.vas_root = root;
+                    s.userd = userd;
+                    set_stuck(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE);
+                    for _ in 0..2 {
+                        assert!(!release(g, &cfg));
+                        assert!(ch(g, &cfg).held);
+                        assert!(g.mem.test_page_used(userd) && g.mem.test_page_used(root));
+                    }
+                    set_stuck(0);
+                    assert!(release(g, &cfg));
+                    assert!(!ch(g, &cfg).held);
+                    assert!(!g.mem.test_page_used(userd) && !g.mem.test_page_used(root));
+                    objs::release_all(g);
+                })
+            })
+        });
+    }
 }

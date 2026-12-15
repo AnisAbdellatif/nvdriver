@@ -18,6 +18,7 @@
 //!
 //! Callers hold the RM API node's lock, or are the boot before the GPU is published.
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
 use nv_rs_core::gpu::ga10x_gsp as fw;
@@ -148,6 +149,11 @@ pub(crate) struct Ga10xMem {
     pd0_cache: [(u64, u64, u64); 64],
     /// Which `init` of any GPU this allocator is (never 0): a table it handed out goes back only to it.
     pub generation: u32,
+    /// A GPU-cached (`VOL = 0`) system-memory PTE was installed since boot: every downgrade
+    /// invalidate then also evicts L2 ([`Self::tlb_invalidate_downgrade`]).
+    l2_cached_sysmem: AtomicBool,
+    /// The last L2 cache operation failed: the next ones get [`fw::L2_CACHE_OP_RETRY_US`].
+    l2_stuck: AtomicBool,
 }
 
 /// The last [`Ga10xMem::generation`] handed out.
@@ -370,7 +376,8 @@ impl Ga10xMem {
     /// Hopper/Blackwell), which `fb_flush()` (BAR0 `0x70000`) is not proven equal to.
     #[inline(never)]
     pub fn flush_l2_sysmem(&self) -> Result<(), i32> {
-        let end = crate::ga10x_gsp::now_ns() + fw::L2_CACHE_OP_TIMEOUT_US * 1000;
+        let limit_us = fw::l2_cache_op_limit_us(self.l2_stuck.load(Ordering::Relaxed));
+        let end = crate::ga10x_gsp::now_ns() + limit_us * 1000;
         let expired = || {
             if crate::ga10x_gsp::now_ns() > end {
                 return true;
@@ -378,22 +385,34 @@ impl Ga10xMem {
             crate::ga10x_gsp::busy_us(1);
             false
         };
-        if self.v3 {
-            return fw::flush_l2_sysmem_gh100(
+        let done = if self.v3 {
+            fw::flush_l2_sysmem_gh100(
                 expired,
                 ETIMEDOUT,
                 EIO,
                 || self.fb_flush(),
                 |reg| self.regs.try_rd(reg).ok(),
-            );
-        }
-        fw::flush_l2_sysmem_tu102(
-            expired,
-            ETIMEDOUT,
-            || self.fb_flush(),
-            |reg, val| self.regs.wr(reg, val),
-            |reg| self.regs.rd(reg),
-        )
+            )
+        } else {
+            fw::flush_l2_sysmem_tu102(
+                expired,
+                ETIMEDOUT,
+                || self.fb_flush(),
+                |reg, val| self.regs.wr(reg, val),
+                |reg| self.regs.rd(reg),
+            )
+        };
+        self.l2_stuck.store(done.is_err(), Ordering::Relaxed);
+        done
+    }
+
+    /// Before GPU-cached (`VOL = 0`) system-memory PTEs are installed: evicts L2 (580.178.04
+    /// `kmemsysNeedInvalidateGpuCacheOnMap_GV100`, Turing; a superset on later chips) and makes
+    /// later downgrade invalidates evict it again, as `kmemsysNeedInvalidateGpuCacheOnUnmap_T194`
+    /// asks for from GA100 on. On an error the caller must not install the PTEs.
+    pub fn prepare_cached_sysmem_map(&self) -> Result<(), i32> {
+        self.l2_cached_sysmem.store(true, Ordering::Relaxed);
+        self.flush_l2_sysmem()
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
@@ -732,9 +751,17 @@ impl Ga10xMem {
 
     /// TLB invalidate of `pdb` (0 = every PDB) for PTE downgrades/unmaps/teardown, setting
     /// `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` (`kgmmuSetTlbInvalidateMembarWarParameters_TU102`).
+    /// Then evicts L2 when the unmapped pages may be cached there (`dmaFreeMapping_GM107`:
+    /// `bNeedL2InvalidateAtUnmap`), so no dirty line is written back to a page already reused. An
+    /// error from either step: the GPU may still write the unmapped pages, the caller keeps them.
+    // shortcut: one flag per GPU, not per mapping; track it per mapping if unmap cost shows up.
     #[inline(never)]
     pub fn tlb_invalidate_downgrade(&self, pdb: u64) -> Result<(), i32> {
-        self.tlb_invalidate_inner(pdb, true)
+        self.tlb_invalidate_inner(pdb, true)?;
+        if self.l2_cached_sysmem.load(Ordering::Relaxed) {
+            self.flush_l2_sysmem()?;
+        }
+        Ok(())
     }
 
     fn tlb_invalidate_inner(&self, pdb: u64, downgrade: bool) -> Result<(), i32> {
@@ -1934,5 +1961,102 @@ impl fw::Bar1RootIo for Ga10xMem {
 
     fn invalidate_wait(&self) -> Result<(), i32> {
         Ga10xMem::invalidate_wait(self)
+    }
+}
+
+/// The register fixture of `tests/kernel-unit/ffi.c`.
+#[cfg(test)]
+pub(crate) mod test_regs {
+    use super::*;
+
+    unsafe extern "C" {
+        fn nv_rs_test_regs(on: bool, stuck: u32);
+        fn nv_rs_test_l2_evicts() -> u32;
+    }
+
+    /// Runs `f` with every BAR0 register idle.
+    pub(crate) fn with_regs<T>(f: impl FnOnce() -> T) -> T {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                unsafe { nv_rs_test_regs(false, 0) };
+            }
+        }
+        let _off = Off;
+        set_stuck(0);
+        f()
+    }
+
+    /// Makes `reg` read all ones (0: none) and zeroes the evict count.
+    pub(crate) fn set_stuck(reg: u32) {
+        unsafe { nv_rs_test_regs(true, reg) };
+    }
+
+    /// L2 evicts issued since the last [`set_stuck`].
+    pub(crate) fn evicts() -> u32 {
+        unsafe { nv_rs_test_l2_evicts() }
+    }
+
+    impl Ga10xMem {
+        /// Gives a zeroed instance a kernel-side area of `64 * map.len()` pages at `floor`, all in use.
+        pub(crate) fn use_test_area(&mut self, map: &mut [u64], floor: u64) {
+            map.fill(u64::MAX);
+            self.map = map.as_mut_ptr();
+            self.int_pages = map.len() * 64;
+            self.int_floor = floor;
+            self.int_top = floor + (self.int_pages as u64) * 0x1000;
+            self.int_used = self.int_top - floor;
+        }
+
+        pub(crate) fn test_page_used(&self, pa: u64) -> bool {
+            self.bit(((pa - self.int_floor) >> 12) as usize)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_regs::*;
+    use super::*;
+
+    fn elapsed_us(f: impl FnOnce()) -> u64 {
+        let start = crate::ga10x_gsp::now_ns();
+        f();
+        (crate::ga10x_gsp::now_ns() - start) / 1000
+    }
+
+    #[test]
+    fn downgrade_evicts_l2_only_after_a_gpu_cached_sysmem_map() {
+        with_regs(|| {
+            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
+            let mem = mem.get();
+            assert_eq!(mem.tlb_invalidate_downgrade(0), Ok(()));
+            assert_eq!(evicts(), 0);
+            assert_eq!(mem.prepare_cached_sysmem_map(), Ok(()));
+            assert_eq!(evicts(), 1);
+            assert_eq!(mem.tlb_invalidate(0), Ok(()));
+            assert_eq!(evicts(), 1);
+            assert_eq!(mem.tlb_invalidate_downgrade(0), Ok(()));
+            assert_eq!(evicts(), 2);
+            // an unmap whose evict fails is an unmap that failed
+            set_stuck(fw::NV_VF_PRIV_L2_SYSMEM_INVALIDATE);
+            assert_eq!(mem.tlb_invalidate_downgrade(0), Err(ETIMEDOUT));
+        });
+    }
+
+    #[test]
+    fn stuck_l2_costs_the_full_limit_once() {
+        with_regs(|| {
+            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
+            let mem = mem.get();
+            let fail = || assert_eq!(mem.flush_l2_sysmem(), Err(ETIMEDOUT));
+            set_stuck(fw::NV_UFLUSH_L2_FLUSH_DIRTY);
+            assert!(elapsed_us(fail) >= fw::L2_CACHE_OP_TIMEOUT_US);
+            assert!(elapsed_us(fail) < fw::L2_CACHE_OP_TIMEOUT_US / 10);
+            set_stuck(0);
+            assert_eq!(mem.flush_l2_sysmem(), Ok(()));
+            set_stuck(fw::NV_UFLUSH_L2_FLUSH_DIRTY);
+            assert!(elapsed_us(fail) >= fw::L2_CACHE_OP_TIMEOUT_US);
+        });
     }
 }

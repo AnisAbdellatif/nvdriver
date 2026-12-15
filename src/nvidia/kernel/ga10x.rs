@@ -2455,16 +2455,40 @@ pub(crate) fn flush_l2_sysmem(gpu_id: u32) -> bool {
     if dma_quarantined(gpu_id) {
         return false;
     }
+    active_mem(gpu_id).is_none_or(|m| m.flush_l2_sysmem().is_ok())
+}
+
+/// [`Ga10xMem::prepare_cached_sysmem_map`] for GPU `gpu_id`, before GPU-cached system-memory PTEs
+/// are written outside `gsp_route`. `false`: do not install them. `true` on a GPU with no slot.
+pub(crate) fn prepare_cached_sysmem_map(gpu_id: u32) -> bool {
+    active_mem(gpu_id).is_none_or(|m| m.prepare_cached_sysmem_map().is_ok())
+}
+
+/// `bNeedL2InvalidateAtUnmap` of a GPU-cached system-memory mapping on `gpu_id` (580.178.04
+/// `kmemsysNeedInvalidateGpuCacheOnUnmap_T194`, GA100 and later): UVM, which owns those PTEs,
+/// invalidates L2 itself when it unmaps them.
+pub(crate) fn uvm_l2_invalidate_at_unmap(gpu_id: u32) -> bool {
+    active_gpu(gpu_id).is_some_and(|g| {
+        g.boot_id().arch_family() != Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing)
+    })
+}
+
+fn active_mem(gpu_id: u32) -> Option<&'static crate::ga10x_mem::Ga10xMem> {
+    active_gpu(gpu_id).map(|g| &g.mem)
+}
+
+/// The published GPU `gpu_id` by shared reference (caller holds the RM API node mutex).
+fn active_gpu(gpu_id: u32) -> Option<&'static Ga10xGpu> {
     for s in SLOTS.iter() {
         if s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
             let p = s.gpu.load(Ordering::Relaxed);
             if !p.is_null() {
-                return unsafe { &*p }.mem.flush_l2_sysmem().is_ok();
+                return Some(unsafe { &*p });
             }
-            return true;
+            return None;
         }
     }
-    true
+    None
 }
 
 /// `f` on every published GA10x GPU. The caller holds the RM API node's lock (a GPU is freed only under it).
@@ -3299,6 +3323,25 @@ pub(crate) fn reset_slots_for_test() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uvm_invalidates_l2_at_unmap_from_ga100_on() {
+        use nv_rs_core::gpu::chip_arch::BootId;
+        let gpu_id = 0x0007_0021u32;
+        assert!(!uvm_l2_invalidate_at_unmap(gpu_id)); // no GSP GPU: native path
+        for (boot_42, want) in [
+            (0x1620_00a1, false), // TU102
+            (0x1700_00a1, true),  // GA100
+            (0x1720_00a1, true),  // GA102
+            (0x1960_00a1, true),  // AD106
+        ] {
+            let got = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                gsp.boot_id = BootId::from_pmc_boot(boot_42, boot_42);
+                with_test_control_gpu(gpu_id, gsp, || uvm_l2_invalidate_at_unmap(gpu_id))
+            });
+            assert_eq!(got, want, "{boot_42:#x}");
+        }
+    }
     use crate::gsp_bringup::{
         nv_rs_gpu_pm_mark_suspend_teardown_skipped, nv_rs_gpu_pm_quarantine_state,
         nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test, test_quarantine_lock,
