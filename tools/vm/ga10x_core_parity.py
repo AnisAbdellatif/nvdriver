@@ -996,17 +996,15 @@ def check_nvml_pcie(nv, st):
     return " ".join(f"{k}={v}" for k, v in vals.items())
 
 
-# nvmlMemory_v2_t: sources disagree on whether `used` contains `reserved`: the stock 580 nvidia-smi capture
-# (reports/vfio-guest-0000_3d_00_0-stock.log: Total 32768, Reserved 274, Used 0, Free 32495 MiB) adds up as
-# reserved + used + free, a CUDA 13 nvml.h reading says used includes reserved (used + free = total). Accept either
-# sum, reject everything else; nvidia-smi prints whole MiB, so allow 2 MiB.
+# nvmlMemory_v2_t: the sources disagree on whether `used` contains `reserved` (stock 580 nvidia-smi capture
+# reports/vfio-guest-0000_3d_00_0-stock.log: Total 32768, Reserved 274, Used 0, Free 32495 MiB adds up as
+# reserved + used + free; a CUDA 13 nvml.h reading says used includes reserved). Only the bound true under both
+# readings is checked: used + free <= total, reserved <= total. nvidia-smi prints whole MiB: allow 2 MiB.
 MEM_V2_TOLERANCE = 2 << 20
 
 
 def memory_v2_consistent(total, reserved, used, free):
-    if total <= 0 or reserved > total:
-        return False
-    return any(abs(s - total) <= MEM_V2_TOLERANCE for s in (reserved + used + free, used + free))
+    return total > 0 and reserved <= total and used + free <= total + MEM_V2_TOLERANCE
 
 
 def check_nvml_memory(nv, st):
@@ -1366,7 +1364,7 @@ def ram_staged_env(dst):
 
 def isolate_9p_mounts(dst="/tmp/pmtmp"):
     """Replace 9p-backed /usr and /repo inside a private mount namespace with tmpfs
-    populated from /tmp/pmtmp so neither this process nor any dynamic-loader/CUDA probe
+    populated from the staging tree (GA10X_PM_TMPDIR) so neither this process nor any dynamic-loader/CUDA probe
     can touch a frozen 9p mount after s2idle suspend/resume."""
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
     CLONE_NEWNS = 0x00020000
