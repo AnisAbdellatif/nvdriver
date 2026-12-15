@@ -454,7 +454,9 @@ class TestDevLoopScripts(unittest.TestCase):
             kept.append(kept[0].read_text() if kept[0].exists() else None)
             return proc
 
-        with mock.patch.object(subprocess, "run", run), mock.patch.dict(os.environ, env or {}):
+        with mock.patch.object(subprocess, "run", run), mock.patch.dict(os.environ):
+            os.environ.pop("NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK", None)
+            os.environ.update(env or {})
             proc, calls = self.exercise_reload("nvidia-modeset", persisted=True, setup=setup,
                                                display_failure=("nvidia_rs_modeset", modeset_rc))
         loads = [line.split()[1].rsplit("/", 2)[-2:] for line in proc.stdout.splitlines()
