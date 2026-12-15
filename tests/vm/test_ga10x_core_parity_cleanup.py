@@ -305,6 +305,63 @@ def nvml_hwmon_staging_cases():
     must(m.memory_v2_consistent(32768 * MiB, 274 * MiB, 274 * MiB, 32494 * MiB), "used-includes-reserved reading rejected")
     must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 4096 * MiB, 32494 * MiB), "over-reported used (reading 2) accepted")
     must(not m.memory_v2_consistent(32768 * MiB, 40000 * MiB, 0, 32768 * MiB), "reserved above total accepted")
+    # neither reading: free too small, or free not reduced by reserved (round-11 bug of the first either-sum form)
+    must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 0, 0), "free=0 accepted")
+    must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 0, 32768 * MiB), "free not reduced by reserved accepted")
+    must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 100 * MiB, 32768 * MiB), "used below reserved, sum too big accepted")
+    # CUmemAllocationProp is 32 bytes (allocFlags is 8)
+    must(ctypes.sizeof(m.CuMemAllocationProp) == 32 and ctypes.sizeof(m.CuMemAllocFlags) == 8, "alloc prop layout")
+    # a foreign `ready` tree is refused before any suspend/resume, 9p or not
+    with tempfile.TemporaryDirectory() as t:
+        os.chmod(t, 0o700)
+        open(os.path.join(t, "ready"), "w").write("1")
+        old_env = {k: os.environ.get(k) for k in ("GA10X_PM_TMPDIR", "GA10X_RAM_STAGED")}
+        os.environ["GA10X_PM_TMPDIR"] = t
+        os.environ.pop("GA10X_RAM_STAGED", None)
+        try:
+            for fn in (lambda: m.pm_cycle("mem", None, {}), lambda: m.post_resume_verify(None, {})):
+                try:
+                    fn()
+                except RuntimeError as e:
+                    must("earlier run" in str(e), e)
+                else:
+                    raise AssertionError("foreign staged tree used")
+            m.write_owner(t)
+            m.refuse_foreign_staged_tree()  # own tree passes
+        finally:
+            for k, v in old_env.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+    # rows that did not do the check are SKIP, with the reason
+    class FakeNv:
+        h = 0
+        def __init__(self, lim=None, enf=None): self.lim, self.enf = lim, enf
+        def uint(self, name, *pre, required=True):
+            return {"nvmlDeviceGetPowerUsage": 100000, "nvmlDeviceGetPowerManagementLimit": self.lim,
+                    "nvmlDeviceGetEnforcedPowerLimit": self.enf}[name]
+        def call(self, name, h, mn, mx):
+            mn._obj.value, mx._obj.value = 100000, 300000
+    os.environ.pop("GA10X_ALLOW_POWER_LIMIT_TEST", None)
+    for nvf in (FakeNv(), FakeNv(lim=200000)):
+        try:
+            m.check_nvml_power(nvf, {})
+        except m.Skip as e:
+            must("no set/readback round trip" in str(e), e)
+        else:
+            raise AssertionError("power row passed without a round trip")
+    cu = FakeCU(); g = FakeG(cu); g.d2h = lambda p, n: (5).to_bytes(4, "little") * (n // 4)
+    try:
+        m.check_graph(g)
+    except m.Skip as e:
+        must("cuGraphExecUpdate" in str(e) and len(g.allocated) == 2 and sorted(g.freed) == sorted(g.allocated), (e, g.freed))
+    else:
+        raise AssertionError("graph row passed without the update")
+    cu = FakeCU({"cuGraphDestroy": 1}); g = FakeG(cu); g.d2h = lambda p, n: (5).to_bytes(4, "little") * (n // 4)  # cleanup failure under the Skip must still fail
+    try:
+        m.check_graph(g)
+    except m.Skip:
+        raise AssertionError("cleanup failure hidden by Skip")
+    except RuntimeError as e:
+        must("cleanup failed" in str(e), e)
     # hwmon applies to the nvdriver arm only: stock is a SKIP, not a FAIL
     must(not m.nvdriver_loaded("/nonexistent-pci-drivers"), "nvidia_rs reported loaded")
     # the Rust-arm guest bind-mounts /sys/module with only nvidia and nvidia_uvm (run_vfio_guest.py): the marker is the

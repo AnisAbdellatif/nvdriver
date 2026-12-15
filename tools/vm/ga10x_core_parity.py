@@ -322,12 +322,16 @@ class CuMemLocation(ctypes.Structure):
     _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
 
 
+class CuMemAllocFlags(ctypes.Structure):  # cuda.h CUmemAllocationProp.allocFlags: 8 bytes
+    _fields_ = [("compressionType", ctypes.c_ubyte), ("gpuDirectRDMACapable", ctypes.c_ubyte),
+                ("usage", ctypes.c_ushort), ("reserved", ctypes.c_ubyte * 4)]
 class CuMemAllocationProp(ctypes.Structure):
     _fields_ = [("type", ctypes.c_int), ("requestedHandleTypes", ctypes.c_int),
                 ("location", CuMemLocation), ("win32HandleMetaData", ctypes.c_void_p),
-                ("allocFlags", ctypes.c_ubyte * 16)]
+                ("allocFlags", CuMemAllocFlags)]
 
 
+assert ctypes.sizeof(CuMemAllocationProp) == 32, "CUmemAllocationProp must be 32 bytes"
 class CuMemAccessDesc(ctypes.Structure):
     _fields_ = [("location", CuMemLocation), ("flags", ctypes.c_int)]
 
@@ -737,7 +741,7 @@ def check_graph(g):
         else:
             rc, res = None, None
         if rc is None:
-            note += ", update skipped (no cuGraphExecUpdate)"
+            raise Skip(note + ", no cuGraphExecUpdate: the exec update was not exercised")
         else:
             if rc or res:
                 raise RuntimeError(f"cuGraphExecUpdate rc={rc} updateResult={res}")
@@ -764,7 +768,7 @@ def check_graph(g):
                 g.free(b)
             except Exception as e:
                 errs.append(f"free raised {e}")
-        if errs and sys.exc_info()[0] is None:
+        if errs and sys.exc_info()[0] in (None, Skip):
             raise RuntimeError(f"cleanup failed: {'; '.join(errs)}")
 
 
@@ -1004,7 +1008,11 @@ MEM_V2_TOLERANCE = 2 << 20
 
 
 def memory_v2_consistent(total, reserved, used, free):
-    return total > 0 and reserved <= total and used + free <= total + MEM_V2_TOLERANCE
+    if total <= 0 or reserved > total:
+        return False
+    near = lambda v: abs(v - total) <= MEM_V2_TOLERANCE
+    # reading 1: total = reserved + used + free; reading 2: used already includes reserved (so used >= reserved)
+    return near(reserved + used + free) or (used >= reserved and near(used + free))
 
 
 def check_nvml_memory(nv, st):
@@ -1087,7 +1095,7 @@ def check_nvml_power(nv, st):
     enf = nv.uint("nvmlDeviceGetEnforcedPowerLimit", required=False)
     orig = lim if lim is not None else enf
     if orig is None:
-        return f"usage={use}mW constraints=[{mn.value},{mx.value}] limit=NOT_SUPPORTED"
+        raise Skip(f"usage={use}mW constraints=[{mn.value},{mx.value}] limit=NOT_SUPPORTED: no set/readback round trip")
     src_name = "limit" if lim is not None else "enforced(limit=NOT_SUPPORTED)"
     if not (0 < mn.value <= orig <= mx.value):
         raise RuntimeError(f"power {src_name} {orig} mW outside constraints [{mn.value}, {mx.value}]")
@@ -1096,11 +1104,11 @@ def check_nvml_power(nv, st):
     if abs(target - orig) <= 1000 or lim is None or os.environ.get("GA10X_ALLOW_POWER_LIMIT_TEST") != "1":
         # the readback tolerance is 1000 mW: a smaller step cannot be told apart from a no-op setter
         reason = "range<=1000mW" if abs(target - orig) <= 1000 else ("no_pm_limit" if lim is None else "read-only")
-        return note + f" set=skipped({reason})"
+        raise Skip(note + f" set=skipped({reason}): no set/readback round trip")
     require_same_gpu(st, cuda_ordinal0_busid(CU()))  # never mutate a GPU other than the compute target
     rc = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(target))
     if rc == NVML_NOT_SUPPORTED:
-        return note + " set=NOT_SUPPORTED"
+        raise Skip(note + " set=NOT_SUPPORTED: no set/readback round trip")
     err = None
     try:
         if rc:
@@ -1428,6 +1436,7 @@ def post_resume_verify_ram(nv, st):
 
 
 def post_resume_verify(nv, st):
+    refuse_foreign_staged_tree()
     dst = pm_tmp_dir()
     if dst and os.path.exists(os.path.join(dst, "ready")):
         return post_resume_verify_ram(nv, st)
@@ -1454,7 +1463,17 @@ def pm_test_selected():
     return sel[0] if sel else (cur[0] if cur else "none")
 
 
+def refuse_foreign_staged_tree():
+    """An explicit GA10X_PM_TMPDIR holding `ready` runs that tree's code after resume: only this run's own tree
+    (owner file) or the staged re-exec itself may be used, also on guests without a 9p mount."""
+    dst = pm_tmp_dir()
+    if (dst and os.path.exists(os.path.join(dst, "ready")) and not owns_staging_tree(dst)
+            and os.environ.get("GA10X_RAM_STAGED") != "1"):
+        raise RuntimeError(f"GA10X_PM_TMPDIR {dst} holds a staged tree from an earlier run: use an empty directory")
+
+
 def pm_cycle(name, nv, st):
+    refuse_foreign_staged_tree()
     if has_9p_root_or_repo():
         stage_pm_tmp()
         os.chdir("/tmp")
