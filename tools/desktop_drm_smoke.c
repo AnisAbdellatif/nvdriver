@@ -11,10 +11,12 @@
  * Usage:
  *   desktop-drm-smoke [--connector <name>] [drm_card_path [modeset_dev_path]]
  *   desktop-drm-smoke --card <path> [--connector <name>] [modeset_dev_path]
- * The live NVKMS part (modeset, permission grant) runs only when the DRM node was opened and answered GET_DEV_INFO,
- * the NVIDIA display functions in /sys/bus/pci/devices were read completely and are at most one (NVKMS device 0
- * cannot be tied to the DRM node, so a multi-GPU host gets no live part), and a --connector run has its display
- * ID. Otherwise nothing is opened on the NVKMS node and the stage fails with the reason on stderr.
+ * Checked by every run: the DRM node named (or /dev/dri/card0), if it is the NVIDIA DRM driver (any other driver
+ * stops the run with exit 1 before a private ioctl is sent). The live NVKMS part (modeset, permission grant) runs
+ * only for the bare run (no option, no node): NVKMS device 0 cannot be tied to a DRM node, so with --card,
+ * --connector or a positional node it is skipped with the reason on stderr and the run fails; the bare run needs
+ * GET_DEV_INFO to succeed and the NVIDIA display functions in /sys/bus/pci/devices to be read completely (one, or
+ * none with the virtual device).
  */
 
 #include <drm/drm.h>
@@ -338,7 +340,6 @@ struct smoke_result {
 	struct drm_mode_modeinfo first_mode;
 	uint32_t dpy_id;
 	int gpu_id_known; /* GET_DEV_INFO succeeded: gpu_id is the GPU of the DRM node */
-	uint32_t modeset_dpy; /* --connector run: the verified display ID the NVKMS checks must use; 0 = first connected connector */
 	uint64_t unique_id_1;
 	uint64_t unique_id_2;
 };
@@ -1465,10 +1466,8 @@ static int nvkms_call(int ms_fd, uint32_t cmd, void *buf, uint32_t sz)
 }
 
 /* Physical GPUs: the first connector is often an unconnected DP/eDP, unlike the always-connected virtual DP of a
- * headless device. Returns the first connector handle whose dpy reports connected (and equals want_dpy when that is
- * nonzero), or 0. */
-static uint32_t nvkms_first_connected_conn(int ms_fd, uint32_t dev_h, uint32_t disp_h, uint32_t nconns,
-					   uint32_t want_dpy)
+ * headless device. Returns the first connector handle whose dpy reports connected, or 0. */
+static uint32_t nvkms_first_connected_conn(int ms_fd, uint32_t dev_h, uint32_t disp_h, uint32_t nconns)
 {
 	uint8_t sbuf[44], *dbuf = calloc(1, 37160);
 	uint32_t h, found = 0;
@@ -1485,8 +1484,6 @@ static uint32_t nvkms_first_connected_conn(int ms_fd, uint32_t dev_h, uint32_t d
 		if (nvkms_call(ms_fd, 3, sbuf, sizeof(sbuf)) != 0)
 			continue;
 		memcpy(&dpy, sbuf + 12, 4);
-		if (want_dpy && dpy != want_dpy)
-			continue;
 		memset(dbuf, 0, 37160);
 		memcpy(dbuf + 0, &dev_h, 4);
 		memcpy(dbuf + 4, &disp_h, 4);
@@ -1499,6 +1496,9 @@ static uint32_t nvkms_first_connected_conn(int ms_fd, uint32_t dev_h, uint32_t d
 }
 
 /* NVIDIA DRM cards (cardN, not cardN-<connector>) under root. */
+/* PCI devices root; a variable only so a test can point it at a temporary tree */
+static const char *pci_devices_root = "/sys/bus/pci/devices";
+
 /* NVIDIA display-class PCI functions (vendor 0x10de, class 0x03xxxx); -1 when anything could not be read */
 static int count_nvidia_display_functions(const char *root)
 {
@@ -1508,12 +1508,16 @@ static int count_nvidia_display_functions(const char *root)
 
 	if (!d)
 		return -1;
-	while ((e = readdir(d)) != NULL) {
+	for (;;) {
 		char path[512], vendor[32], cls[32];
 		FILE *f;
 		unsigned long v, c;
 		char *end;
 
+		errno = 0;
+		e = readdir(d);
+		if (!e)
+			break;
 		if (e->d_name[0] == '.')
 			continue;
 		snprintf(path, sizeof(path), "%s/%s/vendor", root, e->d_name);
@@ -1521,8 +1525,7 @@ static int count_nvidia_display_functions(const char *root)
 		if (!f || !fgets(vendor, sizeof(vendor), f)) {
 			if (f)
 				fclose(f);
-			closedir(d);
-			return -1;
+			goto bad;
 		}
 		fclose(f);
 		v = strtoul(vendor, &end, 16);
@@ -1544,6 +1547,8 @@ static int count_nvidia_display_functions(const char *root)
 		if ((c >> 16) == 0x03)
 			n++;
 	}
+	if (errno)
+		goto bad;
 	closedir(d);
 	return n;
 bad:
@@ -1552,23 +1557,25 @@ bad:
 }
 
 /*
- * The only gate in front of the live NVKMS part (modeset, permission grant). NVKMS device 0 cannot be tied to
- * the DRM node, so the live part runs only when: the DRM node was opened and GET_DEV_INFO succeeded on it,
- * the NVIDIA display functions on the PCI bus were read completely and there are at most one, and a
- * --connector run has its verified display ID.
+ * The gate in front of the live NVKMS part (modeset, permission grant). NVKMS device 0 cannot be tied to a DRM
+ * node, so the part runs only for the bare run (no --card, --connector or node argument), when GET_DEV_INFO
+ * succeeded on the NVIDIA DRM node and the NVIDIA display functions on the PCI bus were read completely: one, or
+ * none with the virtual device. A named card, connector or node gets no live NVKMS part.
  */
-static const char *live_nvkms_refusal(const struct smoke_result *r, const char *want_connector, int nvidia_gpus)
+static const char *live_nvkms_refusal(const struct smoke_result *r, int named, int nvidia_gpus)
 {
+	if (named)
+		return "NVKMS is not covered for a named card, connector or node (NVKMS device 0 cannot be tied to it)";
 	if (!r->open_drm)
 		return "the DRM node was not opened";
 	if (!r->gpu_id_known)
-		return "GET_DEV_INFO failed on the DRM node: it is not known to be an NVIDIA node";
+		return "GET_DEV_INFO failed on the DRM node";
 	if (nvidia_gpus < 0)
 		return "the PCI devices could not be read completely";
 	if (nvidia_gpus > 1)
 		return "more than one NVIDIA GPU is present and the NVKMS device cannot be tied to the DRM node";
-	if (want_connector && want_connector[0] != '\0' && !r->modeset_dpy)
-		return "no verified display ID for the connector";
+	if (nvidia_gpus == 0 && !virtual_device(r))
+		return "a real GPU answered but no NVIDIA display function was found on the PCI bus";
 	return NULL;
 }
 
@@ -1664,11 +1671,8 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (valid_dpys == 0 || nconns < 1 || conn_h == 0)
 			MS_FAIL(7);
 		if (!virtual_device(r)) {
-			uint32_t c = nvkms_first_connected_conn(ms_fd, dev_h, disp_h, nconns, r->modeset_dpy);
+			uint32_t c = nvkms_first_connected_conn(ms_fd, dev_h, disp_h, nconns);
 
-			/* a --connector run must not fall back to another connector: it would report one and test another */
-			if (!c && r->modeset_dpy)
-				MS_FAIL(99);
 			if (c)
 				conn_h = c;
 		}
@@ -1693,9 +1697,6 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			      ctype != 0u || sigfmt != 3u)))
 				MS_FAIL(9);
 		}
-		/* the display NVKMS reports must be the one --connector named, whatever the GPU ID says */
-		if (r->modeset_dpy && rep_dpy != r->modeset_dpy)
-			MS_FAIL(99);
 		dpy_id = rep_dpy;
 
 		memset(dbuf, 0, sizeof(dbuf));
@@ -2417,31 +2418,26 @@ out:
 	return ok;
 }
 
-static void run_live_part(int fd, const char *ms_override, const char *want_connector, int conn_ok,
-			  int nvidia_gpus, struct smoke_result *r)
+static void run_live_part(int fd, const char *ms_override, int named, int conn_ok, int nvidia_gpus,
+			  struct smoke_result *r)
 {
-	const char *refusal;
+	const char *refusal = live_nvkms_refusal(r, named, nvidia_gpus);
 	uint32_t perm_dpy;
 
-	r->modeset_dpy = (want_connector && want_connector[0] != '\0') ? r->dpy_id : 0;
-	refusal = live_nvkms_refusal(r, want_connector, nvidia_gpus);
-	if (want_connector && want_connector[0] != '\0' && !(conn_ok && r->dpy_conn_roundtrip))
-		fprintf(stderr, "connector '%s' has no verified display route: skipping the NVKMS modeset check\n",
-			want_connector);
-	else if (refusal)
-		fprintf(stderr, "skipping the NVKMS modeset check: %s\n", refusal);
+	if (refusal) {
+		fprintf(stderr, "skipping the NVKMS modeset and permission checks: %s\n", refusal);
+		return;
+	}
+	r->modeset_ioctl = check_modeset_ioctl(ms_override, fd, r);
+	if (!r->modeset_path[0]) {
+		fprintf(stderr, "no NVKMS node could be opened: skipping the permission check\n");
+		return;
+	}
+	perm_dpy = permission_dpy_id(r, conn_ok, NULL);
+	if (perm_dpy)
+		r->drm_permissions = check_drm_permissions(fd, r->modeset_path, perm_dpy);
 	else
-		r->modeset_ioctl = check_modeset_ioctl(ms_override, fd, r);
-	perm_dpy = refusal ? 0 : permission_dpy_id(r, conn_ok, want_connector);
-	if (refusal)
-		fprintf(stderr, "skipping the permission check: %s\n", refusal);
-	else if (perm_dpy)
-		r->drm_permissions = check_drm_permissions(
-			fd,
-			r->modeset_path[0] ? r->modeset_path : "/dev/nvidia-rs-modeset",
-			perm_dpy);
-	else
-		fprintf(stderr, "no verified display ID from DRM for the checked connector: skipping the permission check\n");
+		fprintf(stderr, "no verified display ID from DRM: skipping the permission check\n");
 }
 
 int main(int argc, char **argv)
@@ -2521,6 +2517,13 @@ int main(int argc, char **argv)
 
 		r.open_drm = 1;
 		r.version = check_version(fd, &r);
+		if (!r.version) {
+			/* another driver (an AMD or Intel panel) answers the private ioctls below too: stop here */
+			fprintf(stderr, "%s: the DRM driver is \"%s\", not the NVIDIA one: nothing else is checked\n",
+				drm_path, r.driver_name);
+			close(fd);
+			return 1;
+		}
 		r.client_caps = check_client_caps(fd);
 		conn_ok = check_resources_and_connector(fd, &r, want_connector);
 		r.dumb_fb = check_dumb_fb(fd);
@@ -2536,9 +2539,8 @@ int main(int argc, char **argv)
 		r.unique_id = check_unique_id(fd, drm_path, &r);
 		r.gem_export_dmabuf = check_gem_export_dmabuf(fd, drm_path);
 		r.atomic_modeset_vblank = check_atomic_modeset_vblank(fd, &r);
-		/* A requested connector that is absent, or whose display ID does not round-trip, must not fall through to
-		 * live NVKMS operations: refuse the modeset (it stays 0, so the run fails). */
-		run_live_part(fd, ms_override, want_connector, conn_ok, count_nvidia_display_functions("/sys/bus/pci/devices"), &r);
+		run_live_part(fd, ms_override, card_explicit || pos > 0 || want_connector != NULL, conn_ok,
+			      count_nvidia_display_functions(pci_devices_root), &r);
 		close(fd);
 	} else {
 		fprintf(stderr, "cannot open %s: the NVKMS modeset check is not run without a DRM node\n", drm_path);

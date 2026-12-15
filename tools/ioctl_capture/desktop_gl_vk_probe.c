@@ -8,12 +8,13 @@
  *   mkdir -p target && gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl
  *
  * Usage:
- *   desktop-gl-vk-probe [drm_render_node] [--egl-device] [--only-gles|--only-vk|--with-vk]
+ *   desktop-gl-vk-probe [drm_render_node | --egl-device] [--only-gles|--only-vk|--with-vk]
  *                       [--expect-renderer "<substring>"] [--dry-run]
  * Without --expect-renderer the probe only claims that some device rendered the expected pixels (any GPU, AMD or llvmpipe
  * included); pass the NVIDIA name to prove which one.
  * A bare invocation (or a render node alone) is GBM GLES only. Vulkan selects its own device, so it
  * runs only when asked: --only-vk, or --with-vk for GLES followed by Vulkan (neither takes a render node).
+ * A render node and --egl-device exclude each other (exit 2).
  * --dry-run validates the arguments, prints the plan and exits without opening any device.
  */
 #define _GNU_SOURCE
