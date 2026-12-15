@@ -286,7 +286,7 @@ def build_guest_probe_command(workload_cmd: str) -> str:
     )
     # Newlines (not ';') delimit the workload so a trailing ';' or '# comment' cannot swallow the probes.
     # dmesg -n 1 + leading newline keep kernel console lines out of the captured XML/hwmon blocks.
-    return f"(\n{workload_cmd}\nWL_RC=$?\ndmesg -n 1 2>/dev/null\necho\n{smi_probe}\n{hwmon_probe}\nexit $WL_RC\n)"
+    return f"(\n{workload_cmd}\nWL_RC=$?\nPK=$(cut -f1 /proc/sys/kernel/printk 2>/dev/null)\ndmesg -n 1 2>/dev/null\necho\n{smi_probe}\n{hwmon_probe}\n[ -n \"$PK\" ] && dmesg -n \"$PK\" 2>/dev/null\nexit $WL_RC\n)"
 
 
 def resolve_default_workload_cmd() -> str:
@@ -490,6 +490,8 @@ def main(argv: list[str] | None = None) -> int:
 
     bdfs = list(args.bdf) if args.bdf else ["0000:b3:00.0"]
 
+    if not args.compare_only and (args.stock_report or args.rust_report or args.stock_log or args.rust_log):
+        ap.error("--stock-report/--rust-report/--stock-log/--rust-log require --compare-only")
     if args.compare_only:
         if not (args.stock_report and args.rust_report):
             ap.error("--compare-only requires --stock-report and --rust-report")
@@ -497,8 +499,10 @@ def main(argv: list[str] | None = None) -> int:
         r_rep = json.loads(Path(args.rust_report).read_text())
         if s_rep.get("bdfs") and r_rep.get("bdfs") and s_rep["bdfs"] != r_rep["bdfs"]:
             ap.error(f"stock and rust reports cover different GPUs: {s_rep['bdfs']} vs {r_rep['bdfs']}")
+        captured_bdfs = r_rep.get("bdfs") or s_rep.get("bdfs")
+        if args.bdf and isinstance(captured_bdfs, list) and captured_bdfs and list(args.bdf) != captured_bdfs:
+            ap.error(f"--bdf {list(args.bdf)} does not match the captured bdfs {captured_bdfs}")
         if not args.bdf:
-            captured_bdfs = r_rep.get("bdfs") or s_rep.get("bdfs")
             if isinstance(captured_bdfs, list) and captured_bdfs:
                 bdfs = [str(b) for b in captured_bdfs]
         s_log_path = Path(args.stock_log or s_rep.get("log", ""))

@@ -287,6 +287,25 @@ class VfioParityDiffTests(unittest.TestCase):
             vdiff.main(["--bdf", "0000:01:00.0", "--bdf", "0000:02:00.0"])
         arm.assert_not_called()
 
+    def test_compare_inputs_without_compare_only_are_rejected(self) -> None:
+        with mock.patch.object(vdiff, "run_vfio_arm") as arm, self.assertRaises(SystemExit):
+            vdiff.main(["--stock-report", "a.json"])
+        arm.assert_not_called()
+
+    def test_compare_only_explicit_bdf_must_match_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "l.log").write_text("x")
+            f = p / "a.json"
+            f.write_text(json.dumps({"passed": True, "log": str(p / "l.log"), "bdfs": ["0000:01:00.0"]}))
+            with self.assertRaises(SystemExit):
+                vdiff.main(["--compare-only", "--bdf", "0000:09:00.0", "--stock-report", str(f), "--rust-report", str(f), "-o", str(p / "o.json")])
+
+    def test_probe_restores_console_loglevel(self) -> None:
+        cmd = vdiff.build_guest_probe_command("true")
+        self.assertIn("PK=$(cut -f1 /proc/sys/kernel/printk", cmd)
+        self.assertLess(cmd.index("dmesg -n 1"), cmd.index('dmesg -n "$PK"'))
+
     def test_run_vfio_arm_ignores_stale_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rep = Path(td) / "r.json"

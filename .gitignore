@@ -23,6 +23,8 @@ __pycache__/
 /reports/stock-*.json
 /reports/stock-*.txt
 /reports/vfio-guest-*.json
+/reports/vfio-parity-run-*.json
+/reports/vfio-parity-run-*.log
 /reports/vfio-guest-*.log
 
 /_stage/
