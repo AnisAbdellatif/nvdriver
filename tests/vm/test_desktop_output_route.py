@@ -11,11 +11,20 @@ FIXTURE = r'''
 #include <stdarg.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <string.h>
+static int guarded_open(const char *path, int flags, ...) {
+    /* no test path may reach a real device node */
+    assert(strncmp(path, "/dev/", 5) != 0 && strncmp(path, "/sys/", 5) != 0);
+    return open(path, flags);
+}
 static int mock_ioctl(int fd, unsigned long op, ...);
 #define ioctl mock_ioctl
 #define main desktop_smoke_main
+#define open guarded_open
 #include "tools/desktop_drm_smoke.c"
 #undef main
+#undef open
 
 static int all_disconnected, active_encoder, grow_modes = 1, both_connected, dev_info_fail, nvkms_cmd4_seen;
 static uint32_t atomic_plane;
@@ -98,7 +107,8 @@ static int mock_ioctl(int fd, unsigned long op, ...) {
         else if (q->cmd == 6) b[0x818 + 0x084] = (h == 0x101 || h == 0x103);   /* handles 1 and 3 are connected */
         else return -1;                /* the sequence past the display-ID check is not simulated */
     } else {
-        abort();
+        errno = ENOTTY;               /* DRM permission ioctls and the rest are not simulated */
+        return -1;
     }
     return 0;
 }
@@ -149,32 +159,84 @@ int main(void) {
         char tmpl[] = "./ms-XXXXXX", root[] = "./drm-XXXXXX", p[256];
         int mfd = mkstemp(tmpl);
         assert(mfd >= 0); close(mfd);
-        /* GET_DEV_INFO failing leaves the GPU ID unknown: a --connector run is refused */
+        /* GET_DEV_INFO failing leaves the GPU ID unknown */
         dev_info_fail = 1;
         assert(!check_dev_info(-1, &g) && !g.gpu_id_known);
-        g.modeset_dpy = 0x103;
-        assert(live_nvkms_refusal(&g, "DP-2", 1) != NULL);
-        assert(live_nvkms_refusal(&g, NULL, 1) == NULL);       /* the unfiltered run keeps working */
         dev_info_fail = 0;
         assert(check_dev_info(-1, &g) && g.gpu_id_known && g.gpu_id == 7);
-        assert(live_nvkms_refusal(&g, "DP-2", 1) == NULL);     /* the good case */
-        assert(live_nvkms_refusal(&g, "DP-2", 2) != NULL);     /* another GPU could be the NVKMS device */
-        assert(live_nvkms_refusal(&g, NULL, 2) != NULL);
-        g.modeset_dpy = 0;
-        assert(live_nvkms_refusal(&g, "DP-2", 1) != NULL);     /* no verified display ID */
-        /* NVIDIA cards are counted, connectors and other vendors are not */
+        /* gate table: the good case runs, each condition alone refuses */
+        {
+            struct smoke_result t = {0};
+            t.open_drm = 1; t.gpu_id_known = 1; t.gpu_id = 7; t.modeset_dpy = 0x103;
+            assert(live_nvkms_refusal(&t, "DP-2", 1) == NULL);
+            assert(live_nvkms_refusal(&t, NULL, 1) == NULL);
+            assert(live_nvkms_refusal(&t, NULL, 0) == NULL);        /* no PCI NVIDIA display function (guest) */
+            assert(live_nvkms_refusal(&t, "DP-2", 2) != NULL);       /* more than one GPU */
+            assert(live_nvkms_refusal(&t, NULL, 2) != NULL);
+            assert(live_nvkms_refusal(&t, NULL, -1) != NULL);        /* PCI read error is a refusal, not 0 */
+            t.modeset_dpy = 0;
+            assert(live_nvkms_refusal(&t, "DP-2", 1) != NULL);       /* no verified display ID */
+            assert(live_nvkms_refusal(&t, NULL, 1) == NULL);         /* ... only matters for --connector */
+            t.modeset_dpy = 0x103; t.gpu_id_known = 0;
+            assert(live_nvkms_refusal(&t, NULL, 1) != NULL);         /* GET_DEV_INFO failed, with or without options */
+            assert(live_nvkms_refusal(&t, "DP-2", 1) != NULL);
+            t.gpu_id_known = 1; t.open_drm = 0;
+            assert(live_nvkms_refusal(&t, NULL, 1) != NULL);         /* the DRM node was not opened */
+            t.gpu_id = 0;
+            assert(virtual_device(&t));
+            t.gpu_id_known = 0;
+            assert(!virtual_device(&t));                              /* unknown is never virtual */
+        }
+        /* PCI census: NVIDIA display-class functions only; any read error is -1 */
         assert(mkdtemp(root));
         {
-            const char *cards[][2] = {{"card0", "0x1002"}, {"card1", "0x10de"}, {"card2", "0x10de"}, {"card1-DP-1", "0x10de"}};
-            for (int k = 0; k < 4; k++) {
+            const char *devs[][3] = {{"0000:01:00.0", "0x10de", "0x030000"}, {"0000:01:00.1", "0x10de", "0x040300"},
+                                     {"0000:02:00.0", "0x1002", "0x030000"}};
+            for (int k = 0; k < 3; k++) {
                 FILE *f;
-                snprintf(p, sizeof(p), "%s/%s", root, cards[k][0]); mkdir(p, 0700);
-                snprintf(p, sizeof(p), "%s/%s/device", root, cards[k][0]); mkdir(p, 0700);
-                snprintf(p, sizeof(p), "%s/%s/device/vendor", root, cards[k][0]);
-                f = fopen(p, "w"); assert(f); fputs(cards[k][1], f); fclose(f);
+                snprintf(p, sizeof(p), "%s/%s", root, devs[k][0]); mkdir(p, 0700);
+                snprintf(p, sizeof(p), "%s/%s/vendor", root, devs[k][0]);
+                f = fopen(p, "w"); assert(f); fputs(devs[k][1], f); fclose(f);
+                snprintf(p, sizeof(p), "%s/%s/class", root, devs[k][0]);
+                f = fopen(p, "w"); assert(f); fputs(devs[k][2], f); fclose(f);
             }
+            assert(count_nvidia_display_functions(root) == 1);
+            assert(count_nvidia_display_functions("/nonexistent/pci") == -1);
+            snprintf(p, sizeof(p), "%s/0000:03:00.0", root); mkdir(p, 0700);   /* a device without a vendor file */
+            assert(count_nvidia_display_functions(root) == -1);
+            snprintf(p, sizeof(p), "%s/0000:03:00.0/vendor", root);
+            { FILE *f = fopen(p, "w"); assert(f); fputs("0x10de", f); fclose(f); }
+            assert(count_nvidia_display_functions(root) == -1);               /* NVIDIA without a class file */
+            snprintf(p, sizeof(p), "%s/0000:03:00.0/class", root);
+            { FILE *f = fopen(p, "w"); assert(f); fputs("0x038000", f); fclose(f); }
+            assert(count_nvidia_display_functions(root) == 2);                /* 3D controller counts */
+            { FILE *f = fopen(p, "w"); assert(f); fputs("junk", f); fclose(f); }
+            assert(count_nvidia_display_functions(root) == -1);
         }
-        assert(count_nvidia_cards(root) == 2 && count_nvidia_cards("/nonexistent") == 0);
+        /* run_live_part: main's single call into the gate, with the display ID handed to NVKMS */
+        {
+            struct smoke_result m;
+            int gp[] = {1, 0, 2, -1};
+            for (int k = 0; k < 4; k++) {
+                memset(&m, 0, sizeof(m));
+                m.open_drm = 1; m.gpu_id_known = 1; m.gpu_id = 7; m.dpy_id = 0x103; m.dpy_conn_roundtrip = 1;
+                nvkms_cmd4_seen = 0;
+                run_live_part(-1, tmpl, "DP-2", 1, gp[k], &m);
+                assert(m.modeset_dpy == 0x103);
+                assert(!!nvkms_cmd4_seen == (gp[k] == 1 || gp[k] == 0));
+                assert((gp[k] == 1 || gp[k] == 0) || (!m.modeset_ioctl && !m.drm_permissions && !m.modeset_path[0]));
+            }
+            memset(&m, 0, sizeof(m));
+            m.open_drm = 1; m.gpu_id_known = 0; m.dpy_id = 0x103; m.dpy_conn_roundtrip = 1;
+            nvkms_cmd4_seen = 0;
+            run_live_part(-1, tmpl, NULL, 1, 1, &m);                       /* GET_DEV_INFO failed, no options */
+            assert(!nvkms_cmd4_seen && !m.modeset_path[0]);
+            memset(&m, 0, sizeof(m));
+            m.open_drm = 1; m.gpu_id_known = 1; m.gpu_id = 7;
+            nvkms_cmd4_seen = 0;
+            run_live_part(-1, tmpl, NULL, 1, 1, &m);                       /* unfiltered, single GPU: runs */
+            assert(nvkms_cmd4_seen && m.modeset_dpy == 0);
+        }
         /* check_modeset_ioctl must be given, and must use, the verified display ID */
         {
             struct smoke_result m = {0};
@@ -187,8 +249,8 @@ int main(void) {
             (void)check_modeset_ioctl(tmpl, -1, &m); assert(!nvkms_cmd4_seen);
             nvkms_cmd4_seen = 0; m.modeset_dpy = 0;                /* unfiltered: first connected connector */
             (void)check_modeset_ioctl(tmpl, -1, &m); assert(nvkms_cmd4_seen);
-            /* GPU ID unknown (not a virtual device): the reported display must still equal the requested one */
-            m.gpu_id = 0; m.gpu_id_known = 0;
+            /* virtual device: the reported display must still equal the requested one */
+            m.gpu_id = 0; m.gpu_id_known = 1;
             nvkms_cmd4_seen = 0; m.modeset_dpy = 0x103;            /* the device reports connector 1 = display 0x101 */
             (void)check_modeset_ioctl(tmpl, -1, &m); assert(!nvkms_cmd4_seen);
             nvkms_cmd4_seen = 0; m.modeset_dpy = 0x101;
