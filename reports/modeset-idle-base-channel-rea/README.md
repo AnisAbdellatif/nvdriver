@@ -3,12 +3,21 @@
 Target: stock 580.178.04 `nvidia-modeset` (`target/stock-580-kmods/nvidia-modeset/nv-modeset-kernel.o_binary`,
 sha256 `9a8640a8f49c88cfcc0773d728d6b2a28b877794c95ec63a5e950b2d8385a83d`). Source cross-check: NVIDIA/open-gpu-kernel-modules
 tag `580.178.04` (an oracle for values, not copied code). Categories: `[D]` static decompile of the closed binary,
-`[S]` open-gpu source at the same tag. Nothing here was run on hardware.
+`[S]` open-gpu source at the same tag. The stock driver was not run for any of this. The two captures at the end are of this
+replacement driver (guest VM, and a physical GPU in a VFIO guest); they are not evidence of stock behaviour.
 
 ## Wire layout [D]
 - ioctl table `_nv002458kms` (rodata 0x11d7e0, 72-byte entries); entry 14: paramSize `0x24`, copy-in `0x14` at +0, copy-out `0x10` at +0x14; handler `.text+0x1cb0`.
 - Handler reads `deviceHandle` at +0 and `subDevicesPerHead[head]` at +4+4*head (head 0..3), zeroes 16 bytes at +0x14 on every pass and ORs `1<<sd` into `+0x14+4*head` for each head still busy. There is no disp handle and no mask range check.
 - [S] `nvkms.c` `IdleBaseChannel`/`IdleBaseChannelAll`/`IdleBaseChannelCheckIdle` (lines 2438-2545): same flow; `nvkms.c` `IdleBaseChannel`: unknown device handle or a caller below `nvKmsOpenDevHasSubOwnerPermissionOrBetter` returns FALSE; `nvidia-modeset-linux.c:1515` maps FALSE to `-EPERM`.
+
+## Callers [D][S]
+- `.text+0x1cb0` tests pOpenDev byte `+0xe50` (privileged) before the owner `pDevEvo[0x4e]` and sub-owner checks [D]. Every
+  ioctl client is allocated with that flag FALSE (`nvkms.c:1404`); only NVKMS's internal open has it (`nvkms-evo.c:9241`) [S].
+  So for ioctl callers the gate is owner or sub-owner, as here: the modeset owner and a committed SUB_OWNER acquire
+  (`has_permission`: in use, not pending, acquirer == this file) pass.
+- `deviceHandle == 0`: the stock handle lookup fails, so the ioctl returns `-EPERM` [D]; the validator no longer
+  rejects it with `-EINVAL`. A handle freed by another thread during the call gives `-EPERM` too.
 
 ## Timeout and result [D][S]
 - Poll loop: 2,000,000 us (`0x1e8480`) with `nvkms_yield()`; `0xbebc200` (200 s) when pDevEvo field `0x272` is neither 0 nor 7 (simulation platform in `nvExceedsTimeoutUSec`). After the timeout the function returns TRUE with the last pass's reply.
@@ -24,12 +33,6 @@ tag `580.178.04` (an oracle for values, not copied code). Categories: `[D]` stat
 
 ## Not established
 - RM `GET_CHANNEL_INFO` vs `PUT == GET` equivalence on silicon (needs a capture of both while a flip is in flight).
-- Privileged openers: stock admits them (`.text+0x1cb0` tests pOpenDev byte `+0xe50` before the owner `pDevEvo[0x4e]` and
-  sub-owner checks) [D]. This driver does not track that flag for any NVKMS gate, so a privileged non-owner gets `-EPERM`
-  here (`shortcut:` in the handler). The modeset owner and a committed SUB_OWNER acquire (`has_permission`: in use, not
-  pending, acquirer == this file) pass.
-- `deviceHandle == 0`: the stock handle lookup fails, so the ioctl returns `-EPERM` [D]; the validator no longer
-  rejects it with `-EINVAL`.
 
 ## Guest VM capture (emulated device, no host GPU)
 `NV_RS_VMLINUZ=target/vm/vmlinuz python3 tools/vm/run_desktop_drm_guest.py` (QEMU/KVM guest, project modules built from this
@@ -38,7 +41,7 @@ oops. Stage 41 now requires cmd 14 to return 0, each reply word at +20 to be 0 o
 virtual device. This exercises the wire layout, owner gate and no-hardware path in a real kernel. It does not exercise a busy
 channel, and it cannot compare RM `GET_CHANNEL_INFO` with `PUT`/`GET` (the emulated device has no display RM).
 
-## Physical-GPU capture (RTX 4070 Laptop, VFIO guest, rust driver) [T-replacement]
+## Physical-GPU capture (RTX 4070 Laptop, VFIO guest, this replacement driver)
 
 `tools/vm/window_chan_sampler.c` maps BAR0 and prints `<CLOCK_MONOTONIC ns> win put get` for windows 0..3 (`BAR0+0x690000+win*0x1000`, +0 PUT, +4 GET) on every change. Run in the guest beside `desktop_drm_smoke`.
 

@@ -9031,11 +9031,10 @@ static long nv_rs_modeset_check_lut_notifier(struct nv_rs_modeset_file *f,
 }
 
 /* [D] stock IdleBaseChannel (.text+0x1cb0, 580.178.04) returns FALSE, which nvkms_ioctl_common maps to -EPERM,
- * for an unknown device handle (handle 0 included) or a caller that is neither privileged (pOpenDev byte +0xe50),
- * the modeset owner (pDevEvo[0x4e]) nor the sub-owner. nv_rs_nvkms_perm_has is called under f->lock, as the other
- * SUB_OWNER-admitting gates do; it matches only a committed SUB_OWNER acquire by this file.
- * shortcut: privileged openers get -EPERM because no NVKMS gate here models the per-open-dev privilege flag;
- * admit them once that flag is tracked. */
+ * for an unknown device handle (handle 0 included) or a caller that is neither the modeset owner
+ * (pDevEvo[0x4e]) nor the sub-owner. nv_rs_nvkms_perm_has is called under f->lock, as the other
+ * SUB_OWNER-admitting gates do; it matches only a committed SUB_OWNER acquire by this file. Stock also admits a
+ * privileged open (pOpenDev byte +0xe50), but only NVKMS's internal one has that flag, never an ioctl client. */
 static bool nv_rs_modeset_file_is_owner(struct nv_rs_modeset_file *f, u32 device_handle)
 {
 	struct nv_rs_kms_device_slot *dev;
@@ -9093,8 +9092,9 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 		return rc;
 	if (!nv_rs_modeset_file_is_owner(f, req[0]))
 		return -EPERM;
+	/* The handle was freed since the owner check: unknown handle, as above. */
 	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev))
-		return -ENODEV;
+		return -EPERM;
 	/* [D] stock returns TRUE with the reply zeroed when the device has no display (no pDispEvo). */
 	if (!kms_dev) {
 		memset(stop, 0, sizeof(stop));

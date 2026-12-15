@@ -21,11 +21,11 @@ typedef long long ktime_t;
 #define __iomem
 #define copy_from_user(d, s, n) (memcpy(d, s, n), 0)
 #define copy_to_user copy_from_user
-#define mutex_lock(l) ((void)(l))
-#define mutex_unlock(l) ((void)(l))
+#define mutex_lock(l) assert((*(l))++ == 0)
+#define mutex_unlock(l) assert(--(*(l)) == 0)
 #define NV_UDISP_CHANNEL_STRIDE 0x1000U
 #define readl(a) (*(volatile u32 *)(a))
-#define usleep_range(a, b) ((void)0)
+static u32 *drain; /* channel control block that goes idle while the ioctl sleeps */
 static ktime_t now_us;
 static ktime_t ktime_get(void) { return now_us += 700000; } /* each poll "takes" 0.7 s */
 #define ktime_add_us(t, us) ((t) + (us))
@@ -35,6 +35,8 @@ struct nv_rs_kms_device { void *disp_bar0; bool hw_channels_ready; u32 num_heads
 struct nv_rs_kms_device_slot { u32 handle, rm_device_id; };
 struct nv_rs_modeset_file { struct nv_rs_kms_device *dev; bool owner; bool sub_owner; int lock; struct nv_rs_kms_device_slot slot; };
 static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;
+static void usleep_range(int a, int b) { (void)a; (void)b; assert(!nv_rs_kms_lock); if (drain) drain[0] = drain[1]; }
+static bool freed; /* the handle goes away between the owner check and the lookup */
 static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_rs_modeset_file *f, u32 h) { return h == 1 ? &f->slot : NULL; }
 static bool nv_rs_modeset_is_owner_locked(const struct nv_rs_modeset_file *f, const struct nv_rs_kms_device_slot *d) { (void)d; return f->owner; }
 static u8 nv_rs_nvkms_perm_has(u64 file, u32 id, u32 type) { (void)id; return type == 3u && ((struct nv_rs_modeset_file *)(uintptr_t)file)->sub_owner; }
@@ -45,7 +47,7 @@ static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h, v
 					  struct nv_rs_kms_device **out)
 {
 	(void)a; (void)b; (void)c;
-	if (h != 1) return false;
+	if (h != 1 || freed) return false;
 	*out = f->dev;
 	return true;
 }
@@ -71,7 +73,15 @@ int main(void) {
     dev.heads[0].active = true;
     now_us = 0; RUN(1, 1, 0);
     assert(rc == 0 && args[5] == 1 && args[6] == 0 && args[7] == 0 && args[8] == 0 && args[1] == 1);
-    assert(now_us >= 2000000LL);
+    assert(now_us >= 2000000LL && now_us <= 2800000LL);
+    /* busy on the first pass, drained on the second: idle, well before the timeout */
+    drain = ctrl(&dev, 0);
+    now_us = 0; RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && now_us < 2000000LL);
+    drain = 0; ctrl(&dev, 0)[0] = 0;
+    /* subdevice 1 only: no such subdevice here, not polled as subdevice 0 */
+    now_us = 0; RUN(1, 2, 0); assert(rc == 0 && args[5] == 0 && now_us < 2000000LL);
+    /* a head beyond num_heads is not polled */
+    dev.num_heads = 0; RUN(1, 1, 0); assert(rc == 0 && args[5] == 0); dev.num_heads = 4;
     /* idle committed head */
     ctrl(&dev, 0)[1] = 0;
     now_us = 0; RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && now_us < 2000000LL);
@@ -91,6 +101,7 @@ int main(void) {
     now_us = 0; RUN(1, 0, 1); assert(rc == 0 && args[6] == 0 && now_us < 2000000LL);
     dev.win_ready[1] = true; dev.heads[1].active = false;
     /* errors */
+    freed = true; closes = 0; RUN(1, 1, 0); assert(rc == -EPERM && closes == 0); freed = false;
     RUN(2, 1, 0); assert(rc == -EPERM); /* stock: unknown device handle returns FALSE -> -EPERM */
     RUN(0, 1, 0); assert(rc == -EPERM); /* stock: handle 0 is never found -> FALSE -> -EPERM */
     f.owner = false; closes = 0; RUN(1, 1, 0); assert(rc == -EPERM && closes == 0 && args[5] == 0xaa);
