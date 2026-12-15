@@ -4126,7 +4126,7 @@ int main(void) {{
     dev.heads[0].hw_dsc_enabled = true;
     dev.heads[0].hw_dpy_id = 0x2000U;
     ko_before = detach_kickoff_calls;
-    u32 lt_before = link_train_calls, core_class = dev.caps.core_channel_class;
+    u32 lt_before = link_train_calls;
     mock_validate_mode_rc = -EINVAL;
     c.head = 0U; c.enable = 1U; c.dpy_id = 0x2000U; c.mode.pixel_clock_khz = 1188000U;
     assert(kms_hw_commit_head(&dev, &c) == -EINVAL);
@@ -4165,12 +4165,18 @@ int main(void) {{
         assert(kms_hw_commit_head(&dev, &c) == -EINVAL && link_train_calls == lt_before + how);
         c.sink_epoch--;
         assert(kms_hw_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && !dev.heads[0].hw_detach_pending);
-        dev.heads[0].hw_max_px = 1U; /* forces a modeset on the lit head */
+        u32 max_px = dev.heads[0].hw_max_px;
+        dev.heads[0].hw_max_px = max_px + 1U; /* forces a modeset on the lit head */
         ko_before = detach_kickoff_calls;
-        dev.caps.core_channel_class = 0xc57dU;
         assert(kms_hw_commit_head(&dev, &c) == -EINVAL && dev.heads[0].hw_active);
         assert(detach_kickoff_calls == ko_before);
-        dev.caps.core_channel_class = core_class;
+        /* A same-depth format flip is no modeset; the head comes back with that format too. */
+        dev.heads[0].hw_max_px = max_px;
+        c.fb_format++;
+        assert(kms_hw_commit_head(&dev, &c) == 0);
+        dev.heads[0].hw_active = false;
+        assert(kms_hw_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active);
+        c.fb_format--;
     }}
     mock_validate_mode_rc = 0;
 

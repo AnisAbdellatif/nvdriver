@@ -774,7 +774,8 @@ struct nv_rs_vblank_waiter {
 /* What a mode was validated for. No padding: compared with memcmp(). */
 struct nv_rs_kms_accepted_mode {
 	u64 sink_epoch;
-	u32 dpy_id, connector_type, sor_index, fb_format;
+	u32 dpy_id, connector_type, sor_index;
+	u32 is_10bpc; /* all that validation takes from the format; a change of it is a modeset */
 	struct nv_rs_kms_mode_timings mode;
 };
 
@@ -5804,7 +5805,7 @@ static int kms_validate_commit_locked(struct nv_rs_kms_device *dev,
 		.dpy_id = commit->dpy_id,
 		.connector_type = commit->connector_type,
 		.sor_index = commit->sor_index,
-		.fb_format = commit->fb_format,
+		.is_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format),
 		.mode = commit->mode,
 	};
 	int rc;
@@ -5821,7 +5822,7 @@ static int kms_validate_commit_locked(struct nv_rs_kms_device *dev,
 	    memcmp(&hs->accepted, &want, sizeof(want)) != 0)
 		return rc;
 	if (!hs->accepted_warned)
-		pr_warn("nvidia_rs_modeset: head %u is dark and its accepted mode now fails validation (%d) dpy=0x%x; lighting it anyway\n",
+		pr_warn("nvidia_rs_modeset: head %u is not confirmed lit: ignoring a failed validation (%d) of its last accepted mode dpy=0x%x\n",
 			commit->head, rc, commit->dpy_id);
 	hs->accepted_warned = true;
 	return 0;

@@ -372,6 +372,7 @@ struct nv_rs_kms_head_commit { u32 head, dpy_id, connector_type, sor_index, fb_f
                                struct nv_rs_kms_mode_timings mode; };
 #define BUILD_BUG_ON(x) _Static_assert(!(x), #x)
 static int warned;
+#define nvdisp_fourcc_is_10bpc(f) ((f) == 1)
 #define pr_warn(...) (warned++)
 %ACCEPTED%
 typedef struct { int v; } atomic_t;
@@ -466,6 +467,10 @@ int main(void) {
         }
     }
     assert(validated == 4 * 9 && warned == 1);
+    other = c;
+    other.fb_format = 2; /* same depth: the same configuration to validation */
+    assert(kms_validate_commit(&dev, &other) == 0 && warned == 1);
+    other.sink_epoch++;
     validate_rc = 0;
     assert(kms_validate_commit(&dev, &other) == 0); /* replaces the accepted one, logs anew */
     validate_rc = -EINVAL;
@@ -1028,6 +1033,7 @@ struct nv_rs_kms_head_state { bool hw_active, hw_detach_pending, accepted_warned
 struct nv_rs_kms_device { struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS]; };
 #define BUILD_BUG_ON(x) _Static_assert(!(x), #x)
 static int warned;
+#define nvdisp_fourcc_is_10bpc(f) ((f) == 30)
 #define pr_warn(...) (warned++)
 struct nv_rs_drm_crtc { struct drm_crtc base; u32 head; struct delayed_work flip_retry_work; int pending_lock;
     struct nv_rs_kms_head_commit pending_commit; struct drm_framebuffer *pending_primary_fb, *pending_cursor_fb;
