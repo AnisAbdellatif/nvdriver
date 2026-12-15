@@ -223,7 +223,7 @@ grep -q "AC 1 -> 0" <<<"$o" && ! grep -q unverified <<<"$o" || fail "ready print
 # State table (ready x load -> warning); the rows not listed here are covered above:
 #   ready never ............................ load running / ended -> "never printed"   (identity without ready; exits before ready)
 #   ready before the wait ends ............. running after AC -> verified; ended before AC / same interval -> "not seen running"
-#   ready after the wait, before AC ........ running after AC -> verified (late ready above); ended before AC -> "not seen running"
+#   ready after the wait, before AC ........ running after AC -> verified (late ready above); ended before AC -> "not seen running" (regression row, passes on the old script too)
 #   ready only after AC .................... running / ended -> "became ready only after the first recorded unplug"
 #   no AC transition ....................... "no AC transition was observed"
 o=$(AC_UNPLUG_READY_WAIT=1 E2E_D=8 ov 4 "$LI sleep 1; echo load_ready=1; sleep 1"); okrun "$o" "ready after wait, load ended before AC"
@@ -232,12 +232,12 @@ o=$(AC_UNPLUG_READY_WAIT=1 E2E_D=8 ov 0.5 "$LI sleep 4; echo load_ready=1; sleep
 grep -q "became ready only after the first recorded unplug" <<<"$o" || fail "ready after AC (running) not flagged as late: $o"
 o=$(AC_UNPLUG_READY_WAIT=1 E2E_D=8 ov 0.5 "$LI sleep 4; echo load_ready=1"); okrun "$o" "ready after AC, load ended"
 grep -q "became ready only after the first recorded unplug" <<<"$o" || fail "ready after AC (ended) not flagged as late: $o"
-#   ready printed, load exits between two checks (marker latched by nobody while running) -> "not seen running", never "never printed"
-o=$(ov 4 "$LI echo load_ready=1"); okrun "$o" "ready and exit between checks"
-grep -q "never printed" <<<"$o" && fail "ready-and-exit load reported as never printed: $o"
-grep -q "unverified" <<<"$o" || fail "ready-and-exit load not reported unverified: $o"
-o=$(ov 4 "$LI echo load_ready=1; sleep 1"); okrun "$o" "ready and short exit"
-grep -q "never printed" <<<"$o" && fail "short load reported as never printed: $o"
+#   ready after the last AC-online sample, before the sample that detects the unplug -> late text (same interval)
+o=$(AC_UNPLUG_READY_WAIT=1 E2E_D=10 E2E_I=3 ov 1 "$LI sleep 3; echo load_ready=1; sleep 12"); okrun "$o" "ready in the unplug sample interval"
+grep -q "AC 1 -> 0" <<<"$o" && grep -q "became ready only after the first recorded unplug (or within the sample interval" <<<"$o" || fail "ready between the unplug and its detecting sample verified overlap: $o"
+#   ready printed after the last sample, load exits: only the final latch sees it -> "no AC transition", not "never printed"
+o=$(AC_UNPLUG_READY_WAIT=1 E2E_D=3 E2E_I=2 ov 99 "$LI sleep 3.5; echo load_ready=1"); okrun "$o" "ready after the last sample"
+grep -q "no AC transition was observed" <<<"$o" || fail "ready seen only by the final latch reported wrongly: $o"
 # F3: transition recorded in the LAST sample iteration; only the final wait loop sees the load running after it
 o=$(E2E_D=4 E2E_I=2 ov 1 "$LD sleep 6"); okrun "$o" "final-loop case"; grep -q "AC 1 -> 0" <<<"$o" || fail "final-loop case: no transition recorded"
 grep -q "unverified" <<<"$o" && fail "final wait loop did not count the load running after the transition"
