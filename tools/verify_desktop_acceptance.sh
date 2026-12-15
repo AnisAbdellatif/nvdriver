@@ -47,9 +47,18 @@ check_log_absent() {
 
 run_gl_egl_gbm_probe() {
     local out
-    out="$(timeout 15 "${PROBE}" /dev/dri/renderD128)" || return $?
+    local node gles_line
+    node="$(find_nvidia_render_node)" && [ -e "${node}" ] || {
+        echo "error: NVIDIA DRM render node not found" >&2
+        return 1
+    }
+    out="$(timeout -k 2 15 "${PROBE}" "${node}")" || return $?
     printf '%s\n' "${out}" >&2
-    grep -qE 'gl_pixel=64,(12[4-9]|13[0-2]),191,255([^0-9]|$)' <<<"${out}"
+    grep -qE 'gl_pixel=64,(12[4-9]|13[0-2]),191,255([^0-9]|$)' <<<"${out}" || return 1
+    # a pixel match alone does not say which GPU rendered it: the probe's gles_result line carries the renderer
+    gles_line="$(grep -E '^gles_result=' <<<"${out}" | head -n 1 || true)"
+    [ -n "${gles_line}" ] || { echo "error: probe printed no gles_result (rebuild ${PROBE})" >&2; return 1; }
+    grep -qE '^gles_result=PASS ' <<<"${gles_line}" && grep -qE -- "${EXPECTED_GPU_PATTERN}" <<<"${gles_line}"
 }
 
 EXPECTED_GPU_PATTERN="${EXPECTED_GPU_PATTERN:-NVIDIA}"
@@ -219,8 +228,11 @@ else
 fi
 
 echo "=== 4b. OpenGL ES depth+stencil (S8Z24) clear & readback ==="
-check --gpu "gl_depth_stencil_clear" timeout 15 python3 -c '
-import ctypes
+# glvnd picks the default EGL vendor; on a hybrid laptop pin the NVIDIA one so this check tests it
+NV_EGL_VENDOR_JSON=""
+for j in /usr/share/glvnd/egl_vendor.d/10_nvidia.json /etc/glvnd/egl_vendor.d/10_nvidia.json; do [ -r "$j" ] && { NV_EGL_VENDOR_JSON="$j"; break; }; done
+check --gpu "gl_depth_stencil_clear" env -u PYTHONOPTIMIZE ${NV_EGL_VENDOR_JSON:+__EGL_VENDOR_LIBRARY_FILENAMES="${NV_EGL_VENDOR_JSON}"} EXPECTED_GPU_PATTERN="${EXPECTED_GPU_PATTERN}" timeout -k 2 15 python3 -c '
+import ctypes, os, re
 
 c_void_p = ctypes.c_void_p
 c_int = ctypes.c_int
@@ -291,6 +303,13 @@ assert surf
 ctx = egl.eglCreateContext(dpy, cfg, None, (c_int * 3)(0x3098, 2, 0x3038))
 assert ctx
 assert egl.eglMakeCurrent(dpy, surf, surf, ctx)
+# the default EGL display may be AMD/llvmpipe on a hybrid laptop: require the expected renderer
+gl.glGetString.argtypes = [c_uint]
+gl.glGetString.restype = c_char_p
+rend = (gl.glGetString(0x1F01) or b"").decode(errors="replace")
+want = os.environ["EXPECTED_GPU_PATTERN"]
+if not re.search(want, rend):
+    raise SystemExit(f"GL_RENDERER {rend!r} does not match {want!r}")
 
 def read_px():
     px = (c_ubyte * 4)()
@@ -410,7 +429,7 @@ else
 fi
 
 echo "=== 6. CUDA coexistence while GDM/Wayland active ==="
-check --gpu "cuda_coexistence_h2d_d2h" timeout 15 python3 -c '
+check --gpu "cuda_coexistence_h2d_d2h" env -u PYTHONOPTIMIZE timeout -k 2 15 python3 -c '
 import ctypes
 cu = ctypes.CDLL("libcuda.so.1")
 assert cu.cuInit(0) == 0
