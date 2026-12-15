@@ -79,6 +79,11 @@ def own_staging_tree_after_reexec():
     return False
 
 
+def own_staging_tree_if_top_level(args):
+    """--child workers share the staged tree with the parent and must never remove it."""
+    return False if args.mode else own_staging_tree_after_reexec()
+
+
 def load_lib(name):
     if os.environ.get("GA10X_RAM_STAGED") == "1":
         dst = pm_tmp_dir()
@@ -1480,8 +1485,7 @@ def main():
     ap.add_argument("--mem-handle", help=argparse.SUPPRESS)
     ap.add_argument("--evt-handle", help=argparse.SUPPRESS)
     args = ap.parse_args()
-    if not args.mode:
-        own_staging_tree_after_reexec()
+    own_staging_tree_if_top_level(args)
     if args.allow_power_limit_test:
         os.environ["GA10X_ALLOW_POWER_LIMIT_TEST"] = "1"
     if args.mode == "ipc" and not (args.mem_handle and args.evt_handle):

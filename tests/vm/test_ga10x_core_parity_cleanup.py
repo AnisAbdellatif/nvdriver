@@ -138,7 +138,7 @@ def binding_cases():
 
 
 def hwmon_and_staging_cases():
-    import atexit, tempfile
+    import argparse, atexit, tempfile
     # hwmon: two nvdriver nodes, the one bound to the tested BDF must be chosen; unknown BDF finds nothing
     tmp = tempfile.TemporaryDirectory()
     root = tmp.name
@@ -162,6 +162,9 @@ def hwmon_and_staging_cases():
         must(not m.own_staging_tree_after_reexec() and not reg, "removal registered for a user-supplied dir")
         os.environ["GA10X_PM_TMPDIR_OWNED"] = "1"
         must(m.own_staging_tree_after_reexec() and reg and reg[0][1] == "/tmp/x-staged", "owner did not register removal")
+        n = len(reg)
+        must(not m.own_staging_tree_if_top_level(argparse.Namespace(mode="ipc")) and len(reg) == n, "a --child worker registered removal")
+        must(m.own_staging_tree_if_top_level(argparse.Namespace(mode=None)) and len(reg) == n + 1, "top-level run did not register removal")
     finally:
         m.atexit.register = orig
         os.environ.pop("GA10X_PM_TMPDIR_OWNED", None)
