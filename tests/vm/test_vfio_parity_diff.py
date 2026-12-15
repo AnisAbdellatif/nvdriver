@@ -45,11 +45,22 @@ SAMPLE_SMI_XML = """<?xml version="1.0" ?>
 
 
 class _FakePopen:
+    pid = 4242
+
     def __init__(self, rc, out, err):
         self.returncode, self._out, self._err = rc, out, err
 
     def communicate(self, timeout=None):
         return self._out, self._err
+
+    def poll(self):
+        return self.returncode
+
+    def send_signal(self, n):
+        pass
+
+    def kill(self):
+        pass
 
 
 class VfioParityDiffTests(unittest.TestCase):
@@ -544,37 +555,112 @@ class VfioParityDiffTests(unittest.TestCase):
             out = json.loads((p / "o.json").read_text())
             self.assertEqual((out["stock_module_version"], out["stock_version_override"]), ("610.1", True))
 
-    def test_interrupt_forwards_the_signal_waits_then_reports_a_kill(self) -> None:
+    def test_interrupt_is_injected_at_each_point_and_the_runner_answer_decides(self) -> None:
         import signal as sg
         rvg = vdiff._rvg()
-        calls = []
+        with tempfile.TemporaryDirectory() as td:
+            rep = Path(td) / "run.json"
+            args = dict(timeout=1, rombar_off=False, romfile=None, stock_kmods_dir=None, acpi_pr3=False,
+                        with_companions=False, modparams="", report_out=rep, log_out=Path(td) / "run.log")
+            calls: list = []
 
-        class Child:
-            returncode = None
-            def __init__(self, stuck): self.stuck, self.n = stuck, 0
-            def communicate(self, timeout=None):
-                self.n += 1
-                if self.n == 1:
-                    raise rvg.Interrupted(sg.SIGINT)
-                if timeout is not None and self.stuck:
-                    raise vdiff.subprocess.TimeoutExpired("x", timeout)
-                return "", ""
-            def send_signal(self, n): calls.append(("sig", n))
-            def kill(self): calls.append(("kill",))
-        args = dict(timeout=1, rombar_off=False, romfile=None, stock_kmods_dir=None, acpi_pr3=False,
-                    with_companions=False, modparams="", report_out=Path("/nonexistent/r"), log_out=Path("/nonexistent/l"))
-        for stuck, note in ((False, ""), (True, "KILLed")):
-            calls.clear()
-            kw = {}
-            child = Child(stuck)
-            with mock.patch.object(vdiff.subprocess, "Popen", side_effect=lambda cmd, _c=child, _kw=kw, **k: (_kw.update(k), _c)[1]):
-                with self.assertRaises(rvg.Interrupted) as cm:
-                    vdiff.run_vfio_arm("stock", ["0000:01:00.0"], "true", **args)
-            self.assertTrue(kw["start_new_session"])
-            self.assertEqual(calls[0], ("sig", sg.SIGINT))
-            self.assertEqual(("kill",) in calls, stuck)
-            self.assertIn(note, cm.exception.note)
+            def make(answer, stuck=False):
+                class Child:
+                    pid = 7
+                    returncode = None
+
+                    def __init__(self, cmd, **k):
+                        self.run_id = cmd[cmd.index("--run-id") + 1]
+                        self.n = 0
+                        self.k = k
+
+                    def communicate(self, timeout=None):
+                        self.n += 1
+                        if self.n == 1:  # first poll pass: nothing yet, the flag is set meanwhile
+                            flag.signum = sg.SIGINT
+                            raise vdiff.subprocess.TimeoutExpired("x", timeout)
+                        if self.n == 2 and timeout == rvg.RUNNER_STOP_MAX_S:  # the post-forward wait
+                            if stuck:
+                                raise vdiff.subprocess.TimeoutExpired("x", timeout)
+                            if answer:
+                                rep.write_text(json.dumps({"run_id": self.run_id, **answer}))
+                            self.returncode = 130
+                        return "", ""
+
+                    def poll(self):
+                        return self.returncode
+
+                    def send_signal(self, n):
+                        calls.append(("sig", n))
+
+                    def kill(self):
+                        calls.append(("kill",))
+                        self.returncode = -9
+                return Child
+            ph: dict[str, bool] = {}
+            for name, answer, stuck, exc_type, needle in (
+                ("runner says interrupted", {"state": "interrupted"}, False, rvg.Interrupted, ""),
+                ("runner says errored with a PID", {"state": "errored", "error": "QEMU may still be running, PID 99"}, False,
+                 RuntimeError, "PID 99"),
+                ("runner wrote nothing", None, False, RuntimeError, "no report"),
+                ("runner KILLed by the parent", None, True, rvg.QemuStillRunning, "KILLed"),
+            ):
+                with self.subTest(name):
+                    calls.clear()
+                    ph.clear()
+                    flag = rvg.SignalFlag()
+                    child = make(answer, stuck)
+                    with mock.patch.object(vdiff.subprocess, "Popen", child):
+                        with self.assertRaises(exc_type) as cm:
+                            vdiff.run_vfio_arm("rust", ["0000:01:00.0"], "true", flag=flag, phase=ph, **args)
+                    self.assertEqual(calls[0], ("sig", sg.SIGINT))
+                    self.assertEqual(("kill",) in calls, stuck)
+                    self.assertTrue(ph["guest"])
+                    self.assertIn(needle, str(cm.exception))
+            # a signal already recorded before the runner exists: no runner is started at all
+            flag = rvg.SignalFlag()
+            flag.signum = sg.SIGTERM
+            with mock.patch.object(vdiff.subprocess, "Popen") as popen:
+                with self.assertRaises(rvg.Interrupted):
+                    vdiff.run_vfio_arm("rust", ["0000:01:00.0"], "true", flag=flag, phase={}, **args)
+            popen.assert_not_called()
         self.assertGreater(rvg.RUNNER_STOP_MAX_S, rvg.QEMU_TERM_WAIT_S + rvg.QEMU_KILL_WAIT_S)
+
+    def test_stock_arm_asks_the_runner_to_check_the_version_in_its_host_phase(self) -> None:
+        seen = {}
+
+        def pop(cmd, **k):
+            seen["cmd"] = cmd
+            raise OSError("stop here")
+        for allow in (False, True):
+            with mock.patch.object(vdiff.subprocess, "Popen", pop), self.assertRaises(OSError):
+                vdiff.run_vfio_arm("stock", ["0000:01:00.0"], "true", timeout=1, rombar_off=False, romfile=None,
+                                   stock_kmods_dir=None, acpi_pr3=False, with_companions=False, modparams="",
+                                   report_out=Path("/nonexistent/r"), log_out=Path("/nonexistent/l"), allow_stock_version=allow)
+            self.assertEqual("--expect-stock-version" in seen["cmd"], not allow)
+
+    def test_parity_report_states_after_the_first_arm(self) -> None:
+        rvg = vdiff._rvg()
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "o.json"
+
+            def after_arm_one():
+                raise RuntimeError("second arm failed")
+            ph = {"guest": True}
+            with self.assertRaises(RuntimeError):
+                rvg.run_lifecycle(out, "i", {}, after_arm_one, phase=ph, tool="vfio_parity_diff")
+            self.assertEqual(json.loads(out.read_text())["state"], "errored")  # never refused once an arm ran
+
+    def test_arm_with_only_skips_proves_nothing(self) -> None:
+        tele = _smi_block("1530 MHz") + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\n"
+        skip = "SKIP everything no cubin\n" + tele
+        good = "PASS smoke ok\n" + tele
+        ok = {"passed": True}
+        res = vdiff.compare_artifacts(ok, skip, ok, skip)
+        self.assertFalse(res["passed"])
+        self.assertIn("nothing was exercised", json.dumps(res))
+        self.assertFalse(vdiff.compare_artifacts(ok, good, ok, skip)["passed"])
+        self.assertTrue(vdiff.compare_artifacts(ok, good, ok, good)["passed"])
 
     def test_non_verdict_states_are_refused(self) -> None:
         import hashlib

@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import signal
 import subprocess
 import sys
 import uuid
@@ -420,11 +421,16 @@ def compare_artifacts(
         elif "FAIL" in (s_st, r_st):
             check_regressions.append({"check": chk, "stock": s_st, "rust": r_st})
 
-    # A comparison with nothing recognised to compare on one side proves nothing: fail, never pass on nothing.
+    # An arm must have exercised something: a PASS check or a passing suite summary. SKIP-only or
+    # empty output proves nothing, so the comparison fails rather than passing on nothing.
+    def _exercised(wl: dict[str, Any]) -> bool:
+        return any(c["status"] == "PASS" for c in wl["checks"].values()) or (
+            bool(wl["suite_jsons"]) and not wl["suite_failed"])
+
     evidence_strict = [
-        {"field": f"workload_evidence.{arm}", "stock": bool(wl["checks"] or wl["suite_json"]), "rust": False}
+        {"field": f"workload_evidence.{arm}", "problem": "nothing was exercised"}
         for arm, wl in (("stock", stock_wl), ("rust", rust_wl))
-        if not (wl["checks"] or wl["suite_json"] is not None)
+        if not _exercised(wl)
     ]
 
     if stock_hwmon and rust_hwmon:
@@ -504,6 +510,38 @@ def compare_artifacts(
     }
 
 
+def _read_report(path: Path, run_id: str | None) -> dict[str, Any] | None:
+    try:
+        rep = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rep, dict) or (run_id is not None and rep.get("run_id") != run_id):
+        return None
+    return rep
+
+
+def _stop_runner(proc: subprocess.Popen[str], signum: int) -> None:
+    """Forward `signum`, wait the runner's worst-case stop time, then KILL. Raises QemuStillRunning
+    when the runner had to be KILLed (QEMU may outlive it) or cannot be reaped."""
+    rvg = _rvg()
+    try:
+        proc.send_signal(signum)
+    except OSError:
+        pass
+    try:
+        proc.communicate(timeout=rvg.RUNNER_STOP_MAX_S)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    proc.kill()
+    try:
+        proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    raise rvg.QemuStillRunning(
+        proc.pid, f"runner KILLed by the parent after {rvg.RUNNER_STOP_MAX_S:.0f}s; QEMU may still be running (runner PID {proc.pid})")
+
+
 def run_vfio_arm(
     driver: str,
     bdfs: list[str],
@@ -519,6 +557,8 @@ def run_vfio_arm(
     report_out: Path,
     log_out: Path,
     allow_stock_version: bool = False,
+    flag: Any = None,
+    phase: dict[str, bool] | None = None,
 ) -> tuple[dict[str, Any], str]:
     cmd = [
         sys.executable,
@@ -551,27 +591,43 @@ def run_vfio_arm(
 
     # The child publishes "started" before its first unbind and a final state last, each atomically;
     # the parent accepts only a report carrying this run_id, so a stale or foreign report never counts.
+    if driver == "stock" and not allow_stock_version:
+        cmd += ["--expect-stock-version", BASELINE_STOCK_VERSION]  # refused in the runner's host phase
     run_id = uuid.uuid4().hex
     cmd += ["--run-id", run_id]
     # Own session: a terminal Ctrl-C then reaches only this parent, which forwards the first signal and
-    # gives the runner its full stop time (it stops QEMU and publishes `interrupted`) before any KILL.
+    # gives the runner its full stop time (it stops QEMU and publishes its own state) before any KILL.
+    # The flag is read right before Popen and once per 0.25 s wait pass; the stop path never reads it.
     rvg = _rvg()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    proc: subprocess.Popen[str] | None = None
     try:
-        out_text, err_text = proc.communicate()
+        if flag is not None:
+            flag.check()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        if phase is not None:
+            phase["guest"] = True  # a runner exists from here on: later problems are errored, never refused
+        while True:
+            if flag is not None:
+                flag.check()
+            try:
+                out_text, err_text = proc.communicate(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                continue
     except rvg.Interrupted as exc:
-        proc.send_signal(exc.signum)
-        try:
-            proc.communicate(timeout=rvg.RUNNER_STOP_MAX_S)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            exc.note = f"runner KILLed by the parent after {rvg.RUNNER_STOP_MAX_S:.0f}s; QEMU may still be running"
-        raise
-    try:
-        report = json.loads(report_out.read_text())
-    except (OSError, ValueError):
-        report = None
+        if proc is None:
+            raise
+        _stop_runner(proc, exc.signum)
+        runner = _read_report(report_out, run_id)
+        if isinstance(runner, dict) and runner.get("state") == "interrupted":
+            raise
+        raise RuntimeError(
+            f"{driver} runner answered the interrupt with state {runner.get('state') if isinstance(runner, dict) else None!r}: "
+            f"{(runner or {}).get('error') if isinstance(runner, dict) else 'no report for this run'}") from None
+    finally:
+        if proc is not None and proc.poll() is None:  # any other way out: never leave the runner behind
+            _stop_runner(proc, signal.SIGTERM)
+    report = _read_report(report_out, None)
     if not isinstance(report, dict) or report.get("run_id") != run_id or report.get("state") not in _rvg().FINAL_STATES:
         why = report.get("error") if isinstance(report, dict) and report.get("run_id") == run_id else None
         raise RuntimeError(
@@ -587,6 +643,17 @@ def run_vfio_arm(
 
 
 def main(argv: list[str] | None = None) -> int:
+    flag = _rvg().SignalFlag()
+    try:
+        return _main(argv, flag)
+    except _rvg().Interrupted as exc:  # before any report was started: nothing to publish
+        print(f"interrupted by signal {exc.signum} before the run started", file=sys.stderr)
+        return 128 + exc.signum
+    finally:
+        flag.restore()
+
+
+def _main(argv: list[str] | None, flag: Any) -> int:
     ap = argparse.ArgumentParser(description="Run or diff stock vs rust VFIO parity & telemetry")
     ap.add_argument("--bdf", action="append", default=None, help="PCI BDF to test (default: 0000:b3:00.0)")
     ap.add_argument("--cmd", default=None, help="Guest workload command (auto-detects ga10x_cuda_smoke or cuda-parity-suite)")
@@ -606,12 +673,14 @@ def main(argv: list[str] | None = None) -> int:
                     help=f"accept a stock baseline other than {BASELINE_STOCK_VERSION} (recorded in the report)")
     ap.add_argument("-o", "--output", default=None, help="Output JSON report path")
     args = ap.parse_args(argv)
+    flag.install()  # record-only; read at fixed points
 
     def stock_fields(s_rep: dict[str, Any]) -> dict[str, Any]:
         v = s_rep.get("stock_module_version")
         return {"stock_module_version": v, "stock_version_override": v != BASELINE_STOCK_VERSION}
 
     bdfs = list(args.bdf) if args.bdf else ["0000:b3:00.0"]
+    phase: dict[str, bool] = {}  # set once a runner process exists
 
     if not args.compare_only and (args.stock_report or args.rust_report or args.stock_log or args.rust_log):
         ap.error("--stock-report/--rust-report/--stock-log/--rust-log require --compare-only")
@@ -694,7 +763,10 @@ def main(argv: list[str] | None = None) -> int:
                 report_out=s_rep_path,
                 log_out=s_log_path,
                 allow_stock_version=args.allow_stock_version,
+                flag=flag,
+                phase=phase,
             )
+            flag.check()
             r_rep, r_log = run_vfio_arm(
                 "rust",
                 bdfs,
@@ -708,16 +780,19 @@ def main(argv: list[str] | None = None) -> int:
                 modparams=args.modparams,
                 report_out=r_rep_path,
                 log_out=r_log_path,
+                flag=flag,
+                phase=phase,
             )
 
             return {**compare_artifacts(s_rep, s_log, r_rep, r_log), **stock_fields(s_rep)}
 
     run_id = uuid.uuid4().hex
+    flag.check()
     try:
         diff_report = _rvg().run_lifecycle(
             out_path, run_id, {"bdfs": bdfs}, lambda: {**do_run(), "bdfs": bdfs},
-            tool="vfio_parity_diff")
-    except ValueError as exc:  # -o refused (foreign file, link): nothing was published
+            flag=flag, phase=phase, tool="vfio_parity_diff")
+    except _rvg().OutputRefused as exc:  # -o refused (foreign file, link): nothing was published
         ap.error(f"-o {exc}")
     print(json.dumps(diff_report, indent=2))
     return 0 if diff_report["passed"] else 1
