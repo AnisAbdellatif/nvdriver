@@ -1490,6 +1490,17 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual((report["state"], report["passed"], report["tree_unchanged"]), ("failed", False, False))
         self.assertNotEqual(rc, 0)
 
+    def test_a_tree_unknown_on_both_sides_or_an_edited_ignored_dir_is_not_a_pass(self) -> None:
+        rc, report, _, _, _ = self._run(trees=iter(["unknown", "unknown"]))
+        self.assertEqual((report["state"], report["passed"], report["tree_unchanged"]), ("failed", False, False))
+        d = {"head": "h", "diff_sha256": "d", "untracked_sha256": "u"}
+        seq = iter([{"x": "a"}, {"x": "b"}])
+        with mock.patch.object(vfio, "ignored_inputs", lambda *a: next(seq)):
+            rc, report, _, _, _ = self._run(trees=iter([d, d]))
+        self.assertEqual((report["state"], report["passed"], report["ignored_inputs_unchanged"]), ("failed", False, False))
+        self.assertEqual(report["ignored_inputs_after"], {"x": "b"})
+        self.assertIn("not fingerprinted", report["provenance_note"])
+
     def test_a_timeout_stops_qemu_and_is_not_a_verdict(self) -> None:
         rc, report, _, ran, _ = self._run(stub=self.STUB_HEAD + "time.sleep(60)", timeout="1")
         self.assertEqual((report["state"], report["passed"]), ("timed_out", False))
@@ -2175,29 +2186,33 @@ class RunDirectoryDesignTests(unittest.TestCase):
             finally:
                 (repo / "unreadable").chmod(0o600)
 
-    def test_ignored_input_dirs_named_by_the_command_are_digested_with_contents_links_and_exec_bits(self) -> None:
+    def test_both_ignored_input_dirs_are_always_digested_with_contents_links_and_exec_bits(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            self.assertEqual(vfio.ignored_inputs("true", root), {})  # not named: not recorded
-            cmd = f"LD_LIBRARY_PATH=/repo/{vfio.USERSPACE_DIR} /repo/target/hardware-hello/cuda-parity-suite"
-            self.assertEqual(vfio.ignored_inputs(cmd, root), {vfio.USERSPACE_DIR: "absent", "target/hardware-hello": "absent"})
+            self.assertEqual(vfio.ignored_inputs(root), {vfio.USERSPACE_DIR: "absent", "target/hardware-hello": "absent"})
             d = root / vfio.USERSPACE_DIR
             d.mkdir(parents=True)
             (d / "libx.so.1").write_bytes(b"1")
             (d / "libx.so").symlink_to("libx.so.1")
-            h = [vfio.ignored_inputs(cmd, root)[vfio.USERSPACE_DIR]]
-            self.assertEqual(h[0], vfio.ignored_inputs(cmd, root)[vfio.USERSPACE_DIR])
+            h = [vfio.ignored_inputs(root)[vfio.USERSPACE_DIR]]
+            self.assertEqual(h[0], vfio.ignored_inputs(root)[vfio.USERSPACE_DIR])
             for change in (lambda: (d / "libx.so.1").write_bytes(b"2"), lambda: (d / "libx.so.1").chmod(0o755),
                            lambda: ((d / "libx.so").unlink(), (d / "libx.so").symlink_to("other"))):
                 change()
-                h.append(vfio.ignored_inputs(cmd, root)[vfio.USERSPACE_DIR])
+                h.append(vfio.ignored_inputs(root)[vfio.USERSPACE_DIR])
             self.assertEqual(len(set(h)), 4)
             hh = root / "target/hardware-hello"
             hh.mkdir(parents=True)
             (hh / "cuda-parity-suite").write_bytes(b"ELF1")  # the default workload's binary
-            a1 = vfio.ignored_inputs(cmd, root)["target/hardware-hello"]
+            a1 = vfio.ignored_inputs(root)["target/hardware-hello"]
             (hh / "cuda-parity-suite").write_bytes(b"ELF2")
-            self.assertNotEqual(vfio.ignored_inputs(cmd, root)["target/hardware-hello"], a1)
+            self.assertNotEqual(vfio.ignored_inputs(root)["target/hardware-hello"], a1)
+
+    def test_unknown_identities_are_never_equal(self) -> None:
+        d = {"head": "h"}
+        self.assertTrue(vfio.tree_known_and_equal(d, dict(d)))
+        for a, b in (("unknown", "unknown"), (d, "unknown"), ("unknown", d), (d, {"head": "x"}), (None, None)):
+            self.assertFalse(vfio.tree_known_and_equal(a, b))
 
     def test_host_userspace_digest_follows_links_to_the_real_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:

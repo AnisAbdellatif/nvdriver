@@ -1074,7 +1074,8 @@ def tree_identity(repo: Optional[Path] = None) -> Any:
         return "unknown"
 
 USERSPACE_DIR = "target/stock-580.178.04/userspace"
-# Git-ignored directories a command may run from; each one the command text names (literally) is digested.
+# Git-ignored directories the default workload runs from. Both are ALWAYS digested (before the guest starts and
+# after it exits), whatever the command text says; the command is never parsed.
 IGNORED_INPUT_DIRS = (USERSPACE_DIR, "target/hardware-hello")
 
 def dir_digest(rel: str, repo: Optional[Path] = None) -> str:
@@ -1084,8 +1085,19 @@ def dir_digest(rel: str, repo: Optional[Path] = None) -> str:
         return "absent"
     return _hash_files(d, [os.path.relpath(os.path.join(dp, f), d) for dp, _, fs in os.walk(d) for f in fs])
 
-def ignored_inputs(cmd: str, repo: Optional[Path] = None) -> Dict[str, str]:
-    return {rel: dir_digest(rel, repo) for rel in IGNORED_INPUT_DIRS if rel in cmd}
+def ignored_inputs(repo: Optional[Path] = None) -> Dict[str, str]:
+    return {rel: dir_digest(rel, repo) for rel in IGNORED_INPUT_DIRS}
+
+# Accepted limits (named in the report as `provenance_note`): an edit made and reverted between the two digests
+# is not seen; other git-ignored files a custom --cmd uses are not fingerprinted, so a pass is not proof that
+# two runs executed identical workloads unless the command only uses the digested directories.
+PROVENANCE_NOTE = ("tree and the two ignored workload directories are digested before the guest starts and after "
+                   "it exits; a change reverted in between is not seen and other git-ignored files used by a custom "
+                   "--cmd are not fingerprinted")
+
+def tree_known_and_equal(before: Any, after: Any) -> bool:
+    """Two identities are the same experiment only when both were actually computed ("unknown" is not equal to "unknown")."""
+    return isinstance(before, dict) and isinstance(after, dict) and before == after
 
 HOST_USERSPACE_GLOBS = ("/usr/bin/nvidia-smi", "/usr/lib/x86_64-linux-gnu/libnvidia-*.so*",
                         "/usr/lib/x86_64-linux-gnu/libcuda*.so*")
@@ -2570,6 +2582,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         "stock_module_version": stock_version,
         "stock": stock,
         "rust_module": rust_module,
+        "provenance_note": PROVENANCE_NOTE,
         # What this arm ran, so an offline comparison can refuse arms that did not run the same thing.
         "config": {
             "cmd": args.cmd,
@@ -2589,7 +2602,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "pcie_switch": bool(use_pcie_switch(bdfs)),
             "kernel_sha256": file_sha256(str(vmlinuz_path)),
             "tree": tree_identity(),
-            "ignored_inputs": ignored_inputs(args.cmd),
+            "ignored_inputs": ignored_inputs(),
             "host_userspace": host_userspace_digests(),
             "home_mount_stat": path_stat(args.home_mount),
             "extra_blk_stat": [path_stat(e.partition(":")[0]) for e in args.extra_blk],
@@ -2640,7 +2653,10 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         booted = "NV_RS_VFIO_BOOT_OK" in out
         # The checkout is a live read-only export: an edit while the guest ran is not the experiment recorded.
         tree_after = tree_identity()
-        tree_unchanged = tree_after == base["config"]["tree"]
+        tree_unchanged = tree_known_and_equal(base["config"]["tree"], tree_after)
+        ignored_after = ignored_inputs()
+        ignored_unchanged = ignored_after == base["config"]["ignored_inputs"]
+        tree_unchanged = tree_unchanged and ignored_unchanged
         passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
             suites_passed(summaries)
         ) and tree_unchanged
@@ -2657,6 +2673,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "log_sha256": log_digest.hexdigest(),
             "tree_unchanged": tree_unchanged,
             "tree_after": tree_after,
+            "ignored_inputs_after": ignored_after,
+            "ignored_inputs_unchanged": ignored_unchanged,
         }
 
     try:
