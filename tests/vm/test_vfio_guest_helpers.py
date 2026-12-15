@@ -746,6 +746,8 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
                 self.assertIn("would overwrite", vfio.output_path_violation(bad, prot, [out_dir / "root"]) or "")
             # Lexically inside the rebuilt root even though the symlink resolves outside.
             self.assertIn("generated directory", vfio.output_path_violation(out_dir / "root/bin/serial.log", prot, [out_dir / "root"]) or "")
+            self.assertIn("would overwrite", vfio.output_path_violation(mods / "nvidia.ko", prot, [out_dir / "root"]) or "")
+            self.assertIn("would overwrite", vfio.output_path_violation(vfio.ROOT / "tools/vm/ga10x_cuda_smoke.py", prot, []) or "")
             self.assertIsNone(vfio.output_path_violation(p / "ok.log", prot, [out_dir / "root"]))
 
 
