@@ -13,16 +13,18 @@ OK_PIXEL = "gl_pixel=64,128,191,255"
 
 
 class GlProbeTests(unittest.TestCase):
-    def run_probe(self, output, node=True, fail_rc=0):
+    def run_probe(self, output, node=True, fail_rc=0, pattern="NVIDIA"):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             probe = tmp / "probe"
-            probe.write_text("#!/bin/sh\ncat <<'EOF'\n" + output + "\nEOF\nexit %d\n" % fail_rc)
+            rnode = tmp / "renderD129"
+            # the probe must get the discovered NVIDIA node, not a hard-coded renderD128
+            probe.write_text('#!/bin/sh\n[ "$1" = "%s" ] || { echo "wrong node $1" >&2; exit 9; }\ncat <<\'EOF\'\n' % rnode
+                             + output + "\nEOF\nexit %d\n" % fail_rc)
             probe.chmod(0o755)
-            rnode = tmp / "renderD128"
             if node:
                 rnode.touch()
-            script = (f'set -euo pipefail\nEXPECTED_GPU_PATTERN=NVIDIA\nEXPECTED_RENDER_NODE="{rnode}"\n'
+            script = (f'set -euo pipefail\nEXPECTED_GPU_PATTERN=\'{pattern}\'\nEXPECTED_RENDER_NODE="{rnode}"\n'
                       f'PROBE="{probe}"\n{FIND.group(0)}\n{FUNC}\nrun_gl_egl_gbm_probe\n')
             return subprocess.run(["bash", "-c", script], capture_output=True, text=True).returncode
 
@@ -37,6 +39,10 @@ class GlProbeTests(unittest.TestCase):
 
     def test_failed_gles_result_fails(self):
         self.assertNotEqual(self.run_probe(OK_PIXEL + "\ngles_result=FAIL renderer=NVIDIA"), 0)
+
+    def test_anchored_pattern_matches_the_renderer_name(self):
+        self.assertEqual(self.run_probe(OK_PIXEL + "\ngles_result=PASS renderer=NVIDIA GeForce RTX 4060", pattern="^NVIDIA GeForce"), 0)
+        self.assertNotEqual(self.run_probe(OK_PIXEL + "\ngles_result=PASS renderer=AMD NVIDIA", pattern="^NVIDIA"), 0)
 
     def test_wrong_pixel_fails(self):
         self.assertNotEqual(self.run_probe("gl_pixel=0,0,0,255\ngles_result=PASS renderer=NVIDIA"), 0)

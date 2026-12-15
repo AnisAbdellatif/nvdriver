@@ -182,7 +182,7 @@ typedef void (*PFN_vkVoidFunction)(void);
 #define VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT 0x00000100U
 #define VK_ACCESS_TRANSFER_READ_BIT 0x00000800U
 #define VK_ACCESS_TRANSFER_WRITE_BIT 0x00001000U
-#define VK_ACCESS_HOST_READ_BIT 0x00008000U
+#define VK_ACCESS_HOST_READ_BIT 0x00002000U
 #define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT 0x00000001U
 #define VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT 0x00000002U
 #define VK_MEMORY_PROPERTY_HOST_COHERENT_BIT 0x00000004U
@@ -826,7 +826,7 @@ static int test_egl_device_gles(const char *expect_renderer)
         printf("gles_result=FAIL renderer=%s\n", best_renderer);
         return 3;
     }
-    if (!p_eglQueryDevicesEXT(num_devices, devices, &num_devices) || num_devices <= 0) {
+    if (!p_eglQueryDevicesEXT(256, devices, &num_devices) || num_devices <= 0) {
         fprintf(stderr, "eglQueryDevicesEXT failed on the second query\n");
         printf("gles_result=FAIL renderer=%s\n", best_renderer);
         return 3;
@@ -854,6 +854,12 @@ static int test_egl_device_gles(const char *expect_renderer)
         if (dev_rc == 0) {
             snprintf(best_renderer, sizeof(best_renderer), "%s", renderer_str);
             rc = 0;
+            break;
+        }
+        /* wrong pixels on the expected GPU (any GPU when none is expected) are final: a later device must not hide them */
+        if (dev_rc == 7 && (!expect_renderer || (have_renderer && strstr(renderer_str, expect_renderer)))) {
+            snprintf(best_renderer, sizeof(best_renderer), "%s", renderer_str);
+            rc = dev_rc;
             break;
         }
         if (rc != 0)

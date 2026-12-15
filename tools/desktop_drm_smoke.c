@@ -332,6 +332,7 @@ struct smoke_result {
 	uint32_t first_connector_id;
 	struct drm_mode_modeinfo first_mode;
 	uint32_t dpy_id;
+	uint32_t modeset_dpy; /* --connector run: the verified display ID the NVKMS checks must use; 0 = first connected connector */
 	uint64_t unique_id_1;
 	uint64_t unique_id_2;
 };
@@ -1451,8 +1452,10 @@ static int nvkms_call(int ms_fd, uint32_t cmd, void *buf, uint32_t sz)
 }
 
 /* Physical GPUs: the first connector is often an unconnected DP/eDP, unlike the always-connected virtual DP of a
- * headless device. Returns the first connector handle whose dpy reports connected, or 0. */
-static uint32_t nvkms_first_connected_conn(int ms_fd, uint32_t dev_h, uint32_t disp_h, uint32_t nconns)
+ * headless device. Returns the first connector handle whose dpy reports connected (and equals want_dpy when that is
+ * nonzero), or 0. */
+static uint32_t nvkms_first_connected_conn(int ms_fd, uint32_t dev_h, uint32_t disp_h, uint32_t nconns,
+					   uint32_t want_dpy)
 {
 	uint8_t sbuf[44], *dbuf = calloc(1, 37160);
 	uint32_t h, found = 0;
@@ -1469,6 +1472,8 @@ static uint32_t nvkms_first_connected_conn(int ms_fd, uint32_t dev_h, uint32_t d
 		if (nvkms_call(ms_fd, 3, sbuf, sizeof(sbuf)) != 0)
 			continue;
 		memcpy(&dpy, sbuf + 12, 4);
+		if (want_dpy && dpy != want_dpy)
+			continue;
 		memset(dbuf, 0, 37160);
 		memcpy(dbuf + 0, &dev_h, 4);
 		memcpy(dbuf + 4, &disp_h, 4);
@@ -1572,8 +1577,11 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (valid_dpys == 0 || nconns < 1 || conn_h == 0)
 			MS_FAIL(7);
 		if (r->gpu_id != 0) {
-			uint32_t c = nvkms_first_connected_conn(ms_fd, dev_h, disp_h, nconns);
+			uint32_t c = nvkms_first_connected_conn(ms_fd, dev_h, disp_h, nconns, r->modeset_dpy);
 
+			/* a --connector run must not fall back to another connector: it would report one and test another */
+			if (!c && r->modeset_dpy)
+				MS_FAIL(99);
 			if (c)
 				conn_h = c;
 		}
@@ -2332,6 +2340,11 @@ int main(int argc, char **argv)
 	int passed;
 
 	for (i = 1; i < argc; i++) {
+		if ((strcmp(argv[i], "--card") == 0 || strncmp(argv[i], "--card=", 7) == 0) && pos > 0) {
+			/* a modeset tool must not silently use another node than the one named */
+			fprintf(stderr, "--card must come before positional arguments\n");
+			return 2;
+		}
 		if (strcmp(argv[i], "--card") == 0) {
 			if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
 				fprintf(stderr, "missing argument for --card\n");
@@ -2408,8 +2421,10 @@ int main(int argc, char **argv)
 		if (want_connector && want_connector[0] != '\0' && !(conn_ok && r.dpy_conn_roundtrip))
 			fprintf(stderr, "connector '%s' has no verified display route: skipping the NVKMS modeset check\n",
 				want_connector);
-		else
+		else {
+			r.modeset_dpy = (want_connector && want_connector[0] != '\0') ? r.dpy_id : 0;
 			r.modeset_ioctl = check_modeset_ioctl(ms_override, fd, &r);
+		}
 		perm_dpy = permission_dpy_id(&r, conn_ok, want_connector);
 		if (perm_dpy)
 			r.drm_permissions = check_drm_permissions(

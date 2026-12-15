@@ -58,7 +58,9 @@ run_gl_egl_gbm_probe() {
     # a pixel match alone does not say which GPU rendered it: the probe's gles_result line carries the renderer
     gles_line="$(grep -E '^gles_result=' <<<"${out}" | head -n 1 || true)"
     [ -n "${gles_line}" ] || { echo "error: probe printed no gles_result (rebuild ${PROBE})" >&2; return 1; }
-    grep -qE '^gles_result=PASS ' <<<"${gles_line}" && grep -qE -- "${EXPECTED_GPU_PATTERN}" <<<"${gles_line}"
+    # match the pattern against the renderer name only (an anchored pattern such as ^NVIDIA must work as it does for Vulkan)
+    grep -qE '^gles_result=PASS renderer=' <<<"${gles_line}" &&
+        grep -qE -- "${EXPECTED_GPU_PATTERN}" <<<"${gles_line#gles_result=PASS renderer=}"
 }
 
 EXPECTED_GPU_PATTERN="${EXPECTED_GPU_PATTERN:-NVIDIA}"
@@ -232,7 +234,7 @@ echo "=== 4b. OpenGL ES depth+stencil (S8Z24) clear & readback ==="
 NV_EGL_VENDOR_JSON=""
 for j in /usr/share/glvnd/egl_vendor.d/10_nvidia.json /etc/glvnd/egl_vendor.d/10_nvidia.json; do [ -r "$j" ] && { NV_EGL_VENDOR_JSON="$j"; break; }; done
 check --gpu "gl_depth_stencil_clear" env -u PYTHONOPTIMIZE ${NV_EGL_VENDOR_JSON:+__EGL_VENDOR_LIBRARY_FILENAMES="${NV_EGL_VENDOR_JSON}"} EXPECTED_GPU_PATTERN="${EXPECTED_GPU_PATTERN}" timeout -k 2 15 python3 -c '
-import ctypes, os, re
+import ctypes, os, subprocess
 
 c_void_p = ctypes.c_void_p
 c_int = ctypes.c_int
@@ -308,7 +310,8 @@ gl.glGetString.argtypes = [c_uint]
 gl.glGetString.restype = c_char_p
 rend = (gl.glGetString(0x1F01) or b"").decode(errors="replace")
 want = os.environ["EXPECTED_GPU_PATTERN"]
-if not re.search(want, rend):
+# same regex engine as every other check of this script (grep -E)
+if subprocess.run(["grep", "-qE", "--", want], input=rend.encode(), check=False).returncode != 0:
     raise SystemExit(f"GL_RENDERER {rend!r} does not match {want!r}")
 
 def read_px():

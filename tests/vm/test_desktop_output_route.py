@@ -73,6 +73,14 @@ static int mock_ioctl(int fd, unsigned long op, ...) {
         struct drm_mode_get_property *q = arg;
         strcpy(q->name, "type");
         atomic_plane = q->prop_id - 100;
+    } else if (op == NVKMS_IOCTL_IOWR) {
+        struct nv_rs_nvkms_ioctl_params *q = arg;
+        uint8_t *b = (uint8_t *)(uintptr_t)q->address;
+        uint32_t h;
+        memcpy(&h, b + 8, 4);          /* connector handle (cmd 3) or display ID (cmd 6) */
+        if (q->cmd == 3) { uint32_t dpy = 0x100 + h; memcpy(b + 12, &dpy, 4); }
+        else if (q->cmd == 6) b[0x818 + 0x084] = (h == 0x101 || h == 0x103);   /* handles 1 and 3 are connected */
+        else abort();
     } else {
         abort();
     }
@@ -114,6 +122,11 @@ int main(void) {
         both_connected = 0;
         grow_modes = 1;
     }
+    /* NVKMS connector choice: first connected, or exactly the verified display ID of a --connector run */
+    assert(nvkms_first_connected_conn(3, 1, 1, 3, 0) == 1);
+    assert(nvkms_first_connected_conn(3, 1, 1, 3, 0x103) == 3);
+    assert(nvkms_first_connected_conn(3, 1, 1, 3, 0x102) == 0);   /* that display is not connected */
+    assert(nvkms_first_connected_conn(3, 1, 1, 3, 0x999) == 0);   /* no such display: never another connector */
     /* permission target: only an ID resolved from DRM, never a literal fallback */
     {
         struct smoke_result d = {0};
