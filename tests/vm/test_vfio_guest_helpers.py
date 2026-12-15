@@ -1370,13 +1370,13 @@ class SignalPolicyTests(unittest.TestCase):
         keys = ("guest_started", "reaped", "signal_seen", "raised", "timed_out", "booted", "passed")
         n = 0
         for vals in itertools.product((False, True), repeat=len(keys)):
-            c = dict(zip(keys, vals))
+            c = dict(zip(keys, vals, strict=True))
             want = next(st for pred, st in rules if pred(c))
             self.assertEqual(vfio.decide_state(**c), want, c)
             n += 1
         self.assertEqual(n, 128)
         # verdicts only from a reaped, unsignalled, booted, finished run
-        verdicts = {vfio.decide_state(**dict(zip(keys, v))) for v in itertools.product((False, True), repeat=7)}
+        verdicts = {vfio.decide_state(**dict(zip(keys, v, strict=True))) for v in itertools.product((False, True), repeat=7)}
         self.assertEqual(verdicts & set(vfio.FINAL_STATES), set(vfio.FINAL_STATES))
         self.assertNotIn(vfio.decide_state(guest_started=True, reaped=False, signal_seen=True, raised=False, passed=True), vfio.FINAL_STATES)
 
