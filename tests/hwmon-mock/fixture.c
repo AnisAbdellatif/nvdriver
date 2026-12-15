@@ -189,7 +189,7 @@ static void note_pm_usage(void)
 }
 
 /* State exercised: a GPU that was never opened is the one that can be suspended here. After the
- * first open the runtime worker keeps it in D0 and pm_runtime_get_if_active() returns 1. */
+ * first open the runtime worker keeps it in D0 and pm_runtime_get_if_in_use() returns 1. */
 static void test_runtime_pm_never_wakes_and_balances(void)
 {
     reset_slot();
