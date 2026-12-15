@@ -279,6 +279,11 @@ def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) ->
     return res
 
 
+def _as_text(data) -> str:
+    """Host-step output as text; foreign bytes (process or file names) are replaced, never raised on."""
+    return data.decode("utf-8", errors="replace") if isinstance(data, bytes) else (data or "")
+
+
 def pci_slot_prefix(bdf: str) -> str:
     """Returns `domain:bus:slot` (dropping `.func`), e.g. `0000:01:00.0` -> `0000:01:00`."""
     return bdf.rsplit(".", 1)[0]
@@ -541,18 +546,19 @@ def check_no_active_gpu_clients(
     clean_rc = 1
     try:
         # sh() is the bounded host step: a fuser stuck in the kernel raises HostStepStuck, not a hang.
-        res = sh(shlex.join(["fuser", "-v", *nodes]), check=False, timeout=15)
+        # binary: fuser prints foreign process names; strict decoding would raise UnicodeDecodeError.
+        res = sh(shlex.join(["fuser", "-v", *nodes]), check=False, timeout=15, binary=True)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"cannot verify active clients before unbinding {bdf}: {exc}") from exc
     except OSError as exc:
         raise RuntimeError(f"cannot verify active clients before unbinding {bdf}: {exc}") from exc
     if res.returncode == 0:
-        detail = (res.stdout + res.stderr).strip()
+        detail = (_as_text(res.stdout) + _as_text(res.stderr)).strip()
         raise RuntimeError(
             f"refusing to unbind {bdf} from stock nvidia while processes hold GPU nodes:\n{detail}"
         )
     if res.returncode != clean_rc:
-        detail = (res.stdout + res.stderr).strip()
+        detail = (_as_text(res.stdout) + _as_text(res.stderr)).strip()
         raise RuntimeError(
             f"cannot guarantee complete GPU client visibility before unbinding {bdf} "
             f"(exit code {res.returncode}): {detail}"
@@ -768,6 +774,7 @@ def stage_busybox(fs: Path, src: Path | None = None) -> None:
             ["ldd", str(src)],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=30,
             env={**os.environ, "LC_ALL": "C", "LANGUAGE": "C"},
         )
@@ -1389,7 +1396,7 @@ def run_lifecycle(
 def module_version(ko: Path) -> Optional[str]:
     """`modinfo -F version` of a staged (uncompressed) module file; None when absent/unreadable."""
     try:
-        r = subprocess.run(["modinfo", "-F", "version", str(ko)], capture_output=True, text=True, timeout=30, check=False)
+        r = subprocess.run(["modinfo", "-F", "version", str(ko)], capture_output=True, text=True, errors="replace", timeout=30, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     v = r.stdout.strip().splitlines()

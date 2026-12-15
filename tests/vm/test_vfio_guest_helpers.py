@@ -190,6 +190,23 @@ class TestVfioGuestHelpers(unittest.TestCase):
                         "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
                     )
 
+    def test_non_utf8_process_name_in_fuser_output_still_refuses_with_the_detail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dev = Path(td) / "dev"
+            dev.mkdir()
+            node = dev / "nvidia0"
+            node.write_text("")
+            raw = subprocess.CompletedProcess(["fuser"], 0, b"", b"nvidia0: 1234 \xff\xfeproc")
+            with (
+                mock.patch.object(vfio, "target_gpu_dev_nodes", return_value=[str(node)]),
+                mock.patch.object(vfio, "sh", return_value=raw) as m,
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    vfio.check_no_active_gpu_clients("0000:01:00.0", dev_root=dev)
+            self.assertTrue(m.call_args.kwargs["binary"])
+            self.assertIn("refusing to unbind 0000:01:00.0", str(ctx.exception))
+            self.assertIn("proc", str(ctx.exception))
+
     def test_fuser_runs_directly_and_live_run_requires_root(self) -> None:
         with mock.patch.object(vfio.os, "geteuid", return_value=1000):
             why = vfio.root_refusal()
