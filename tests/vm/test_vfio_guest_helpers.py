@@ -309,6 +309,7 @@ class BoundDriverTests(unittest.TestCase):
             dev = root / "bus/pci/devices/0000:01:00.0"
             dev.mkdir(parents=True)
             (root / "bus/pci/drivers/vfio-pci").mkdir(parents=True)
+            (root / "bus/pci/drivers/vfio-pci/bind").write_text("")
             (dev / "driver").symlink_to(root / "bus/pci/drivers/vfio-pci")
             self.assertEqual(vfio.bound_driver("0000:01:00.0", sys_root=root), "vfio-pci")
 
@@ -1288,6 +1289,7 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
             self._mkdev(sysfs, gpu, "0x10de", "0x030000", iommu_members=[gpu, aud])
             self._mkdev(sysfs, aud, "0x10de", "0x040300", iommu_members=[gpu, aud])
             (sysfs / "bus/pci/drivers/vfio-pci").mkdir(parents=True)
+            (sysfs / "bus/pci/drivers/vfio-pci/bind").write_text("")
             plans = vfio.validate_vfio_targets([gpu], sys_root=sysfs, audio_bdfs={gpu: aud})
             self.assertEqual(plans, [[gpu, aud]])  # one entry, not appended a second time
             with mock.patch.object(vfio, "sh") as mock_sh:
@@ -1581,7 +1583,7 @@ class MainEndToEndTests(unittest.TestCase):
     def _run(self, *, fail_bind: str = "", signal_on_bind: str = "", bdfs=BDFS, stub: str = "", timeout: str = "30",
              signal_after: float = 0.0, trees=None, extra_argv=(), stock_module: bool = False,
              taint: str = "0", taint_after_build: str = "", userspace=None,
-             taint_on_bind: str = "", with_audio: bool = False):
+             taint_on_bind: str = "", with_audio: bool = False, taint_after_qemu: str = ""):
         td = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, td, True)
         sysfs, repo, ran = td / "sys", td / "repo", td / "qemu-ran"
@@ -1620,6 +1622,7 @@ class MainEndToEndTests(unittest.TestCase):
             link = sysfs / "bus/pci/devices" / str(bdf) / "driver"
             if cmd.startswith("modprobe"):
                 (sysfs / "bus/pci/drivers/vfio-pci").mkdir(exist_ok=True)
+                (sysfs / "bus/pci/drivers/vfio-pci/bind").write_text("")
             elif cmd.endswith("/unbind"):
                 link.unlink()
             elif cmd.endswith("/vfio-pci/bind"):
@@ -1643,6 +1646,8 @@ class MainEndToEndTests(unittest.TestCase):
             return {"source": "default", "dir": "d", "modules": {}, "uvm_loaded": True, "version": "580.1"} if driver == "stock" else None
 
         stub = stub or self.STUB_OK
+        if taint_after_qemu:  # the guest's run is over and the host has oopsed meanwhile
+            stub += f"\nopen({str(td / 'taint')!r}, 'w').write({taint_after_qemu!r})"
         run_dir = td / "run"
         argv = ["run_vfio_guest.py", "--out-dir", str(run_dir), "--timeout", timeout, "--cmd", "true"]
         for b in bdfs:
@@ -1710,6 +1715,35 @@ class MainEndToEndTests(unittest.TestCase):
             self.assertIn(key, cfg)
         self.assertEqual(cfg["kernel_sha256"], hashlib.sha256(b"K").hexdigest())
         self.assertEqual(cfg["tree"]["head"], "h")
+
+    def test_a_host_oops_while_the_guest_ran_is_not_a_pass(self) -> None:
+        for value in ("128\n", "junk"):  # an oops, or a taint that can no longer be read
+            rc, report, _, qemu_ran, _ = self._run(taint_after_qemu=value)
+            self.assertTrue(qemu_ran)
+            self.assertNotEqual(rc, 0, value)
+            self.assertEqual((report["state"], report["passed"], report["host_oops_or_unknown_taint"]), ("failed", False, True), value)
+        rc, report, *_ = self._run(taint_after_qemu="0\n")
+        self.assertEqual((rc, report["passed"], report["host_oops_or_unknown_taint"]), (0, True, False))
+
+    def test_an_unknown_identity_refusal_names_the_unreadable_path(self) -> None:
+        err = io.StringIO()
+        bad = {"/usr/lib/libnvidia-dangling.so.580": None}
+        with contextlib.redirect_stderr(err):
+            rc, report, _, qemu_ran, steps = self._run(userspace=lambda *a: bad)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("unreadable: /usr/lib/libnvidia-dangling.so.580", err.getvalue())
+        self.assertEqual((qemu_ran, steps), (False, []))
+
+    def test_two_requested_functions_of_one_slot_with_companions_are_refused_before_any_lock_or_unbind(self) -> None:
+        bdfs = ("0000:01:00.0", "0000:01:00.1")
+        plan = [[b for b in bdfs]] * 2  # both functions are display functions of one IOMMU group
+        err = io.StringIO()
+        with mock.patch.object(vfio, "validate_vfio_targets", lambda *a, **k: plan), contextlib.redirect_stderr(err):
+            rc, report, drivers, qemu_ran, steps = self._run(bdfs=bdfs, extra_argv=("--with-companions",))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("also as a companion", err.getvalue())
+        self.assertEqual((qemu_ran, steps), (False, []))
+        self.assertEqual(drivers, {b: "nouveau" for b in bdfs})
 
     def test_an_empty_option_value_is_refused_not_read_as_not_given(self) -> None:
         for argv in (("--cmd", ""), ("--expect-stock-version", ""), ("--romfile", ""), ("--home-mount", ""),
@@ -2545,6 +2579,7 @@ class SignalPolicyTests(unittest.TestCase):
 class RunDirectoryDesignTests(unittest.TestCase):
     def _two_gpus(self, sysfs: Path) -> None:
         (sysfs / "bus/pci/drivers/vfio-pci").mkdir(parents=True)
+        (sysfs / "bus/pci/drivers/vfio-pci/bind").write_text("")
         (sysfs / "bus/pci/drivers/nouveau").mkdir(parents=True)
         for bdf in ("0000:26:00.0", "0000:27:00.0"):
             dev = sysfs / "bus/pci/devices" / bdf
@@ -2982,6 +3017,7 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, cmd)  # the driver_override write fails after the unbind
 
             (sysfs / "bus/pci/drivers/vfio-pci").mkdir()
+            (sysfs / "bus/pci/drivers/vfio-pci/bind").write_text("")
             rec: list = []
             with mock.patch.object(vfio, "sh", fake_sh), mock.patch.object(
                     vfio, "validate_vfio_targets", lambda *a, **k: [[bdf]]):
@@ -3010,12 +3046,83 @@ class RunDirectoryDesignTests(unittest.TestCase):
             self.assertEqual((calls, rec), (["modprobe vfio-pci"], []))  # nothing was unbound or recorded as switched
             self.assertEqual(os.readlink(dev / "driver"), str(drv))
 
+    def test_a_modprobe_that_registers_nothing_stops_before_every_unbind(self) -> None:
+        for later in (False, True):  # no bind entry before the first device / the driver vanishes before the second
+            with tempfile.TemporaryDirectory() as td:
+                sysfs = Path(td) / "sys"
+                sysfs.mkdir()
+                RunDirectoryDesignTests._two_gpus(self, sysfs)
+                bind = sysfs / "bus/pci/drivers/vfio-pci/bind"
+                if not later:
+                    bind.unlink()
+                calls: list = []
+
+                def fake_sh(cmd, *a, **k):
+                    calls.append(cmd)
+                    if "vfio-pci/bind" in cmd:  # the first device is switched, then the module goes away
+                        dev = cmd.split()[1]
+                        (sysfs / "bus/pci/devices" / dev / "driver").unlink(missing_ok=True)
+                        (sysfs / "bus/pci/devices" / dev / "driver").symlink_to(sysfs / "bus/pci/drivers/vfio-pci")
+                        bind.unlink()
+                    elif cmd.endswith("/unbind"):
+                        (sysfs / "bus/pci/devices" / cmd.split()[1] / "driver").unlink()
+                rec: list = []
+                with mock.patch.object(vfio, "sh", fake_sh):
+                    with self.assertRaisesRegex(RuntimeError, "no bind entry"):
+                        vfio.ensure_all_vfio_bound(["0000:26:00.0", "0000:27:00.0"], sys_root=sysfs, record=rec)
+                unbound = [c for c in calls if c.endswith("/unbind")]
+                self.assertEqual(len(unbound), 1 if later else 0, calls)
+                self.assertEqual(vfio.bound_driver("0000:27:00.0", sys_root=sysfs), "nouveau")
+                self.assertEqual(rec[-1]["after"], "nouveau")
+
+    def test_a_modprobe_that_oopses_stops_before_the_unbind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td) / "sys"
+            sysfs.mkdir()
+            RunDirectoryDesignTests._two_gpus(self, sysfs)
+            (sysfs / "bus/pci/drivers/vfio-pci/bind").unlink()  # the directory exists, the module is not usable yet
+            taint = Path(td) / "tainted"
+            taint.write_text("0\n")
+            calls: list = []
+
+            def fake_sh(cmd, *a, **k):
+                calls.append(cmd)
+                taint.write_text("128\n")
+            with mock.patch.object(vfio, "sh", fake_sh):
+                with self.assertRaisesRegex(RuntimeError, "oops taint.*unbinding 0000:26:00.0"):
+                    vfio.ensure_all_vfio_bound(["0000:26:00.0"], sys_root=sysfs, taint_file=taint)
+            self.assertEqual(calls, ["modprobe vfio-pci"])
+
+    def test_a_failed_driver_lookup_does_not_replace_a_stuck_host_step(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td) / "sys"
+            sysfs.mkdir()
+            RunDirectoryDesignTests._two_gpus(self, sysfs)
+            real = vfio.bound_driver
+            stuck = [False]
+
+            def lookup(bdf, sys_root=Path("/sys")):
+                if stuck[0]:  # the lookup in `finally`, after the step got stuck
+                    raise OSError(5, "EIO")
+                return real(bdf, sys_root=sys_root)
+
+            def fake_sh(cmd, *a, **k):
+                stuck[0] = True
+                raise vfio.HostStepStuck(1, cmd, [])
+            rec: list = []
+            with mock.patch.object(vfio, "sh", fake_sh), mock.patch.object(vfio, "bound_driver", lookup), \
+                    mock.patch.object(vfio, "holds_fds", lambda *a: False):
+                with self.assertRaises(vfio.HostStepStuck):
+                    vfio.ensure_all_vfio_bound(["0000:26:00.0"], sys_root=sysfs, record=rec)
+            self.assertEqual(rec[0]["after"], "unknown")
+
     def test_an_unbind_that_oopses_stops_before_the_driver_override_write(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sysfs = Path(td) / "sys"
             sysfs.mkdir()
             RunDirectoryDesignTests._two_gpus(self, sysfs)
             (sysfs / "bus/pci/drivers/vfio-pci").mkdir(parents=True, exist_ok=True)
+            (sysfs / "bus/pci/drivers/vfio-pci/bind").write_text("")
             taint = Path(td) / "tainted"
             taint.write_text("0\n")
             calls: list = []
