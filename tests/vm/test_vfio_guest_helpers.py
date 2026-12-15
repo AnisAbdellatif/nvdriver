@@ -669,6 +669,18 @@ class BuildQemuCmdTests(unittest.TestCase):
         kwargs.update(overrides)
         return vfio.build_qemu_cmd(bdfs, **kwargs)
 
+    def test_pass_audio_attaches_multifunction_hda_sibling(self) -> None:
+        cmd = self._cmd(
+            ["0000:2b:00.0"],
+            rombar_off=True,
+            companions={"0000:2b:00.0": ["0000:2b:00.1"]},
+        )
+        self.assertIn(
+            "vfio-pci,host=0000:2b:00.0,bus=rp0,addr=0x00.0,multifunction=on,rombar=0",
+            cmd,
+        )
+        self.assertIn("vfio-pci,host=0000:2b:00.1,bus=rp0,addr=0x00.1", cmd)
+
     def test_cpu_is_the_iommu_clamped_model(self) -> None:
         cmd = self._cmd(["0000:01:00.0"])
         cpu = cmd[cmd.index("-cpu") + 1]
@@ -1183,6 +1195,89 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                 (grp / m).mkdir(exist_ok=True)
         return dev
 
+    def test_separately_grouped_audio_sibling_is_validated_and_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1"],
+            )
+            plans = vfio.validate_vfio_targets(
+                ["0000:2b:00.0"],
+                sys_root=sysfs,
+                audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+            )
+            self.assertEqual(plans, [["0000:2b:00.0", "0000:2b:00.1"]])
+
+    def test_separately_grouped_audio_sibling_unisolated_blocks_all_bindings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1", "0000:2c:00.0"],
+            )
+            self._mkdev(sysfs, "0000:2c:00.0", "0x8086", "0x020000")
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaisesRegex(RuntimeError, "not isolated"):
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:2b:00.0"],
+                        sys_root=sysfs,
+                        audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+                    )
+                mock_sh.assert_not_called()
+
+    def test_separately_grouped_audio_bound_to_snd_hda_intel_refuses_before_unbind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            aud_dir = self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1"],
+            )
+            drv_dir = sysfs / "bus/pci/drivers/snd_hda_intel"
+            drv_dir.mkdir(parents=True)
+            (aud_dir / "driver").symlink_to(drv_dir)
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaisesRegex(RuntimeError, "snd_hda_intel"):
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:2b:00.0"],
+                        sys_root=sysfs,
+                        audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+                    )
+                mock_sh.assert_not_called()
+
+    def test_separately_grouped_audio_sharing_group_with_usb_sibling_refuses(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1", "0000:2b:00.2"],
+            )
+            self._mkdev(sysfs, "0000:2b:00.2", "0x10de", "0x0c0330")
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaisesRegex(RuntimeError, "additional same-slot functions"):
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:2b:00.0"],
+                        sys_root=sysfs,
+                        audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+                    )
+                mock_sh.assert_not_called()
+
     def test_accepts_nvidia_vga_and_3d_controller_with_nvidia_audio_sibling(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sysfs = Path(td)
@@ -1465,7 +1560,8 @@ class MainEndToEndTests(unittest.TestCase):
 
     def _run(self, *, fail_bind: str = "", signal_on_bind: str = "", bdfs=BDFS, stub: str = "", timeout: str = "30",
              signal_after: float = 0.0, trees=None, extra_argv=(), stock_module: bool = False,
-             taint: str = "0", taint_after_build: str = "", userspace=None):
+             taint: str = "0", taint_after_build: str = "", userspace=None,
+             taint_on_bind: str = "", with_audio: bool = False):
         td = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, td, True)
         sysfs, repo, ran = td / "sys", td / "repo", td / "qemu-ran"
@@ -1477,6 +1573,12 @@ class MainEndToEndTests(unittest.TestCase):
             (d / "vendor").write_text("0x10de\n")
             (d / "class").write_text("0x030200\n")
             (d / "driver").symlink_to(sysfs / "bus/pci/drivers/nouveau")
+            if with_audio:  # the card's HDA function sits in its own IOMMU group and has no host driver
+                a = sysfs / "bus/pci/devices" / (b[:-1] + "1")
+                (a / "iommu_group/devices").mkdir(parents=True)
+                (a / "iommu_group/devices" / a.name).write_text("")
+                (a / "vendor").write_text("0x10de\n")
+                (a / "class").write_text("0x040300\n")
         (repo / "kernel-open").mkdir(parents=True)
         (repo / "kernel-open/nvidia_rs.ko").write_bytes(b"KO")
         (td / "taint").write_text(taint + "\n")
@@ -1504,6 +1606,8 @@ class MainEndToEndTests(unittest.TestCase):
                 if bdf == fail_bind:
                     raise subprocess.CalledProcessError(1, cmd)
                 link.symlink_to(sysfs / "bus/pci/drivers/vfio-pci")
+                if taint_on_bind and bdf == taint_on_bind.split("=")[0]:  # this device's switch oopsed the host
+                    (td / "taint").write_text(taint_on_bind.split("=")[1] + "\n")
                 if bdf == signal_on_bind:
                     flag.signum = signal.SIGTERM
             return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -1601,6 +1705,37 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual((report["state"], report["timed_out"], report["passed"]), ("timed_out", True, False), report)
         self.assertIsNone(report["guest_run_rc"])
         self.assertIn("log_sha256", report)
+        self.assertTrue(self._log(report).rstrip("\n").endswith("NV_RS_VFIO_RUN_END rc="), "the stream was not cut at the marker")
+
+    def test_pass_audio_joins_the_lock_set_the_binding_record_the_taint_check_and_the_qemu_companions(self) -> None:
+        gpu, aud = "0000:01:00.0", "0000:01:00.1"
+        rc, report, drivers, qemu_ran, steps = self._run(bdfs=(gpu,), extra_argv=["--pass-audio"], with_audio=True)
+        self.assertEqual(rc, 0, report)
+        self.assertEqual([b["bdf"] for b in report["bindings"]], [gpu, aud])  # the audio function is bound and recorded
+        self.assertTrue(report["config"]["pass_audio"])
+        self.assertEqual(self.calls["qemu_build"][1]["companions"], {gpu: [aud]})  # only the HDA function, from the plan
+        self.assertEqual(max(len(f) for f in self.calls["host_fds"]), 2)  # one PCI lock per plan member, audio included
+        rc, report, drivers, qemu_ran, steps = self._run(bdfs=(gpu,), extra_argv=["--pass-audio"], with_audio=True,
+                                                         taint_on_bind=f"{gpu}=128")
+        self.assertNotEqual(rc, 0)  # the taint check also guards the audio function's switch
+        self.assertEqual([b["bdf"] for b in report["bindings"]], [gpu])
+        self.assertFalse(qemu_ran)
+        self.assertFalse(any(aud in c for c in steps))
+
+    def test_an_oops_taint_during_the_switches_stops_before_the_next_device_and_before_qemu(self) -> None:
+        first, last = self.BDFS
+        rc, report, drivers, qemu_ran, steps = self._run(taint_on_bind=f"{first}=128")  # between two devices
+        self.assertNotEqual(rc, 0)
+        self.assertIn("oops taint", report["error"])
+        self.assertEqual(drivers[last], "nouveau")  # the next device was never touched
+        self.assertFalse(any(last in c for c in steps))
+        self.assertEqual([b["bdf"] for b in report["bindings"]], [first], report)  # the report keeps the binding record
+        self.assertFalse(qemu_ran)
+        rc, report, drivers, qemu_ran, _ = self._run(taint_on_bind=f"{last}=128")  # after the last switch, before QEMU
+        self.assertNotEqual(rc, 0)
+        self.assertIn("launching QEMU", report["error"])
+        self.assertEqual([b["bdf"] for b in report["bindings"]], [first, last], report)
+        self.assertFalse(qemu_ran)
 
     def test_an_oops_taint_that_appears_during_prepare_stops_before_any_unbind(self) -> None:
         rc, report, drivers, qemu_ran, steps = self._run(taint_after_build="128")
@@ -1794,11 +1929,39 @@ class MainEndToEndTests(unittest.TestCase):
     def test_a_failed_userspace_scan_is_unknown_not_absent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             g = os.path.join(td, "lib", "libx*.so")
-            self.assertEqual(vfio.host_userspace_digests([g]), {g: "absent"})  # no directory: nothing there
+            lit = os.path.join(td, "bin", "nvidia-smi")
+            self.assertEqual(vfio.host_userspace_digests([g, lit]), {g: "absent", lit: "absent"})  # nothing there
             os.mkdir(os.path.join(td, "lib"))
-            self.assertEqual(vfio.host_userspace_digests([g]), {g: "absent"})  # empty directory
-            with mock.patch.object(vfio.os, "scandir", side_effect=PermissionError(13, "denied")):
+            self.assertEqual(vfio.host_userspace_digests([g]), {g: "absent"})  # a completed scan, no match
+            Path(td, "lib", "libx1.so").write_text("a")
+            self.assertEqual(list(vfio.host_userspace_digests([g])), [os.path.join(td, "lib", "libx1.so")])
+            # a listing that fails (also half way, which glob.glob would hide) is unknown
+            with mock.patch.object(vfio.os, "listdir", side_effect=PermissionError(13, "denied")):
                 self.assertEqual(vfio.host_userspace_digests([g]), {g: None})
+            # a literal path whose lookup fails is unknown, not absent
+            real = os.lstat
+
+            def deny(p, *a, **k):
+                if str(p) == lit:
+                    raise OSError(5, "EIO")
+                return real(p, *a, **k)
+            with mock.patch.object(vfio.os, "lstat", deny):
+                self.assertEqual(vfio.host_userspace_digests([lit]), {lit: None})
+
+    def test_a_failed_symlink_target_lookup_is_unknown_not_dangling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "link").symlink_to(root / "gone")
+            self.assertTrue(vfio._hash_files(root, ["link"]))  # genuinely dangling: a defined state
+            real = os.stat
+
+            def eio(p, *a, **k):
+                if str(p).endswith("gone"):
+                    raise OSError(5, "EIO")
+                return real(p, *a, **k)
+            with mock.patch.object(vfio.os, "stat", eio):
+                with self.assertRaises(ValueError):
+                    vfio._hash_files(root, ["link"])
 
     def test_a_lookup_error_is_unknown_not_absent(self) -> None:
         real = os.lstat
@@ -2083,11 +2246,14 @@ class SignalPolicyTests(unittest.TestCase):
             p = Path(td)
             cmd, _pidf = self._stub(p, ignore_term=True)
             terms = []
+            started = []
+            self.addCleanup(lambda: [self._reap(x) for x in started])  # also when an assertion fails or the runner raises
             real_term = vfio.subprocess.Popen.terminate
             with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.2), mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.2), \
                     mock.patch.object(vfio.subprocess.Popen, "kill", lambda self_: None), \
                     mock.patch.object(vfio.subprocess.Popen, "terminate", lambda self_: terms.append(real_term(self_))):
                 def ready(_pid):  # the deadline is already past when this returns: TERM is sent to a child that ignores it
+                    started.append(_pid)
                     for _ in range(200):
                         if _pidf.exists() and _pidf.read_text():
                             return
@@ -2096,8 +2262,15 @@ class SignalPolicyTests(unittest.TestCase):
                 with self.assertRaises(vfio.QemuStillRunning) as cm:
                     vfio.run_qemu_streaming(cmd, p / "l.log", 0.3, on_start=ready)
             self.assertEqual(len(terms), 1)  # the timeout path's stop is the only one
-            os.kill(cm.exception.pid, 9)
-            os.waitpid(cm.exception.pid, 0)  # reaped: no leftover zombie
+            self.assertEqual(cm.exception.pid, started[0])
+
+    @staticmethod
+    def _reap(pid) -> None:
+        try:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+        except (ProcessLookupError, ChildProcessError):
+            pass  # already gone or reaped
 
     def test_file_sha256_hashes_regular_files_only(self) -> None:
         import hashlib
@@ -2246,14 +2419,15 @@ class SignalPolicyTests(unittest.TestCase):
                     if childf.exists() and childf.read_text().strip():
                         break
                     time.sleep(0.1)
-                child = int(childf.read_text())
-                for _ in range(50):  # a zombie awaiting a reaper counts as gone
-                    if not self._alive(child):
-                        break
-                    time.sleep(0.1)
-                else:
-                    os.kill(child, 9)
-                    self.fail(f"the test's sleep {child} outlived the process group kill")
+                if childf.exists() and childf.read_text().strip():  # a missing marker must not mask the real failure
+                    child = int(childf.read_text())
+                    for _ in range(50):  # a zombie awaiting a reaper counts as gone
+                        if not self._alive(child):
+                            break
+                        time.sleep(0.1)
+                    else:
+                        os.kill(child, 9)
+                        self.fail(f"the test's sleep {child} outlived the process group kill")
 
     def _life(self, td: Path, do_run, ph=None, flag=None):
         import json

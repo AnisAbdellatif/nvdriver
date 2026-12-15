@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import fcntl
+import fnmatch
 import glob
 import gzip
 import hashlib
@@ -653,13 +654,14 @@ def validate_vfio_targets(
     *,
     force_unbind: bool = False,
     sys_root: Path = Path("/sys"),
+    audio_bdfs: dict[str, str] | None = None,
 ) -> list[list[str]]:
     """Validate every requested GPU and its IOMMU group before mutating any driver binding.
 
     Returns the list of bindable same-slot device lists (one per BDF) only after all
-    requested BDFs pass NVIDIA device/class, IOMMU group, sibling-vendor, and active-client
-    checks, so a later invalid `--bdf` never leaves an earlier GPU detached from its host
-    driver.
+    requested BDFs (and any separately grouped `--pass-audio` `.1` siblings) pass NVIDIA
+    device/class, IOMMU group, sibling-vendor, and active-client checks, so a later invalid
+    target never leaves an earlier GPU detached from its host driver.
     """
     plans: list[list[str]] = []
     for bdf in bdfs:
@@ -677,6 +679,40 @@ def validate_vfio_targets(
         bindable = bindable_members(bdf, members)
         validate_nvidia_gpu_device(bdf, bindable, sys_root=sys_root)
 
+        # When --pass-audio targets a .1 HDA sibling that sits in its own IOMMU group
+        # (e.g., ACS multifunction isolation), fail closed before mutating any GPU binding
+        # unless that separate group isolates ONLY the audio function itself and it is
+        # already detached from any host audio driver (unbound or on vfio-pci). We never
+        # detach unrelated USB-C/UCSI functions or unbind a host-active snd_hda_intel
+        # device from a separate IOMMU group.
+        aud = (audio_bdfs or {}).get(bdf)
+        if aud and aud not in bindable:
+            aud_iommu_dir = sys_root / "bus/pci/devices" / aud / "iommu_group/devices"
+            if not aud_iommu_dir.exists():
+                raise RuntimeError(
+                    f"{aud} (audio sibling of {bdf}) has no IOMMU group "
+                    "(is intel_iommu=on / amd_iommu=on active?)"
+                )
+            aud_members = validate_iommu_group(
+                aud, [p.name for p in aud_iommu_dir.iterdir()], sys_root=sys_root
+            )
+            aud_bindable = bindable_members(aud, aud_members)
+            if aud_bindable != [aud]:
+                extra = [d for d in aud_bindable if d != aud]
+                raise RuntimeError(
+                    f"refusing --pass-audio for separately grouped {aud}: IOMMU group "
+                    f"contains additional same-slot functions {extra} that QEMU does not attach"
+                )
+            validate_nvidia_gpu_device(bdf, aud_bindable, sys_root=sys_root)
+            aud_drv = bound_driver(aud, sys_root=sys_root)
+            if aud_drv not in (None, "vfio-pci"):
+                raise RuntimeError(
+                    f"refusing to unbind separately grouped audio {aud} from host driver "
+                    f"'{aud_drv}' (active ALSA clients could hang unbind); bind {aud} to "
+                    "vfio-pci manually first or omit --pass-audio"
+                )
+            bindable.append(aud)
+
         # Kernel framebuffer clients do not hold /dev/nvidia* and evade fuser.
         # The force flag only bypasses the userspace-client check, not this guard.
         check_no_gpu_framebuffer(bdf, sys_root=sys_root)
@@ -691,6 +727,19 @@ def validate_vfio_targets(
     return plans
 
 
+def check_oops_taint(taint_file: Path, before: str, record: Optional[List[Dict[str, Any]]] = None) -> None:
+    """Refuse further GPU work once the host kernel has oopsed (taint bit 128) or the taint cannot be read.
+    `record` (the bindings already attempted) is named in the message; the report keeps it as well."""
+    try:
+        taint = int(taint_file.read_text().strip())
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"cannot read the host taint before {before}: {exc}; nothing further was touched") from exc
+    if taint & 128:
+        done = [f"{r['bdf']} ({r['before']} -> {r['after']})" for r in (record or [])]
+        raise RuntimeError(f"host kernel has oops taint bit set ({taint}) before {before}; nothing further was touched; "
+                           f"devices already switched: {', '.join(done) or 'none'}")
+
+
 def ensure_all_vfio_bound(
     bdfs: Sequence[str],
     *,
@@ -700,6 +749,7 @@ def ensure_all_vfio_bound(
     record: Optional[List[Dict[str, Any]]] = None,
     expect_plans: Optional[List[List[str]]] = None,
     taint_file: Optional[Path] = None,
+    audio_bdfs: dict[str, str] | None = None,
 ) -> None:
     """Bind every validated same-slot member to vfio-pci so VFIO group ownership succeeds.
 
@@ -708,7 +758,9 @@ def ensure_all_vfio_bound(
     signal finishes the device being switched, then raises Interrupted, so no further GPU is unbound
     or bound. `record` receives {bdf, before, after} per device (appended before the switch, `after`
     filled when it ends), which the report publishes. Nothing is ever rebound to the old driver."""
-    plans = validate_vfio_targets(bdfs, force_unbind=force_unbind, sys_root=sys_root)
+    plans = validate_vfio_targets(bdfs, force_unbind=force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs)
+    separate_audio = {aud for bdf, aud in (audio_bdfs or {}).items()
+                      if not (sys_root / "bus/pci/devices" / bdf / "iommu_group/devices" / aud).exists()}
     if expect_plans is not None and plans != expect_plans:
         raise RuntimeError("the binding plan changed after the PCI locks were taken; nothing was unbound")
     for bindable in plans:
@@ -716,14 +768,7 @@ def ensure_all_vfio_bound(
             if flag is not None:
                 flag.check()
             if taint_file is not None:  # an earlier switch may have oopsed: no GPU work after that (AGENTS.md section 2)
-                try:
-                    taint = int(taint_file.read_text().strip())
-                except (OSError, ValueError) as exc:
-                    raise RuntimeError(f"cannot read the host taint before touching {dev}: {exc}; no further device was touched") from exc
-                if taint & 128:
-                    done = [f"{r['bdf']} ({r['before']} -> {r['after']})" for r in (record or [])]
-                    raise RuntimeError(f"host kernel has oops taint bit set ({taint}) before touching {dev}; "
-                                       f"no further device was touched; devices already switched: {', '.join(done) or 'none'}")
+                check_oops_taint(taint_file, f"touching {dev}", record)
             drv = bound_driver(dev, sys_root=sys_root)
             entry = {"bdf": dev, "before": drv, "after": drv}
             if record is not None:
@@ -732,6 +777,10 @@ def ensure_all_vfio_bound(
                 continue
             try:
                 if drv is not None:
+                    if dev in separate_audio:  # validated as unbound or vfio-pci; a host driver now means it attached after
+                        raise RuntimeError(
+                            f"refusing to unbind separately grouped audio {dev} from host driver '{drv}' "
+                            f"(acquired after preflight); bind {dev} to vfio-pci manually first or omit --pass-audio")
                     sh(f"echo {dev} > /sys/bus/pci/drivers/{drv}/unbind")
                 if not (sys_root / "bus/pci/drivers/vfio-pci").exists():
                     # The driver directory this bind writes to does not exist until the module is
@@ -1085,6 +1134,17 @@ def file_sha256(path: Optional[str]) -> Optional[str]:
         return None
 
 
+def _stat_kind(p: Any) -> Optional[int]:
+    """st_mode of what `p` resolves to; None only when it is genuinely missing (dangling link, no such file).
+    Any other lookup error (EIO, EACCES, ELOOP) raises ValueError: the identity is unknown, never `dangling`."""
+    try:
+        return os.stat(p).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise ValueError(f"{p}: cannot look up ({exc.strerror})") from exc
+
+
 def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -> str:
     """One digest over `names` (relative to root, sorted): name, kind, exec bit and content. A symlink is hashed
     by its target text AND by what it resolves to (a file's bytes, a directory's whole tree), so retargeting it
@@ -1100,13 +1160,14 @@ def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -
         elif p.is_symlink():
             d.update(b"L" + os.fsencode(os.readlink(p)))
             real = os.path.realpath(p)
-            if os.path.isdir(real):
+            mode = _stat_kind(real)
+            if mode is not None and stat.S_ISDIR(mode):
                 if real in seen:
                     d.update(b"loop")
                 else:
                     seen.add(real)
                     d.update(b"D" + _hash_files(Path(real), _walk_names(Path(real)), seen).encode())
-            elif os.path.exists(real):
+            elif mode is not None:
                 h = file_sha256(real)
                 if h is None:
                     raise ValueError(f"{p}: cannot read what the link resolves to")
@@ -1114,7 +1175,7 @@ def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -
             else:
                 d.update(b"dangling")
         else:
-            x = b"x" if p.exists() and os.stat(p).st_mode & 0o111 else b"-"
+            x = b"x" if (_stat_kind(p) or 0) & 0o111 else b"-"
             h = file_sha256(str(p))
             if h is None:
                 raise ValueError(f"{p}: unreadable")
@@ -1241,20 +1302,31 @@ def host_firmware_digests() -> Dict[str, Optional[str]]:
 HOST_USERSPACE_GLOBS = ("/usr/bin/nvidia-smi", "/usr/lib/x86_64-linux-gnu/libnvidia-*.so*",
                         "/usr/lib/x86_64-linux-gnu/libcuda*.so*")
 
+def _scan_glob(g: str) -> List[str]:
+    """Matches of `g` (a literal path, or a pattern in the last component only), read to completion. A missing
+    directory or path gives []; any other error raises OSError, where glob.glob would return a partial list."""
+    if not glob.has_magic(g):
+        return [g] if _lexists(Path(g)) else []
+    d, pat = os.path.split(g)
+    try:
+        names = os.listdir(d)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    return sorted(os.path.join(d, n) for n in fnmatch.filter(names, pat) if not n.startswith(".") or pat.startswith("."))
+
+
 def host_userspace_digests(globs: Sequence[str] = HOST_USERSPACE_GLOBS) -> Dict[str, Optional[str]]:
     """The host /usr files the guest runs its workload against (it mounts /usr): SHA-256 of what each path resolves to."""
     out: Dict[str, Optional[str]] = {}
     seen: Dict[str, Optional[str]] = {}
     for g in globs:
-        matches = sorted(glob.glob(g))
+        try:
+            matches = _scan_glob(g)
+        except OSError:
+            out[g] = None  # could not look: unknown, never `absent`
+            continue
         if not matches:
-            try:  # glob swallows a scan error: tell "nothing there" from "could not look"
-                os.scandir(os.path.dirname(g)).close()
-                out[g] = "absent"  # the report says nothing matched: a host with its libraries elsewhere is not digested
-            except (FileNotFoundError, NotADirectoryError):
-                out[g] = "absent"
-            except OSError:
-                out[g] = None
+            out[g] = "absent"  # the scan completed and nothing matched: a host with its libraries elsewhere is not digested
         for path in matches:
             real = os.path.realpath(path)
             if real not in seen:
@@ -1528,6 +1600,24 @@ def parse_suite_summaries(text: str) -> List[Dict[str, Any]]:
 def suites_passed(summaries: Sequence[Dict[str, Any]]) -> bool:
     """True when there is no summary or every summary says `passed` is exactly true."""
     return all(j.get("passed") is True for j in summaries)
+
+
+def find_audio_sibling_bdf(bdf: str, sys_root: Path = Path("/sys")) -> Optional[str]:
+    """Return the validated same-slot NVIDIA HD Audio (.1) sibling BDF, if present."""
+    if not bdf.endswith(".0"):
+        return None
+    sib = f"{bdf[:-2]}.1"
+    dev_dir = sys_root / "bus/pci/devices" / sib
+    if not dev_dir.exists():
+        return None
+    try:
+        vendor = _read_sysfs_hex(dev_dir / "vendor")
+        pci_class = _read_sysfs_hex(dev_dir / "class")
+    except RuntimeError:
+        return None
+    if vendor == "0x10de" and pci_class.startswith("0x0403"):
+        return sib
+    return None
 
 
 def build_vfio_device_arg(
@@ -2551,7 +2641,21 @@ def run_self_check() -> int:
             except RuntimeError:
                 pass
 
-    print(json.dumps({"self_check": "PASS", "checks": 7}, indent=2))
+        _check(find_audio_sibling_bdf("0000:26:00.0", sys_root=sysfs) == "0000:26:00.1", "find NVIDIA HDA .1 sibling")
+        _check(find_audio_sibling_bdf("0000:01:00.0", sys_root=sysfs) is None, "absent .1 sibling returns None")
+        _check(find_audio_sibling_bdf("0000:26:00.1", sys_root=sysfs) is None, "non-.0 BDF returns None")
+        _check(
+            build_vfio_device_arg("0000:26:00.0", "rp0", rombar_off=True, addr="00.0", multifunction=True)
+            == "vfio-pci,host=0000:26:00.0,bus=rp0,addr=00.0,multifunction=on,rombar=0",
+            "multifunction GPU vfio arg",
+        )
+        _check(
+            build_vfio_device_arg("0000:26:00.1", "rp0", addr="00.1")
+            == "vfio-pci,host=0000:26:00.1,bus=rp0,addr=00.1",
+            "HDA sibling vfio arg",
+        )
+
+    print(json.dumps({"self_check": "PASS", "checks": 8}, indent=2))
     return 0
 
 
@@ -2656,6 +2760,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     ap.add_argument("--modparams", default="", help="Extra kernel module parameters")
     ap.add_argument("--rombar-off", action="store_true", help="Pass rombar=0 to QEMU vfio-pci (recommended on Turing+ consumer cards)")
     ap.add_argument("--romfile", default=None, help="Optional dumped VBIOS ROM file passed via romfile=<path> to QEMU vfio-pci")
+    ap.add_argument("--pass-audio", action="store_true", help="Also pass through each GPU's validated NVIDIA HD Audio (.1) PCI sibling as multifunction")
     ap.add_argument("--force-unbind", action="store_true", help="Allow unbinding stock nvidia even if /dev/nvidia* holders exist")
     ap.add_argument(
         "--require-uvm",
@@ -2803,11 +2908,16 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
 
     # The binding plans decide what is passed through, locked and bound: QEMU's companion functions come from
     # the same plans (never a second sysfs read), and ensure_all_vfio_bound re-checks them under the lock.
-    plans = validate_vfio_targets(bdfs, force_unbind=args.force_unbind, sys_root=sys_root)
+    audio_bdfs: Dict[str, str] = {}
+    if args.pass_audio:  # a separately grouped .1 joins the plan (locked, bound, recorded); an in-group one is already in it
+        audio_bdfs = {b: a for b in bdfs if (a := find_audio_sibling_bdf(b, sys_root))}
+    plans = validate_vfio_targets(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs or None)
     lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
     companions: Dict[str, List[str]] = {}
     if args.with_companions:
         companions = {bdf: [m for m in plan if m != bdf] for bdf, plan in zip(bdfs, plans, strict=True)}
+    elif audio_bdfs:  # --pass-audio alone attaches only the HDA function, not the other same-slot functions
+        companions = {b: [a] for b, a in audio_bdfs.items()}
     pidfile = run_dir / "qemu.pid"
     rom_copy: Optional[Path] = None
     rom_sha256: Optional[str] = None
@@ -2847,6 +2957,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "modparams": args.modparams,
             "acpi_pr3": bool(args.acpi_pr3),
             "with_companions": bool(args.with_companions),
+            "pass_audio": bool(args.pass_audio),
             "rombar_off": bool(args.rombar_off),
             "romfile": bool(args.romfile),  # the path stays out of the compared configuration; the bytes are hashed
             "romfile_sha256": rom_sha256,  # hash of the private copy QEMU was given
@@ -2897,11 +3008,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     def do_run() -> Dict[str, Any]:
         flag.check()
         # Staging, builds and digests ran since the first taint check; AGENTS.md section 2: no GPU work after an oops.
-        late_taint = int(taint_file.read_text().strip())
-        if late_taint & 128:
-            raise RuntimeError(f"host kernel has oops taint bit set ({late_taint}); nothing was unbound")
+        check_oops_taint(taint_file, "the first unbind")
         ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, flag=flag,
-                              record=phase["bindings"], expect_plans=plans, taint_file=taint_file)
+                              record=phase["bindings"], expect_plans=plans, taint_file=taint_file,
+                         audio_bdfs=audio_bdfs or None)
+        check_oops_taint(taint_file, "launching QEMU", phase["bindings"])  # the last switch may have oopsed
         t0 = time.monotonic()
         log_digest = hashlib.sha256()
         out, rc, timed_out = run_qemu_streaming(
