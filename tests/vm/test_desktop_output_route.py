@@ -16,7 +16,7 @@ static int mock_ioctl(int fd, unsigned long op, ...);
 #include "tools/desktop_drm_smoke.c"
 #undef main
 
-static int all_disconnected, active_encoder, grow_modes = 1;
+static int all_disconnected, active_encoder, grow_modes = 1, both_connected;
 static uint32_t atomic_plane;
 static int mock_ioctl(int fd, unsigned long op, ...) {
     va_list ap;
@@ -32,9 +32,9 @@ static int mock_ioctl(int fd, unsigned long op, ...) {
         q->count_crtcs = q->count_connectors = 2; q->count_encoders = 1;
     } else if (op == DRM_IOCTL_MODE_GETCONNECTOR) {
         struct drm_mode_get_connector *q = arg;
-        int connected = q->connector_id == 55 && !all_disconnected;
+        int connected = (q->connector_id == 55 || (both_connected && q->connector_id == 23)) && !all_disconnected;
         q->connection = connected ? 1 : 2;
-        q->connector_type = DRM_MODE_CONNECTOR_DisplayPort; q->connector_type_id = 1;
+        q->connector_type = DRM_MODE_CONNECTOR_DisplayPort; q->connector_type_id = (both_connected && q->connector_id == 55) ? 2 : 1;
         if (connected && q->count_modes >= 80 && q->modes_ptr) {
             struct drm_mode_modeinfo *m = (void *)(uintptr_t)q->modes_ptr;
             m[0].hdisplay = 1920; m[0].vdisplay = 1080;
@@ -98,6 +98,21 @@ int main(void) {
         assert(!strcmp(named.connector_name, "DP-1"));
         grow_modes = 1;
         assert(!check_resources_and_connector(-1, &other, "HDMI-A-1") && !other.connector);
+    }
+    /* both ports connected as DisplayPort (type IDs 1 and 2, connectors 23 and 55): the name decides, not the order */
+    {
+        struct smoke_result first = {0}, dp1 = {0}, dp2 = {0}, dp3 = {0};
+        both_connected = 1;
+        grow_modes = 1;
+        assert(check_resources_and_connector(-1, &first, NULL) && first.first_connector_id == 23);
+        grow_modes = 1;
+        assert(check_resources_and_connector(-1, &dp1, "DP-1") && dp1.first_connector_id == 23 && !strcmp(dp1.connector_name, "DP-1"));
+        grow_modes = 1;
+        assert(check_resources_and_connector(-1, &dp2, "DP-2") && dp2.first_connector_id == 55 && !strcmp(dp2.connector_name, "DP-2"));
+        grow_modes = 1;
+        assert(!check_resources_and_connector(-1, &dp3, "DP-3") && !dp3.connector);
+        both_connected = 0;
+        grow_modes = 1;
     }
     /* permission target: only an ID resolved from DRM, never a literal fallback */
     {
