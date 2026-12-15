@@ -1746,6 +1746,11 @@ class LastRoundTests(unittest.TestCase):
                     RuntimeError, "exited 1 although its report says passed"):
                 vdiff.run_vfio_arm("stock", ["0000:01:00.0"], "true", arm_dir=p / "a", **args)
 
+    def test_a_runner_that_could_not_confirm_teardown_is_not_read_as_an_ordinary_error(self) -> None:
+        rep = {"state": "errored", "phase": "hardware", "passed": False, "live_children": [], "teardown_unconfirmed": True}
+        self.assertEqual(vdiff.runner_outcome(rep, 1, 2), "live_unknown")  # not "interrupted" nor "error", even after SIGINT
+        self.assertEqual(vdiff.runner_outcome({**rep, "teardown_unconfirmed": None}, 1, 2), "error")
+
     def test_an_error_after_the_runner_exited_keeps_the_live_children_it_reported(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             stub = Path(td) / "runner.py"

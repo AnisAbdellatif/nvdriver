@@ -840,6 +840,8 @@ def runner_outcome(report: Any, returncode: int | None, signum: int | None) -> s
     state, phase = report.get("state"), report.get("phase")
     if isinstance(children, list) and children:
         return "live"
+    if report.get("teardown_unconfirmed") is True:
+        return "live_unknown"  # the runner could not confirm its children gone and had no PID to list
     if state in _rvg().FINAL_STATES:
         return "final" if verdict_problem(report) is None else "error"  # a verdict that contradicts itself is no verdict
     if state == "interrupted":
@@ -868,7 +870,7 @@ def _runner_error(outcome: str, driver: str, proc: subprocess.Popen[str], runner
         text += "; live children: " + ", ".join(f"{k.get('role')} PID {k['pid']} (holds lock: {k.get('holds_lock')})" for k in kids)
         return rvg.QemuStillRunning(kids[0]["pid"] if kids else proc.pid, text, kids or None)
     if outcome == "live_unknown":
-        text += "; the runner died in the hardware phase, so its QEMU or a host step may still be running"
+        text += "; teardown was not confirmed (the runner died in the hardware phase or could not name a child), so its QEMU or a host step may still be running"
         if isinstance(runner, dict) and runner.get("qemu_pidfile"):
             text += f" (QEMU's PID file: {runner['qemu_pidfile']})"
         return rvg.QemuStillRunning(proc.pid, text, [])  # the runner is reaped (its PID is no live child) and QEMU's is unknown

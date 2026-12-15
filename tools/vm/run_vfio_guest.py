@@ -1528,6 +1528,8 @@ def run_lifecycle(
                            "bindings": list(phase.get("bindings", []))}
     if state not in FINAL_STATES:
         out["passed"] = False
+    if unconfirmed:
+        out["teardown_unconfirmed"] = True  # no PID is known; a reader must not treat the empty live_children as confirmed
     if signum is not None and state == "interrupted":
         out["error"] = f"signal {signum}" + (f"; {note}" if note else "")
     elif error:

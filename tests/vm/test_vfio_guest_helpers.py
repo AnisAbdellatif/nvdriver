@@ -2325,6 +2325,16 @@ class SignalPolicyTests(unittest.TestCase):
                     vfio.run_lifecycle(p / "r.json", "i", {}, stuck, phase={"guest": True})
             self.assertIn("PID 4242", err.getvalue())
             self.assertIsInstance(cm.exception.__cause__, vfio.QemuStillRunning)
+    def test_an_unnamed_child_is_published_as_teardown_unconfirmed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            def stuck():
+                raise vfio.QemuStillRunning(4242, "gone?", [])  # no PID is known
+            rep, exc, _ws = self._life(Path(td), stuck)
+            self.assertEqual((rep["state"], rep["live_children"], rep["teardown_unconfirmed"]), ("errored", [], True))
+            (Path(td) / "x").mkdir()
+            rep, _, _ = self._life(Path(td) / "x", lambda: {"passed": False})
+            self.assertNotIn("teardown_unconfirmed", rep)
+
     def test_signal_recorded_with_another_exception_is_still_interrupted(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
