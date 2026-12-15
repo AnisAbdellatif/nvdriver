@@ -292,6 +292,51 @@ def hwmon_and_staging_cases():
         tmp.cleanup()
 
 
+def nvml_hwmon_staging_cases():
+    import tempfile
+    MiB = 1 << 20
+    # NVML v2: total = reserved + used + free; stock idle capture (32768/274/0/32495 MiB, whole-MiB rounding)
+    must(m.memory_v2_consistent(32768 * MiB, 274 * MiB, 0, 32495 * MiB), "stock idle values rejected")
+    must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 4096 * MiB, 32495 * MiB), "over-reported used accepted")
+    must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 0, 30000 * MiB), "under-reported free accepted")
+    must(not m.memory_v2_consistent(0, 0, 0, 0), "zero total accepted")
+    # hwmon applies to the nvdriver arm only: stock is a SKIP, not a FAIL
+    must(not m.nvdriver_loaded("/nonexistent-sys-module"), "nvidia_rs reported loaded")
+    with tempfile.TemporaryDirectory() as t:
+        os.mkdir(os.path.join(t, "nvidia_rs"))
+        must(m.nvdriver_loaded(t), "nvidia_rs dir not seen")
+    orig = m.nvdriver_loaded
+    m.nvdriver_loaded = lambda root="/sys/module": False
+    try:
+        try:
+            m.check_hwmon_if_nvdriver(None, {})
+        except m.Skip:
+            pass
+        else:
+            raise AssertionError("stock driver did not skip the nvdriver hwmon check")
+    finally:
+        m.nvdriver_loaded = orig
+    # staging: a library a staged binary needs (busybox: libresolv.so.2) is copied; one found nowhere is reported
+    with tempfile.TemporaryDirectory() as t:
+        dst, libs = os.path.join(t, "dst"), os.path.join(t, "libs")
+        os.mkdir(dst)
+        os.mkdir(libs)
+        for so in ("libresolv.so.2", "libc.so.6", "libdeep.so.1"):
+            open(os.path.join(libs, so), "w").write(so)
+        deps = {"busybox": ["libresolv.so.2", "libc.so.6", "ld-linux-x86-64.so.2"],
+                os.path.join(dst, "libresolv.so.2"): ["libdeep.so.1"]}
+        miss = m.stage_needed(["busybox"], dst, [libs], needed=lambda p: deps.get(p, []))
+        must(miss == [] and all(os.path.exists(os.path.join(dst, f)) for f in ("libresolv.so.2", "libc.so.6", "libdeep.so.1")),
+             (miss, os.listdir(dst)))
+        os.unlink(os.path.join(libs, "libc.so.6"))
+        os.unlink(os.path.join(dst, "libc.so.6"))
+        miss = m.stage_needed(["busybox"], dst, [libs], needed=lambda p: deps.get(p, []))
+        must(miss == ["libc.so.6"], miss)
+    # readelf really is the source of the list (this interpreter always needs libc)
+    must(any(n.startswith("libc.so") for n in m.needed_sonames(os.path.realpath(__import__("sys").executable))
+             + m.needed_sonames("/bin/sh")), "readelf -d parse found no libc")
+
+
 def main():
     # graph: launch fails after BeginCapture -> capture ended, stream/buffers released, original error kept
     cu = FakeCU(); g = FakeG(cu, launch_fails=True)
@@ -341,6 +386,7 @@ def main():
     pm_cycle_cases()
     binding_cases()
     hwmon_and_staging_cases()
+    nvml_hwmon_staging_cases()
     print("ga10x_core_parity cleanup: ok")
 
 

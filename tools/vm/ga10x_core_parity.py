@@ -14,7 +14,7 @@ and checks, against whichever driver owns the GPU:
               CUDA graph capture/replay/update, VMM, cross-process IPC (memory + event)
   rc_*        Xid-31 style illegal-address kernel in a child (cuCtxSynchronize must
               return 700), then fresh-process and surviving-parent compute
-  hwmon_*     /sys/class/hwmon/hwmon*(name == nvdriver) channels
+  hwmon_*     /sys/class/hwmon/hwmon*(name == nvdriver) channels (SKIP when module nvidia_rs is not loaded: stock)
   proc_*      /proc/driver/nvidia/version and gpus/<bdf>/power (fresh proc mount when
               the guest bind-mounts a stub over /proc/driver)
   pm_*        (--test-pm-suspend) pm_test=devices + freeze/mem via rtcwake, then
@@ -29,6 +29,7 @@ import atexit
 import ctypes
 import glob
 import os
+import re
 import shutil
 import stat
 import struct
@@ -995,6 +996,16 @@ def check_nvml_pcie(nv, st):
     return " ".join(f"{k}={v}" for k, v in vals.items())
 
 
+# nvmlMemory_v2_t: total = reserved + used + free (stock 580 capture reports/vfio-guest-0000_3d_00_0-stock.log:
+# Total 32768, Reserved 274, Used 0, Free 32495 MiB). nvidia-smi prints whole MiB, so each part may be off by
+# 0.5 MiB: 2 MiB covers the three parts.
+MEM_V2_TOLERANCE = 2 << 20
+
+
+def memory_v2_consistent(total, reserved, used, free):
+    return total > 0 and abs(reserved + used + free - total) <= MEM_V2_TOLERANCE
+
+
 def check_nvml_memory(nv, st):
     m = NvmlMem()
     nv.call("nvmlDeviceGetMemoryInfo", nv.h, ctypes.byref(m))
@@ -1004,8 +1015,7 @@ def check_nvml_memory(nv, st):
     m2 = NvmlMem2()
     m2.version = ctypes.sizeof(NvmlMem2) | (2 << 24)
     if nv.opt("nvmlDeviceGetMemoryInfo_v2", nv.h, ctypes.byref(m2)):
-        # NVML: `used` already includes `reserved`, so reserved is a component of used, not an addend
-        if m2.total == 0 or m2.used + m2.free > m2.total + (1 << 20) or m2.reserved > m2.used:
+        if not memory_v2_consistent(m2.total, m2.reserved, m2.used, m2.free):
             raise RuntimeError(f"inconsistent memory v2 total={m2.total} reserved={m2.reserved} used={m2.used} free={m2.free}")
         note += f" v2(reserved={m2.reserved >> 20}MiB)"
     else:
@@ -1129,6 +1139,17 @@ def find_hwmon(bdf="", root="/sys/class/hwmon"):
     return None
 
 
+def nvdriver_loaded(root="/sys/module"):
+    """Only the Rust driver (module nvidia_rs) registers the `nvdriver` hwmon node; stock nvidia.ko does not."""
+    return os.path.isdir(os.path.join(root, "nvidia_rs"))
+
+
+def check_hwmon_if_nvdriver(nv, st):
+    if not nvdriver_loaded():
+        raise Skip("stock driver: it registers no `nvdriver` hwmon node")
+    return check_hwmon(nv, st)
+
+
 def check_hwmon(nv, st):
     bdf = st.get("busid") or os.environ.get("GA10X_BDF", "")
     d = find_hwmon(bdf)
@@ -1218,6 +1239,34 @@ def check_proc(nv, st):
 
 
 # ----------------------------------------------------------------------------- PM
+def needed_sonames(path):
+    """DT_NEEDED of an ELF file, read with `readelf -d`: nothing is executed."""
+    r = subprocess.run(["readelf", "-d", path], capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        raise RuntimeError(f"readelf -d {path} failed rc={r.returncode}: {r.stderr.strip()[:200]}")
+    return re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", r.stdout)
+
+
+def stage_needed(binaries, dst, lib_dirs, needed=needed_sonames):
+    """Copy the shared objects the staged binaries need (transitively) that are not in dst yet.
+    Returns the sonames found nowhere, so the caller fails before /usr is masked."""
+    missing, seen, todo = [], set(), list(binaries)
+    while todo:
+        for soname in needed(todo.pop()):
+            if soname in seen or soname.startswith(("ld-linux", "linux-vdso")):
+                continue
+            seen.add(soname)
+            have = os.path.join(dst, soname)
+            if not os.path.exists(have):
+                src = next((os.path.join(d, soname) for d in lib_dirs if d and os.path.exists(os.path.join(d, soname))), None)
+                if src is None:
+                    missing.append(soname)
+                    continue
+                shutil.copy2(os.path.realpath(src), have)
+            todo.append(have)
+    return missing
+
+
 def stage_pm_tmp():
     """Stage python3, stdlib, ctypes, and NVIDIA userspace libs into a private tmpfs dir
     so PM cycles in 9p-mounted QEMU guests never touch frozen /usr or /repo mounts."""
@@ -1269,7 +1318,15 @@ def stage_pm_tmp():
         if ".so" in base and so.startswith("/") and not so.startswith(py_dst) and "/lib-dynload/" not in so \
                 and not os.path.exists(os.path.join(dst, base)) and os.path.isfile(so) and "ld-linux" not in base:
             shutil.copy2(os.path.realpath(so), os.path.join(dst, base))
-    # prove the staged interpreter starts from the staged files alone
+    # the interpreter, rtcwake and busybox (mount/umount in the guest) must find every library in dst
+    staged = [os.path.join(dst, "python3")] + [os.path.join(dst, "rtcwake")] * os.path.exists(os.path.join(dst, "rtcwake"))
+    bb = shutil.which("busybox")
+    if bb:
+        staged.append(os.path.realpath(bb))
+    missing = stage_needed(staged, dst, lib_dirs)
+    if missing:
+        raise RuntimeError(f"staged binaries need libraries found nowhere: {sorted(set(missing))}")
+    # start check of the staged interpreter (it does not prove completeness: the host /usr is still mounted)
     ld = os.path.join(dst, "ld-linux-x86-64.so.2")
     prefix = [ld, "--inhibit-cache", "--library-path", dst] if os.path.exists(ld) else []  # preflight-allow: silent-default-on-missing: no staged loader means host loader; the start check below proves the interpreter runs either way
     chk = subprocess.run(prefix + [os.path.join(dst, "python3"), "-S", "-c", "import ctypes, subprocess, struct"],
@@ -1369,7 +1426,8 @@ def post_resume_verify(nv, st):
     if cp.returncode != 0 or "VEC_ADD_CHILD_OK" not in cp.stdout:
         raise RuntimeError(f"CUDA after resume failed rc={cp.returncode}: {tail(cp)}")
     nv.uint("nvmlDeviceGetTemperature", ctypes.c_int(0))
-    check_hwmon(nv, st)
+    if nvdriver_loaded():
+        check_hwmon(nv, st)
     return "fresh-process CUDA vec_add + NVML + hwmon ok"
 
 
@@ -1477,7 +1535,7 @@ def child_main(args):
             sys.exit(3)
         print("RC_FAULT_700", flush=True)
     elif args.mode == "hwmon":
-        print("HWMON_CHILD_OK", check_hwmon(None, {}), flush=True)
+        print("HWMON_CHILD_OK", check_hwmon(None, {}) if nvdriver_loaded() else "skipped (stock driver)", flush=True)
     elif args.mode == "ipc":
         g = Gpu()
         c, n = g.cu, 1024
@@ -1597,7 +1655,7 @@ def main():
             r.run(name, fn, g)
         r.run("cuda_ctx_teardown", g.close)
 
-    r.run("hwmon_nvdriver", check_hwmon, nv, st)
+    r.run("hwmon_nvdriver", check_hwmon_if_nvdriver, nv, st)
     if st:
         r.run("proc_driver_nvidia", check_proc, nv, st)
     else:
