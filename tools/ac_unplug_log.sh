@@ -17,6 +17,7 @@ set -u
 DUR=90 INT=0.5 PAIRED=0
 while getopts d:i:P o; do case $o in d) DUR=$OPTARG;; i) INT=$OPTARG;; P) PAIRED=1;; *) exit 2;; esac; done
 shift $((OPTIND - 1)); [ "${1:-}" = -- ] && shift
+if [ $# -eq 0 ] && [ "$PAIRED" = 1 ]; then echo "-P needs a LOAD_CMD after --" >&2; exit 2; fi
 if [ $# -gt 0 ] && [ "$PAIRED" != 1 ]; then
   echo "a LOAD_CMD needs -P (paired capture overlaps nvidia-smi with the load; never on geodd03, see the header)" >&2; exit 2
 fi
@@ -90,19 +91,28 @@ sync
 PIDS=()
 LOAD_PID=""
 LOAD_PGID=""  # survives the leader being reaped: workers of the group may outlive it
-LOAD_T0=0
-# lowercase last 12 chars of a PCI bus id: "00000000:01:00.0" and "0000:01:00.0" compare equal
-norm_bdf() { local b=${1,,}; echo "${b: -12}"; }
-# the group id may have been recycled for an unrelated process: signal only a group with a member of the
-# session our setsid created (sid == pgid) that started no earlier than the launch
-group_ours() {
-  ps -o sid=,etimes= -g "$1" 2>/dev/null | awk -v g="$1" -v max="$((SECONDS - LOAD_T0 + 2))" '$1==g && $2<=max {f=1} END{exit !f}'
+GROUP_SNAP="" # "pid start-time" of the members seen when the leader was reaped
+# PCI bus id as domain(4 hex):bus:dev.fn, lowercase; nvidia-smi prints an 8-digit domain, CUDA a 4-digit one
+norm_bdf() {
+  local b=${1,,} d rest
+  case $b in *:*:*) d=${b%%:*}; rest=${b#*:};; *) d=0; rest=$b;; esac
+  case $d in ''|*[!0-9a-f]*) echo "$b"; return;; esac
+  printf '%04x:%s\n' "$((16#$d))" "$rest"
 }
+snap_group() { ps -o pid=,lstart= -g "$1" 2>/dev/null | awk '{$1=$1; print}' | grep .; }
 # TERM, short grace, then KILL, then reap: a workload ignoring TERM must not hang cleanup
 stop_group() {
   local pid=$1 i
-  if kill -0 -- -"$pid" 2>/dev/null && ! group_ours "$pid"; then
-    echo "process group $pid has no member of our load session (id reused?): not signalling it" >&2; return 0
+  # While the leader is unreaped its pid cannot be recycled. Once reaped, the group id is only ours while a member
+  # recorded at reap time (pid + start time) still lives; otherwise every member of ours is gone and the id may be
+  # someone else's: do not signal it.
+  if [ "${LOAD_PID:-}" != "$pid" ] && kill -0 -- -"$pid" 2>/dev/null; then
+    local now
+    if [ -z "$GROUP_SNAP" ] || ! now=$(snap_group "$pid"); then
+      echo "cannot verify group $pid belongs to our load: not signalling it" >&2; return 1
+    fi
+    grep -qxFf <(printf '%s\n' "$GROUP_SNAP") <<<"$now" || {
+      echo "group $pid has none of our load's processes (id reused): not signalling it" >&2; return 0; }
   fi
   # the group, not just the leader: a wrapper may exit while its worker keeps loading the GPU
   # before the child has run setsid its group does not exist yet: fall back to the pid while we still own it
@@ -151,7 +161,6 @@ if [ $# -gt 0 ]; then
   fi
   SMI_BUS=${SMI_BUS%%$'\n'*}
   health_gate || { sync; exit 1; }
-  LOAD_T0=$SECONDS
   setsid "$@" > "$OUT/load.log" 2>&1 &
   LOAD_PID=$!; LOAD_PGID=$LOAD_PID
   echo "load pid $LOAD_PID: $*"
@@ -182,7 +191,7 @@ check_load() {
     load_rc=$?
     LOAD_PID=""
     # leader reaped and nobody left in the group: forget the id so a recycled one is never signalled
-    kill -0 -- -"$LOAD_PGID" 2>/dev/null || LOAD_PGID=""
+    if kill -0 -- -"$LOAD_PGID" 2>/dev/null; then GROUP_SNAP=$(snap_group "$LOAD_PGID"); else LOAD_PGID=""; fi
     if [ "$load_rc" -ne 0 ]; then
       echo "load exited with status $load_rc" >&2
       sync; exit 1
@@ -230,6 +239,13 @@ if [ -n "$LOAD_PID" ] && kill -0 "$LOAD_PID" 2>/dev/null; then
   stop_group "$LOAD_PGID"; sync; exit 1
 fi
 check_load # exits 1 on a nonzero status; a load collected earlier had status 0
+if [ -n "$LOAD_PGID" ]; then # the leader is gone but a worker still runs: result unknown
+  echo "load leader exited but members of its group still run: result unknown, stopping them; run FAILED" >&2
+  stop_group "$LOAD_PGID"; sync; exit 1
+fi
+# the wait above can be long: re-check the helpers and the driver before declaring success
+helpers_alive || { echo "a logger helper exited during the final wait; capture incomplete" >&2; sync; exit 1; }
+health_gate || { sync; exit 1; }
 # stop and reap the helpers first so their logs are complete, then flush everything
 stop_helpers
 sync "$OUT"/* || { echo "final flush of $OUT to disk failed" >&2; exit 1; }
