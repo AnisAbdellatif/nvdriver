@@ -2771,13 +2771,13 @@ typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 
 /* drm_ioctl()'s unplug check is not a drm_dev_enter() section, so a commit could otherwise
  * attach a framebuffer after the leaked-device revoker walk.  Inside the section the swap
- * happens before drm_dev_unplug() returns.  After unplug only commits that attach no
- * framebuffer pass (teardown shutdown, rmfb and fd-close removals, possibly from a kworker):
- * they cannot add a revoker the walk would miss. */
+ * happens before drm_dev_unplug() returns.  After unplug only commits that put no new
+ * framebuffer on a plane pass (teardown shutdown, rmfb and fd-close removals, possibly from a
+ * kworker, which may carry an unchanged cursor fb): the walk cannot miss a revoker then. */
 static int nv_rs_atomic_commit(struct drm_device *dev, nv_rs_drm_atomic_state_t *state,
 			       bool nonblock)
 {
-	struct drm_plane_state *ps;
+	struct drm_plane_state *old_ps, *ps;
 	struct drm_plane *plane;
 	int idx, ret, i;
 
@@ -2786,8 +2786,8 @@ static int nv_rs_atomic_commit(struct drm_device *dev, nv_rs_drm_atomic_state_t 
 		drm_dev_exit(idx);
 		return ret;
 	}
-	for_each_new_plane_in_state(state, plane, ps, i)
-		if (ps->fb)
+	for_each_oldnew_plane_in_state(state, plane, old_ps, ps, i)
+		if (ps->fb && ps->fb != old_ps->fb)
 			return -ENODEV;
 	return drm_atomic_helper_commit(dev, state, nonblock);
 }
@@ -4095,7 +4095,7 @@ static void nv_rs_gem_retire_bar1_revoker(struct drm_framebuffer *fb)
  * callers quiesce the CRTCs first, which drops pending fbs; they are walked anyway so a caller
  * that skips the quiesce cannot leave one behind.  Their BAR1 revokers must not outlive this
  * module; the framebuffers themselves are kept.  Call only after drm_dev_unplug():
- * nv_rs_atomic_commit() then refuses every commit that attaches a framebuffer. */
+ * nv_rs_atomic_commit() then refuses every commit that attaches a new framebuffer. */
 static void nv_rs_drm_retire_leaked_revokers(struct nv_rs_drm_device *nv_dev)
 {
 	struct drm_plane *plane;

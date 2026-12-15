@@ -783,27 +783,31 @@ TEARDOWN_COMMIT_HARNESS = r"""
 struct drm_framebuffer { int unused; };
 struct drm_plane { int unused; };
 struct drm_plane_state { struct drm_framebuffer *fb; };
-struct drm_device { bool unplugged; int entered; };
-typedef struct { int n; struct drm_plane *p[2]; struct drm_plane_state *s[2]; } nv_rs_drm_atomic_state_t;
-#define for_each_new_plane_in_state(st, plane, ps, i) \
-    for ((i) = 0; (i) < (st)->n && ((plane) = (st)->p[i], (void)(plane), (ps) = (st)->s[i], 1); (i)++)
-static int commits;
-static bool drm_dev_enter(struct drm_device *d, int *idx) { *idx = 0; if (d->unplugged) return false; d->entered++; return true; }
-static void drm_dev_exit(int idx) { (void)idx; }
+struct drm_device { bool unplugged; };
+typedef struct { int n; struct drm_plane *p[2]; struct drm_plane_state *o[2], *s[2]; } nv_rs_drm_atomic_state_t;
+#define for_each_oldnew_plane_in_state(st, plane, old, ps, i) \
+    for ((i) = 0; (i) < (st)->n && ((plane) = (st)->p[i], (void)(plane), (old) = (st)->o[i], (ps) = (st)->s[i], 1); (i)++)
+static int commits, depth;
+static bool drm_dev_enter(struct drm_device *d, int *idx) { *idx = 0; if (d->unplugged) return false; depth++; return true; }
+static void drm_dev_exit(int idx) { (void)idx; depth--; }
 static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb)
-{ (void)d; (void)s; (void)nb; commits++; return 0; }
+{ (void)s; (void)nb; assert(depth == !d->unplugged); commits++; return 0; }
 %s
 int main(void) {
     struct drm_device d = { 0 };
     struct drm_framebuffer fb;
     struct drm_plane p0, p1;
     struct drm_plane_state off = { NULL }, on = { &fb };
-    nv_rs_drm_atomic_state_t attach = { 2, { &p0, &p1 }, { &off, &on } }, detach = { 2, { &p0, &p1 }, { &off, &off } };
-    assert(nv_rs_atomic_commit(&d, &attach, false) == 0 && commits == 1 && d.entered == 1);
+    nv_rs_drm_atomic_state_t attach = { 2, { &p0, &p1 }, { &off, &off }, { &off, &on } },
+                            detach = { 2, { &p0, &p1 }, { &on, &on }, { &off, &off } },
+                            keep_cursor = { 2, { &p0, &p1 }, { &on, &on }, { &off, &on } };
+    assert(nv_rs_atomic_commit(&d, &attach, false) == 0 && commits == 1 && depth == 0);
     d.unplugged = true;
     /* Post-unplug: attaching an fb is refused; disable-only commits (shutdown, rmfb, fd close) pass. */
     assert(nv_rs_atomic_commit(&d, &attach, true) == -ENODEV && commits == 1);
     assert(nv_rs_atomic_commit(&d, &detach, false) == 0 && commits == 2);
+    /* rmfb's retry disables the CRTC and carries the cursor plane with its unchanged fb. */
+    assert(nv_rs_atomic_commit(&d, &keep_cursor, false) == 0 && commits == 3 && depth == 0);
     return 0;
 }
 """
