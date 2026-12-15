@@ -535,6 +535,8 @@ typedef uint32_t u32;
 static int locked, cancels, schedules, revokes;
 #define mutex_lock(m) (locked++)
 #define mutex_unlock(m) (locked--)
+#define drm_modeset_lock_all(d) (locked++)
+#define drm_modeset_unlock_all(d) (locked--)
 #define cancel_delayed_work_sync(w) (assert(locked == 0), cancels++)
 #define schedule_delayed_work(w, d) (assert(locked == 0 && (d) == 0), schedules++)
 #define list_del_init(l) ((void)0)
@@ -771,6 +773,115 @@ class KmsCommitCacheContract(unittest.TestCase):
         vals = re.findall(r"NVDISP_WIN_SET_COMP_(CTRL|ALPHA|FACTOR), (0x[0-9a-f]+)U", arm)
         self.assertEqual(vals, [("CTRL", "0x00000080"), ("ALPHA", "0x00000000"),
                                 ("FACTOR", "0x00000011")])
+
+
+TEARDOWN_COMMIT_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#define READ_ONCE(x) (x)
+#define ENODEV 19
+struct task_struct { int id; };
+static struct task_struct me, other, *current = &me;
+struct drm_device { bool unplugged; int entered; };
+typedef struct { int unused; } nv_rs_drm_atomic_state_t;
+struct nv_rs_drm_device { struct drm_device ddev; struct task_struct *shutdown_task; };
+static struct nv_rs_drm_device nvd;
+#define to_nv_drm_dev(d) (&nvd)
+static int commits;
+static bool drm_dev_enter(struct drm_device *d, int *idx) { *idx = 0; if (d->unplugged) return false; d->entered++; return true; }
+static void drm_dev_exit(int idx) { (void)idx; nvd.ddev.entered--; }
+static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb)
+{ (void)s; (void)nb; assert(d->entered == 1 || nvd.shutdown_task == current); commits++; return 0; }
+%s
+int main(void) {
+    nv_rs_drm_atomic_state_t st;
+    assert(nv_rs_atomic_commit(&nvd.ddev, &st, false) == 0 && commits == 1 && nvd.ddev.entered == 0);
+    nvd.ddev.unplugged = true;
+    assert(nv_rs_atomic_commit(&nvd.ddev, &st, true) == -ENODEV && commits == 1);
+    nvd.shutdown_task = &other;
+    assert(nv_rs_atomic_commit(&nvd.ddev, &st, false) == -ENODEV && commits == 1);
+    nvd.shutdown_task = &me;
+    assert(nv_rs_atomic_commit(&nvd.ddev, &st, false) == 0 && commits == 2);
+    return 0;
+}
+"""
+
+CANCEL_EVENT_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#define EIO 5
+static int spin, sent, armed, fence_err, puts;
+#define spin_lock_irqsave(l, f) ((void)(f), spin++)
+#define spin_unlock_irqrestore(l, f) ((void)(f), spin--)
+struct dma_fence { int e; };
+struct drm_pending_vblank_event { struct { struct dma_fence *fence; } base; };
+struct drm_device { int event_lock; };
+struct drm_crtc { struct drm_device *dev; };
+struct drm_framebuffer { int unused; };
+struct nv_rs_drm_crtc { struct drm_crtc base; struct drm_framebuffer *pending_primary_fb, *pending_cursor_fb;
+                        bool has_pending_commit; int pending_retries; struct drm_pending_vblank_event *pending_event; };
+static void dma_fence_set_error(struct dma_fence *f, int e) { f->e = e; fence_err++; }
+static void drm_framebuffer_put(struct drm_framebuffer *fb) { (void)fb; puts++; }
+static void drm_crtc_send_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e)
+{ (void)c; (void)e; assert(spin == 1); sent++; }
+static void drm_crtc_arm_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e)
+{ (void)c; (void)e; armed++; }
+__attribute__((unused)) static void nv_rs_crtc_complete_event(struct drm_crtc *c, struct drm_pending_vblank_event *e)
+{ drm_crtc_arm_vblank_event(c, e); }
+%s
+int main(void) {
+    struct drm_device d;
+    struct dma_fence f = { 0 };
+    struct drm_pending_vblank_event ev = { { &f } };
+    struct drm_framebuffer fb;
+    struct nv_rs_drm_crtc c = { .base = { &d }, .pending_primary_fb = &fb, .has_pending_commit = true,
+                                .pending_event = &ev };
+    nv_rs_crtc_clear_pending_locked(&c, false);
+    assert(c.pending_event == &ev && sent == 0 && puts == 1 && !c.has_pending_commit);
+    nv_rs_crtc_clear_pending_locked(&c, true);
+    assert(!c.pending_event && sent == 1 && armed == 0 && spin == 0 && f.e == -EIO);
+    return 0;
+}
+"""
+
+
+class DrmTeardownBlocksLateCommits(unittest.TestCase):
+    """No commit may swap plane state after the leaked-device revoker walk (CodeRabbit EJ8Hr)."""
+
+    def _run(self, harness, body):
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "h"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                           input=harness.replace("%s", body), text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_commit_wrapper_refuses_after_unplug_except_teardown_shutdown(self):
+        self._run(TEARDOWN_COMMIT_HARNESS, func(SRC.read_text(), "nv_rs_atomic_commit"))
+
+    def test_wired_and_every_post_unplug_shutdown_is_marked(self):
+        drm = SRC.read_text()
+        self.assertIn(".atomic_commit = nv_rs_atomic_commit,", drm)
+        self.assertNotIn(".atomic_commit = drm_atomic_helper_commit", drm)
+        for name in ("nv_rs_drm_destroy_device", "nv_rs_drm_cb_gpu_remove"):
+            body = func(drm, name)
+            self.assertNotIn("drm_atomic_helper_shutdown(", body, name)
+            self.assertLess(body.index("drm_dev_unplug("), body.index("nv_rs_drm_teardown_shutdown("), name)
+            self.assertLess(body.index("nv_rs_drm_teardown_shutdown("),
+                            body.index("nv_rs_drm_retire_leaked_revokers("), name)
+        shut = func(drm, "nv_rs_drm_teardown_shutdown")
+        self.assertRegex(shut, r"WRITE_ONCE\(nv_dev->shutdown_task, current\);\s*drm_atomic_helper_shutdown\("
+                               r"nv_dev->dev\);\s*WRITE_ONCE\(nv_dev->shutdown_task, NULL\);")
+        walk = func(drm, "nv_rs_drm_retire_leaked_revokers")
+        self.assertLess(walk.index("drm_modeset_lock_all("), walk.index("drm_for_each_plane("))
+        self.assertLess(walk.index("drm_for_each_plane("), walk.index("drm_modeset_unlock_all("))
+
+    def test_cancelled_event_sent_now_not_armed(self):
+        # CodeRabbit EKBi8: a cancelled flip must not wait for a vblank that may never come.
+        self._run(CANCEL_EVENT_HARNESS, func(SRC.read_text(), "nv_rs_crtc_clear_pending_locked"))
 
 
 if __name__ == "__main__":

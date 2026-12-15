@@ -431,6 +431,8 @@ struct nv_rs_drm_device {
 	/* GPU suspended (BAR0 may be in D3hot): deferred flips wait for resume.  Written under
 	 * every CRTC's pending_lock, so the retry work reads it under its own. */
 	bool hw_suspended;
+	/* Teardown thread running the post-unplug shutdown commit; the only commit let past unplug. */
+	struct task_struct *shutdown_task;
 	u64 modifiers[8];
 	struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
 	struct drm_plane primary_planes[NV_RS_KMS_MAX_HEADS];
@@ -2757,14 +2759,6 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	return 0;
 }
 
-static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
-	.fb_create     = nv_rs_fb_create,
-	.atomic_check  = drm_atomic_helper_check,
-	.atomic_commit = drm_atomic_helper_commit,
-};
-
-/* ---- Planes ---- */
-
 /*
  * The helper callbacks below receive the atomic state container, which newer
  * kernels name struct drm_atomic_commit (NV_RS_HAVE_DRM_ATOMIC_COMMIT, probed
@@ -2776,6 +2770,31 @@ typedef struct drm_atomic_commit nv_rs_drm_atomic_state_t;
 #else
 typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 #endif
+
+/* Refuse commits once drm_dev_unplug() has run: drm_ioctl()'s unplug check is not a
+ * drm_dev_enter() section, so without this a commit could swap plane state after the
+ * leaked-device revoker walk.  The swap happens inside the section, so unplug waits for it. */
+static int nv_rs_atomic_commit(struct drm_device *dev, nv_rs_drm_atomic_state_t *state,
+			       bool nonblock)
+{
+	int idx, ret;
+
+	if (READ_ONCE(to_nv_drm_dev(dev)->shutdown_task) == current)
+		return drm_atomic_helper_commit(dev, state, nonblock);
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
+	ret = drm_atomic_helper_commit(dev, state, nonblock);
+	drm_dev_exit(idx);
+	return ret;
+}
+
+static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
+	.fb_create     = nv_rs_fb_create,
+	.atomic_check  = drm_atomic_helper_check,
+	.atomic_commit = nv_rs_atomic_commit,
+};
+
+/* ---- Planes ---- */
 
 /* Linux 6.1 renamed DRM_PLANE_HELPER_NO_SCALING (1 << 16) to DRM_PLANE_NO_SCALING. */
 #ifndef DRM_PLANE_NO_SCALING
@@ -3142,11 +3161,15 @@ static void nv_rs_crtc_clear_pending_locked(struct nv_rs_drm_crtc *nv_crtc,
 	nv_crtc->pending_retries = 0;
 	if (cancel_event && nv_crtc->pending_event) {
 		struct drm_pending_vblank_event *ev = nv_crtc->pending_event;
+		unsigned long flags;
 
 		nv_crtc->pending_event = NULL;
 		if (ev->base.fence)
 			dma_fence_set_error(ev->base.fence, -EIO);
-		nv_rs_crtc_complete_event(&nv_crtc->base, ev);
+		/* Nothing will be presented: signal now, not at a vblank that may never come. */
+		spin_lock_irqsave(&nv_crtc->base.dev->event_lock, flags);
+		drm_crtc_send_vblank_event(&nv_crtc->base, ev);
+		spin_unlock_irqrestore(&nv_crtc->base.dev->event_lock, flags);
 	}
 }
 
@@ -4063,11 +4086,20 @@ static void nv_rs_gem_retire_bar1_revoker(struct drm_framebuffer *fb)
 	mutex_unlock(&mem->bar1_revoke_lock);
 }
 
+/* Post-unplug shutdown commit: nv_rs_atomic_commit() lets only this thread's commit through. */
+static void nv_rs_drm_teardown_shutdown(struct nv_rs_drm_device *nv_dev)
+{
+	WRITE_ONCE(nv_dev->shutdown_task, current);
+	drm_atomic_helper_shutdown(nv_dev->dev);
+	WRITE_ONCE(nv_dev->shutdown_task, NULL);
+}
+
 /* A leaked device keeps the framebuffers its CRTCs pin (active, in flight) and those plane
  * state still references when drm_atomic_helper_shutdown() did not disable the planes.  Both
  * callers quiesce the CRTCs first, which drops pending fbs; they are walked anyway so a caller
  * that skips the quiesce cannot leave one behind.  Their BAR1 revokers must not outlive this
- * module; the framebuffers themselves are kept. */
+ * module; the framebuffers themselves are kept.  Call only after drm_dev_unplug() and the
+ * teardown shutdown: nv_rs_atomic_commit() then refuses every commit. */
 static void nv_rs_drm_retire_leaked_revokers(struct nv_rs_drm_device *nv_dev)
 {
 	struct drm_plane *plane;
@@ -4086,10 +4118,13 @@ static void nv_rs_drm_retire_leaked_revokers(struct nv_rs_drm_device *nv_dev)
 			nv_rs_gem_retire_bar1_revoker(n->fb);
 		mutex_unlock(&nv_crtc->pending_lock);
 	}
-	/* The device is unplugged and shut down: no commit can swap plane state now. */
+	/* Unplugged, so nv_rs_atomic_commit() refuses commits and waited out any that had
+	 * entered; the plane locks order the walk after the last swap. */
+	drm_modeset_lock_all(nv_dev->dev);
 	drm_for_each_plane(plane, nv_dev->dev)
 		if (plane->state)
 			nv_rs_gem_retire_bar1_revoker(plane->state->fb);
+	drm_modeset_unlock_all(nv_dev->dev);
 }
 
 static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
@@ -4099,7 +4134,7 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 	if (nv_dev->dev) {
 		drm_dev_unplug(nv_dev->dev);
 		if (modeset)
-			drm_atomic_helper_shutdown(nv_dev->dev);
+			nv_rs_drm_teardown_shutdown(nv_dev);
 		/* Confirm hardware detach or quiesce RM display channels before releasing
 		 * CRTC-held FB refs so GEM -> drm_device refcount reaches zero safely. */
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
@@ -4165,7 +4200,7 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 	if (dev) {
 		drm_dev_unplug(dev);
 		if (modeset)
-			drm_atomic_helper_shutdown(dev);
+			nv_rs_drm_teardown_shutdown(found);
 	}
 
 	mutex_lock(&nv_rs_drm_list_lock);
