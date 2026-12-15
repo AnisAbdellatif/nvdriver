@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import fcntl
+import fnmatch
 import glob
 import gzip
 import hashlib
@@ -691,6 +692,19 @@ def validate_vfio_targets(
     return plans
 
 
+def check_oops_taint(taint_file: Path, before: str, record: Optional[List[Dict[str, Any]]] = None) -> None:
+    """Refuse further GPU work once the host kernel has oopsed (taint bit 128) or the taint cannot be read.
+    `record` (the bindings already attempted) is named in the message; the report keeps it as well."""
+    try:
+        taint = int(taint_file.read_text().strip())
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"cannot read the host taint before {before}: {exc}; nothing further was touched") from exc
+    if taint & 128:
+        done = [f"{r['bdf']} ({r['before']} -> {r['after']})" for r in (record or [])]
+        raise RuntimeError(f"host kernel has oops taint bit set ({taint}) before {before}; nothing further was touched; "
+                           f"devices already switched: {', '.join(done) or 'none'}")
+
+
 def ensure_all_vfio_bound(
     bdfs: Sequence[str],
     *,
@@ -716,14 +730,7 @@ def ensure_all_vfio_bound(
             if flag is not None:
                 flag.check()
             if taint_file is not None:  # an earlier switch may have oopsed: no GPU work after that (AGENTS.md section 2)
-                try:
-                    taint = int(taint_file.read_text().strip())
-                except (OSError, ValueError) as exc:
-                    raise RuntimeError(f"cannot read the host taint before touching {dev}: {exc}; no further device was touched") from exc
-                if taint & 128:
-                    done = [f"{r['bdf']} ({r['before']} -> {r['after']})" for r in (record or [])]
-                    raise RuntimeError(f"host kernel has oops taint bit set ({taint}) before touching {dev}; "
-                                       f"no further device was touched; devices already switched: {', '.join(done) or 'none'}")
+                check_oops_taint(taint_file, f"touching {dev}", record)
             drv = bound_driver(dev, sys_root=sys_root)
             entry = {"bdf": dev, "before": drv, "after": drv}
             if record is not None:
@@ -1085,6 +1092,17 @@ def file_sha256(path: Optional[str]) -> Optional[str]:
         return None
 
 
+def _stat_kind(p: Any) -> Optional[int]:
+    """st_mode of what `p` resolves to; None only when it is genuinely missing (dangling link, no such file).
+    Any other lookup error (EIO, EACCES, ELOOP) raises ValueError: the identity is unknown, never `dangling`."""
+    try:
+        return os.stat(p).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise ValueError(f"{p}: cannot look up ({exc.strerror})") from exc
+
+
 def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -> str:
     """One digest over `names` (relative to root, sorted): name, kind, exec bit and content. A symlink is hashed
     by its target text AND by what it resolves to (a file's bytes, a directory's whole tree), so retargeting it
@@ -1100,13 +1118,14 @@ def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -
         elif p.is_symlink():
             d.update(b"L" + os.fsencode(os.readlink(p)))
             real = os.path.realpath(p)
-            if os.path.isdir(real):
+            mode = _stat_kind(real)
+            if mode is not None and stat.S_ISDIR(mode):
                 if real in seen:
                     d.update(b"loop")
                 else:
                     seen.add(real)
                     d.update(b"D" + _hash_files(Path(real), _walk_names(Path(real)), seen).encode())
-            elif os.path.exists(real):
+            elif mode is not None:
                 h = file_sha256(real)
                 if h is None:
                     raise ValueError(f"{p}: cannot read what the link resolves to")
@@ -1114,7 +1133,7 @@ def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -
             else:
                 d.update(b"dangling")
         else:
-            x = b"x" if p.exists() and os.stat(p).st_mode & 0o111 else b"-"
+            x = b"x" if (_stat_kind(p) or 0) & 0o111 else b"-"
             h = file_sha256(str(p))
             if h is None:
                 raise ValueError(f"{p}: unreadable")
@@ -1241,20 +1260,31 @@ def host_firmware_digests() -> Dict[str, Optional[str]]:
 HOST_USERSPACE_GLOBS = ("/usr/bin/nvidia-smi", "/usr/lib/x86_64-linux-gnu/libnvidia-*.so*",
                         "/usr/lib/x86_64-linux-gnu/libcuda*.so*")
 
+def _scan_glob(g: str) -> List[str]:
+    """Matches of `g` (a literal path, or a pattern in the last component only), read to completion. A missing
+    directory or path gives []; any other error raises OSError, where glob.glob would return a partial list."""
+    if not glob.has_magic(g):
+        return [g] if _lexists(Path(g)) else []
+    d, pat = os.path.split(g)
+    try:
+        names = os.listdir(d)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    return sorted(os.path.join(d, n) for n in fnmatch.filter(names, pat) if not n.startswith(".") or pat.startswith("."))
+
+
 def host_userspace_digests(globs: Sequence[str] = HOST_USERSPACE_GLOBS) -> Dict[str, Optional[str]]:
     """The host /usr files the guest runs its workload against (it mounts /usr): SHA-256 of what each path resolves to."""
     out: Dict[str, Optional[str]] = {}
     seen: Dict[str, Optional[str]] = {}
     for g in globs:
-        matches = sorted(glob.glob(g))
+        try:
+            matches = _scan_glob(g)
+        except OSError:
+            out[g] = None  # could not look: unknown, never `absent`
+            continue
         if not matches:
-            try:  # glob swallows a scan error: tell "nothing there" from "could not look"
-                os.scandir(os.path.dirname(g)).close()
-                out[g] = "absent"  # the report says nothing matched: a host with its libraries elsewhere is not digested
-            except (FileNotFoundError, NotADirectoryError):
-                out[g] = "absent"
-            except OSError:
-                out[g] = None
+            out[g] = "absent"  # the scan completed and nothing matched: a host with its libraries elsewhere is not digested
         for path in matches:
             real = os.path.realpath(path)
             if real not in seen:
@@ -2897,11 +2927,10 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     def do_run() -> Dict[str, Any]:
         flag.check()
         # Staging, builds and digests ran since the first taint check; AGENTS.md section 2: no GPU work after an oops.
-        late_taint = int(taint_file.read_text().strip())
-        if late_taint & 128:
-            raise RuntimeError(f"host kernel has oops taint bit set ({late_taint}); nothing was unbound")
+        check_oops_taint(taint_file, "the first unbind")
         ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, flag=flag,
                               record=phase["bindings"], expect_plans=plans, taint_file=taint_file)
+        check_oops_taint(taint_file, "launching QEMU", phase["bindings"])  # the last switch may have oopsed
         t0 = time.monotonic()
         log_digest = hashlib.sha256()
         out, rc, timed_out = run_qemu_streaming(
