@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
 NAMES = [
     "static struct device *nv_rs_rmapi_pm_device(struct nv_rs_rmapi_gpu_node *node)\n{",
-    "static int nv_rs_rmapi_pm_get(struct device *dev)\n{",
+    "static int nv_rs_rmapi_pm_get(struct device *dev, struct nv_rs_gpu_owner *owner)\n{",
     "static void nv_rs_rmapi_pm_put(struct device *dev)\n{",
     "static void nv_rs_rmapi_pm_adopt_kernel_opens(struct nv_rs_rmapi_gpu_node *node)\n{",
     "int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)\n{",
@@ -30,6 +30,7 @@ FIXTURE = r"""
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#define EIO 5
 #define ENODEV 19
 #define ENOENT 2
 #define NV_RS_RMAPI_MAX_GPUS 4
@@ -48,7 +49,8 @@ typedef uint64_t u64; typedef uint32_t u32; typedef uint8_t u8; typedef int atom
 struct device { int refs, usage; };
 struct pci_bus { u8 number; };
 struct pci_dev { struct device dev; struct pci_bus *bus; unsigned devfn; };
-struct nv_rs_gpu_owner { u32 mode; };
+struct nv_rs_pci { struct device *dev; int refs, fail; };
+struct nv_rs_gpu_owner { u32 mode; struct nv_rs_pci *pci; };
 struct nv_rs_rmapi_gpu_node {
     bool live; struct pci_dev *pdev; struct nv_rs_gpu_owner *owner;
     atomic_t runtime_start_users, pm_kernel_refs;
@@ -59,7 +61,10 @@ static void *nv_rs_rmapi_state = &nv_rs_rmapi_lock;
 static bool atomic_add_unless(atomic_t *a, int n, int u) { if (*a == u) return false; *a += n; return true; }
 static struct device *get_device(struct device *d) { d->refs++; return d; }
 static void put_device(struct device *d) { d->refs--; }
-static int pm_runtime_resume_and_get(struct device *d) { d->usage++; return 0; }
+static struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o) { if (o->pci) o->pci->refs++; return o->pci; }
+static void nv_rs_pci_put(struct nv_rs_pci *p) { p->refs--; }
+/* the checked get with error recovery (pci_adapter.c); takes no reference when it fails */
+static int nv_rs_pci_power_get(struct nv_rs_pci *p) { if (p->fail) return p->fail; p->dev->usage++; return 0; }
 static void pm_runtime_get_noresume(struct device *d) { d->usage++; }
 static void pm_runtime_mark_last_busy(struct device *d) { (void)d; }
 static void pm_runtime_put_autosuspend(struct device *d) { d->usage--; }
@@ -78,7 +83,8 @@ static void run(u32 mode)
 {
     struct pci_bus bus = { 1 };
     struct pci_dev gpu = { .bus = &bus };
-    struct nv_rs_gpu_owner owner = { mode };
+    struct nv_rs_pci pci = { .dev = &gpu.dev };
+    struct nv_rs_gpu_owner owner = { mode, &pci };
     struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[1];
     int held = mode ? 1 : 0;
 
@@ -96,6 +102,18 @@ static void run(u32 mode)
     assert(gpu.dev.usage == 0 && node->pm_kernel_refs == 0 && gpu.dev.refs == 0);
     nv_rs_rmapi_kernel_close_gpu(0x100);            /* an extra close never underflows */
     assert(gpu.dev.usage == 0 && node->runtime_start_users == 0);
+
+    /* a failed resume, or a removed PCI owner, fails the open and leaks no reference */
+    pci.fail = -EIO;
+    assert(nv_rs_rmapi_kernel_open_gpu(0x100) == (mode ? -EIO : 0));
+    if (!mode)
+        nv_rs_rmapi_kernel_close_gpu(0x100);
+    owner.pci = NULL;
+    assert(nv_rs_rmapi_kernel_open_gpu(0x100) == (mode ? -ENODEV : 0));
+    if (!mode)
+        nv_rs_rmapi_kernel_close_gpu(0x100);
+    assert(gpu.dev.usage == 0 && gpu.dev.refs == 0 && pci.refs == 0);
+    assert(node->pm_kernel_refs == 0 && node->runtime_start_users == 0);
 }
 
 int main(void) { run(0); run(1); run(2); return 0; }

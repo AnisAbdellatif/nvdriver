@@ -1153,17 +1153,24 @@ static struct device *nv_rs_rmapi_pm_device(struct nv_rs_rmapi_gpu_node *node)
     return get_device(&node->pdev->dev);
 }
 
-/* Wakes the GPU to D0 and holds it there (stock rm_ref_dynamic_power on open). Called without
- * nv_rs_rmapi_lock: runtime suspend try-locks it. On failure the device reference is dropped. */
-static int nv_rs_rmapi_pm_get(struct device *dev)
+/* Wakes the GPU to D0 and holds it there (stock rm_ref_dynamic_power on open), with the runtime
+ * PM error recovery of nv_rs_pci_power_get. Called without nv_rs_rmapi_lock: runtime suspend
+ * try-locks it. `owner` is pinned by runtime_start_users and is set whenever `dev` is
+ * (nv_rs_rmapi_pm_device). On failure the device reference is dropped. */
+static int nv_rs_rmapi_pm_get(struct device *dev, struct nv_rs_gpu_owner *owner)
 {
-    int result;
+    struct nv_rs_pci *pci;
+    int result = -ENODEV;
     if (!dev)
         return 0;
-    result = pm_runtime_resume_and_get(dev);
-    if (result < 0)
+    pci = nv_rs_gpu_owner_pci_get(owner);
+    if (pci) {
+        result = nv_rs_pci_power_get(pci);
+        nv_rs_pci_put(pci);
+    }
+    if (result)
         put_device(dev);
-    return result < 0 ? result : 0;
+    return result;
 }
 
 static void nv_rs_rmapi_pm_put(struct device *dev)
@@ -8588,7 +8595,7 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     }
     mutex_unlock(&nv_rs_rmapi_lock);
     /* Resume before anything touches the GPU's registers. */
-    result = nv_rs_rmapi_pm_get(context->pm_dev);
+    result = nv_rs_rmapi_pm_get(context->pm_dev, owner);
     if (result) {
         if (owner && atomic_dec_and_test(&node->runtime_start_users))
             wake_up_all(&nv_rs_rmapi_owner_wq);
@@ -11148,7 +11155,7 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     mutex_unlock(&nv_rs_rmapi_lock);
     if (minor < 0)
         return minor;
-    result = nv_rs_rmapi_pm_get(pm_dev);
+    result = nv_rs_rmapi_pm_get(pm_dev, owner);
     if (result) {
         if (owner && atomic_dec_and_test(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users))
             wake_up_all(&nv_rs_rmapi_owner_wq);
