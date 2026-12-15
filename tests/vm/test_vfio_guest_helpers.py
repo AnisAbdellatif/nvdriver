@@ -10,7 +10,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Dict
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1411,9 +1410,9 @@ class SignalPolicyTests(unittest.TestCase):
                 made = []
                 real = vfio.subprocess.Popen
 
-                def spy(*a, **k):
-                    made.append(real(*a, **k))
-                    return made[-1]
+                def spy(*a, _made=made, _real=real, **k):
+                    _made.append(_real(*a, **k))
+                    return _made[-1]
                 with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.5), mock.patch.object(vfio.subprocess, "Popen", spy):
                     with self.assertRaises(vfio.Interrupted):
                         vfio.run_qemu_streaming(cmd, p / "l.log", 60, flag=flag, on_start=lambda f=flag: setattr(f, "signum", 2))
@@ -1428,8 +1427,8 @@ class SignalPolicyTests(unittest.TestCase):
                 flag = vfio.SignalFlag()
                 real = getattr(vfio.subprocess.Popen, hook)
 
-                def wrapped(self_, *a, _real=real, **k):
-                    flag.signum = 15
+                def wrapped(self_, *a, _real=real, _flag=flag, **k):
+                    _flag.signum = 15
                     return _real(self_, *a, **k)
                 with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.3), mock.patch.object(vfio.subprocess.Popen, hook, wrapped):
                     _out, _rc, timed_out = vfio.run_qemu_streaming(cmd, p / "l.log", 0.6, flag=flag)
@@ -1440,7 +1439,7 @@ class SignalPolicyTests(unittest.TestCase):
     def test_unreapable_child_is_reported_not_swallowed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
-            cmd, pidf = self._stub(p, ignore_term=True)
+            cmd, _pidf = self._stub(p, ignore_term=True)
             flag = vfio.SignalFlag()
             with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.2), mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.2), \
                     mock.patch.object(vfio.subprocess.Popen, "kill", lambda self_: None), \
@@ -1456,7 +1455,7 @@ class SignalPolicyTests(unittest.TestCase):
         try:
             vfio.run_lifecycle(td / "r.json", "i", {}, do_run, flag=flag, phase=ph if ph is not None else {}, workspace=ws)
             exc = None
-        except BaseException as e:  # noqa: BLE001 -- the test inspects whatever ended the run
+        except BaseException as e:
             exc = e
         return json.loads((td / "r.json").read_text()), exc, ws
 

@@ -939,7 +939,7 @@ def run_lifecycle(
         reaped, error, exc_to_raise = False, str(exc), exc
         if workspace is not None:
             workspace.keep = True
-    except Exception as exc:  # noqa: BLE001 -- the report must say why, then the error propagates
+    except Exception as exc:
         raised, error, exc_to_raise = True, str(exc), exc
     state = decide_state(
         guest_started=bool(phase.get("guest")), reaped=reaped, signal_seen=signum is not None, raised=raised,
