@@ -184,34 +184,48 @@ D=$(ls -d "$T"/out/*/ | tail -1); [ "$(wc -l < "$D/samples.csv")" -ge 3 ] || fai
 grep -q 'identity verified' "$D/before.txt" || fail "identity not recorded"
 grep -q "no AC transition was observed" "$D/events.txt" || fail "no-transition run not flagged"
 # overlap evidence: the load must be seen running AFTER the first AC transition; a later unplug or the same interval never counts
-ov() { UNPLUG_AT=$1 e2e "$2"; D=$(ls -d "$T"/out/*/ | tail -1); [ -f "$D/events.txt" ] && cat "$D/events.txt" || true; }
+# ov prints the events plus the run's status; every positive case goes through okrun, so a failed run cannot pass
+ov() { UNPLUG_AT=$1 e2e "$2"; local rc=$?; D=$(ls -d "$T"/out/*/ | tail -1); [ -f "$D/events.txt" ] && cat "$D/events.txt"; echo "OV_RC=$rc"; echo "OV_DONE=$(grep -c '^done:' "$T/e2e.out")"; }
+okrun() { grep -qx 'OV_RC=0' <<<"$1" && grep -qx 'OV_DONE=1' <<<"$1" || { cat "$T/e2e.out" >&2; fail "run did not finish cleanly: $2"; }; }
 LD='echo pci_bus_id=0000:01:00.0; echo load_ready=1;'
-ov 4.5 "$LD sleep 1" | grep -q "not seen running after the first AC transition" || fail "end then unplug not flagged"
-o=$(ov 1.5 "$LD sleep 4"); grep -q "AC 1 -> 0" <<<"$o" || fail "unplug then end: transition not recorded"
+o=$(ov 4.5 "$LD sleep 1"); okrun "$o" "end then unplug"; grep -q "not seen running after the first AC transition" <<<"$o" || fail "end then unplug not flagged"
+o=$(ov 1.5 "$LD sleep 4"); okrun "$o" "unplug then end"; grep -q "AC 1 -> 0" <<<"$o" || fail "unplug then end: transition not recorded"
 grep -q "unverified" <<<"$o" && fail "unplug then end (load still running after it) flagged"
-ov 0 "$LD sleep 1; printf 0 > $T/ps/ACAD/online" | grep -q "not seen running after the first AC transition" || fail "same interval not flagged"
+o=$(ov 0 "$LD sleep 1; printf 0 > $T/ps/ACAD/online"); okrun "$o" "same interval"; grep -q "not seen running after the first AC transition" <<<"$o" || fail "same interval not flagged"
 [ "$(units_left "$(base_of)")" = 0 ] || fail "units left after a normal run"
 # F1: AC offline before the prompt is refused and the prompt is never printed; an unplug right after the prompt is accepted
 e2e "$LD printf 0 > $T/ps/ACAD/online; sleep 5"; rc=$?
 [ $rc -eq 1 ] && grep -q 'AC went offline before logging started' "$T/e2e.out" && ! grep -q 'UNPLUG NOW' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "offline-before-prompt not refused (rc=$rc) or prompt printed"; }
-o=$(ov 0.01 "$LD sleep 4")
-grep -q "AC 1 -> 0" <<<"$o" && grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "unplug right after the prompt was refused or not recorded"; }
-# ready line: identity alone is not overlap; ready then unplug is verified; a load that ends or stalls before ready is unverified
+o=$(ov 0.01 "$LD sleep 4"); okrun "$o" "unplug right after the prompt"
+grep -q "AC 1 -> 0" <<<"$o" || fail "unplug right after the prompt was refused or not recorded"
+# ready line: identity alone is not process overlap; ready then unplug is verified; a load that ends or stalls before ready is unverified
 LI='echo pci_bus_id=0000:01:00.0;'
-o=$(ov 1 "$LI sleep 4"); grep -q "AC 1 -> 0" <<<"$o" && grep -q "never printed load_ready=1" <<<"$o" || fail "identity without ready not reported unverified"
-o=$(ov 1 "$LI sleep 2; echo load_ready=1; sleep 5"); grep -q "AC 1 -> 0" <<<"$o" && ! grep -q unverified <<<"$o" || fail "ready then unplug not verified: $o"
-o=$(ov 0.5 "$LI exit 0"); grep -q "never printed load_ready=1" <<<"$o" || fail "load exiting before ready not reported"
+o=$(ov 1 "$LI sleep 4"); okrun "$o" "identity without ready"; grep -q "AC 1 -> 0" <<<"$o" && grep -q "never printed load_ready=1" <<<"$o" || fail "identity without ready not reported unverified"
+o=$(ov 1 "$LI sleep 2; echo load_ready=1; sleep 5"); okrun "$o" "ready then unplug"; grep -q "AC 1 -> 0" <<<"$o" && ! grep -q unverified <<<"$o" || fail "ready then unplug not verified: $o"
+o=$(ov 0.5 "$LI exit 0"); okrun "$o" "load exits before ready"; grep -q "never printed load_ready=1" <<<"$o" || fail "load exiting before ready not reported"
 # bounded: the load records its start, the unplug (prompt + 0.5 s) must come ~2 s after it, not after the load ended (12 s)
-o=$(AC_UNPLUG_READY_WAIT=2 E2E_D=3 ov 0.5 "$LI date +%s > $T/ls; sleep 12")
+o=$(AC_UNPLUG_READY_WAIT=2 E2E_D=3 ov 0.5 "$LI date +%s > $T/ls; sleep 12"); okrun "$o" "ready timeout"
 ut=$(sed -n 's/^AC 1 -> 0 at //p' <<<"$o" | head -1); [ -n "$ut" ] || fail "ready timeout: no transition recorded"
 [ $(( $(date -d "${ut%.*}" +%s) - $(cat "$T/ls") )) -lt 8 ] || fail "ready wait not bounded (unplug came $(( $(date -d "${ut%.*}" +%s) - $(cat "$T/ls") )) s after the load started)"
 grep -q "never printed load_ready=1" <<<"$o" || fail "ready timeout not reported"
 grep -q 'UNPLUG NOW' "$T/e2e.out" || fail "prompt not printed after the ready timeout"
+# slow queries count against the deadline: every `systemctl show` takes 2 s here, the wait is 3 s of elapsed time
+REALSC=$(command -v systemctl)
+printf '#!/bin/sh\n[ "$2" = show ] && [ -e "%s/slowshow" ] && sleep 2\nexec "%s" "$@"\n' "$T" "$REALSC" > "$STUB/systemctl"; chmod +x "$STUB/systemctl"
+: > "$T/slowshow"
+o=$(AC_UNPLUG_READY_WAIT=3 E2E_D=3 ov 0.5 "$LI date +%s > $T/ls; sleep 12"); rm -f "$T/slowshow"; okrun "$o" "slow queries"
+ut=$(sed -n 's/^AC 1 -> 0 at //p' <<<"$o" | head -1); [ -n "$ut" ] || fail "slow queries: no transition recorded"
+[ $(( $(date -d "${ut%.*}" +%s) - $(cat "$T/ls") )) -lt 14 ] || fail "ready wait counted iterations, not elapsed time (unplug $(( $(date -d "${ut%.*}" +%s) - $(cat "$T/ls") )) s after the load started)"
+rm -f "$STUB/systemctl"
+# ready printed after the initial wait (3 s in, wait is 1 s) is latched during the capture; the unplug (4 s after the prompt) follows it
+o=$(AC_UNPLUG_READY_WAIT=1 E2E_D=8 ov 4 "$LI sleep 3; echo load_ready=1; sleep 9"); okrun "$o" "late ready"
+grep -q "AC 1 -> 0" <<<"$o" && ! grep -q unverified <<<"$o" || fail "ready printed after the initial wait was not latched: $o"
 # F3: transition recorded in the LAST sample iteration; only the final wait loop sees the load running after it
-o=$(E2E_D=4 E2E_I=2 ov 1 "$LD sleep 6"); grep -q "AC 1 -> 0" <<<"$o" || fail "final-loop case: no transition recorded"
+o=$(E2E_D=4 E2E_I=2 ov 1 "$LD sleep 6"); okrun "$o" "final-loop case"; grep -q "AC 1 -> 0" <<<"$o" || fail "final-loop case: no transition recorded"
 grep -q "unverified" <<<"$o" && fail "final wait loop did not count the load running after the transition"
 e2e 'echo pci_bus_id=0000:01:00.0; exit 3'; rc=$?
 [ $rc -eq 1 ] && ! grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "failed load gave rc=$rc or printed done"; }
+grep -q 'failed before it was ready' "$T/e2e.out" && ! grep -q 'UNPLUG NOW' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "a load that died during the ready wait still got the prompt"; }
 [ "$(units_left "$(base_of)")" = 0 ] || fail "units left after a failed load"
 for sg in INT:130 TERM:143; do
   SIG=${sg%%:*} SIG_AFTER=3 e2e 'echo pci_bus_id=0000:01:00.0; echo load_ready=1; sleep 30'; rc=$?

@@ -14,9 +14,10 @@
 #    takes down all its descendants, and the result is read with `systemctl --user show`. The load's GPU identity is
 #    verified only if it prints "pci_bus_id=<bdf>" (tools/gpu_load.py does); otherwise the report says
 #    "identity not verified". The logger also waits (up to 30 s) for the line "load_ready=1", which gpu_load.py prints
-#    flushed after its first kernel has completed, before it prints UNPLUG NOW; an unplug counts as overlapping the
-#    load only after that line. A custom load that never prints it still runs, but the overlap is always reported
-#    as unverified.
+#    flushed after its first kernel has completed, before it prints UNPLUG NOW. The evidence of "process overlap" is
+#    that the load process had done GPU work (that line) and was still running at the unplug; it is NOT a measurement
+#    that the GPU was busy at that moment. Without the line (a custom load) the load still runs, but the process
+#    overlap is always reported as unverified.
 # Output: reports/ac-unplug-stock/<timestamp>.XXXXXX/. samples.csv is synced after every sample; the event logs
 #    (ACPI, udev, kernel, AC transitions) are synced once at the end, after the helpers have stopped.
 set -u
@@ -216,6 +217,8 @@ command -v systemd-run >/dev/null && command -v systemctl >/dev/null \
   && case $(SC is-system-running 2>/dev/null) in running|degraded) true;; *) false;; esac \
   || { echo "no user systemd (systemd-run/systemctl --user): this logger runs its helpers and load as user units; refusing" >&2; exit 1; }
 LOAD_UNIT="" LOAD_READY=0
+# readiness is latched whenever it is first seen (ready wait, capture loop, final wait), never cleared
+latch_ready() { [ -z "$LOAD_UNIT" ] || [ "$LOAD_READY" = 1 ] || ! grep -qE '^(gpu_load )?load_ready=1$' "$OUT/load.log" 2>/dev/null || LOAD_READY=1; }
 command -v acpi_listen >/dev/null && { run_unit acpi "$OUT/acpi_events.log" -p "RuntimeMaxSec=$((DUR + 300))" -- acpi_listen || { echo "cannot start acpi_listen unit" >&2; exit 1; }; }
 run_unit udev "$OUT/uevents.log" -p "RuntimeMaxSec=$((DUR + 300))" -- udevadm monitor -k -u -s power_supply -p || { echo "cannot start udevadm unit" >&2; exit 1; }
 run_unit klog "$OUT/kernel.log" -p "RuntimeMaxSec=$((DUR + 300))" -- journalctl -k -f -o short-precise --no-pager || { echo "cannot start journalctl unit" >&2; exit 1; }
@@ -253,11 +256,14 @@ if [ $# -gt 0 ]; then
   # ready line: the first kernel has completed, so the load really runs on the GPU; bounded wait, then go on
   # (AC_UNPLUG_READY_WAIT is a test hook, seconds)
   RW=${AC_UNPLUG_READY_WAIT:-30}; case $RW in ''|*[!0-9]*) RW=30;; esac
-  for i in $(seq $((RW * 5))); do
-    if grep -qE '^(gpu_load )?load_ready=1$' "$OUT/load.log" 2>/dev/null; then LOAD_READY=1; break; fi
-    load_verdict; [ $? -eq 1 ] || break # an exited load stays "active" (RemainAfterExit): ask for its verdict
+  RV=1; RDL=$((SECONDS + RW)) # elapsed-time deadline: every query (grep, load_verdict) counts against it
+  while [ "$SECONDS" -lt "$RDL" ]; do
+    latch_ready; [ "$LOAD_READY" != 1 ] || break
+    load_verdict; RV=$?; [ "$RV" -eq 1 ] || break # an exited load stays "active" (RemainAfterExit): ask for its verdict
     sleep 0.2
   done
+  # a load that failed before it was ready ends the run: no prompt for a dead load
+  [ "$LOAD_READY" = 1 ] || [ "$RV" -le 1 ] || { echo "the load failed before it was ready: run FAILED" >&2; sync; exit 1; }
 fi
 
 Q=timestamp,power.draw,power.limit,power.max_limit,clocks.sm,clocks.mem,pstate,temperature.gpu,utilization.gpu,clocks_throttle_reasons.active
@@ -272,10 +278,10 @@ check_load() { # mid-run: an already failed load ends the run; the result that c
   [ "$v" -le 1 ] || { sync; exit 1; }
   [ "$v" -ne 1 ] || note_load_running
 }
-# the unplug overlapped the load only if the load was still seen RUNNING after the first AC transition had been
+# the unplug overlapped the load process only if the load was still seen RUNNING after the first AC transition had been
 # recorded; a later transition or a load seen finished never changes this (set once, never cleared)
 AC_SEEN=0 LOADED_AFTER_AC=0
-note_load_running() { [ "$AC_SEEN" != 1 ] || [ "$LOAD_READY" != 1 ] || LOADED_AFTER_AC=1; }
+note_load_running() { latch_ready; [ "$AC_SEEN" != 1 ] || [ "$LOAD_READY" != 1 ] || LOADED_AFTER_AC=1; }
 END=$(( $(date +%s) + DUR )); prev=1
 while [ "$(date +%s)" -lt "$END" ]; do
   check_load
@@ -324,8 +330,8 @@ if [ -n "$LOAD_UNIT" ] && [ "$LOADED_AFTER_AC" != 1 ]; then
   if [ "$LOAD_READY" != 1 ]; then w="the load never printed load_ready=1 (custom load, or it ended or timed out before its first kernel completed)"
   elif [ "$AC_SEEN" = 1 ]; then w="the load was not seen running after the first AC transition (it ended before it or in the same sample interval)"
   else w="no AC transition was observed during the capture"; fi
-  echo "WARNING: overlap of load and unplug is unverified: $w" | tee -a "$OUT/events.txt" >&2 \
-    || { echo "cannot record the overlap warning" >&2; exit 1; }
+  echo "WARNING: process overlap of load and unplug is unverified: $w" | tee -a "$OUT/events.txt" >&2 \
+    || { echo "cannot record the process overlap warning" >&2; exit 1; }
 fi
 stop_units || { sync; exit 1; }
 sync "$OUT"/* || { echo "final flush of $OUT to disk failed" >&2; exit 1; }
