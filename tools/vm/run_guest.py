@@ -26,7 +26,7 @@ def _parse_ram_mb(raw):
     try:
         value = int(raw)
     except (TypeError, ValueError):
-        raise SystemExit(f"invalid NV_RS_VM_RAM_MB={raw!r}: positive integer expected")
+        raise SystemExit(f"invalid NV_RS_VM_RAM_MB={raw!r}: positive integer expected") from None
     if value <= 0:
         raise SystemExit(f"invalid NV_RS_VM_RAM_MB={raw!r}: positive integer expected")
     return str(value)
