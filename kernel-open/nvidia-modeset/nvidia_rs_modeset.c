@@ -827,6 +827,7 @@ struct nv_rs_kms_retained_session {
 	struct list_head link;
 	struct list_head retiring_link;
 	bool retiring;
+	bool gpu_removed;	/* its sink cleanup may no longer reach a device of this gpu_id */
 	u64 seq;
 	u32 gpu_id;
 	u32 h_client;
@@ -938,6 +939,8 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id);
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool on);
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs);
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head);
+static void kms_dp_settle_removed_gpu_locked(u32 gpu_id);
+static void kms_dp_log_dropped_cleanup(u32 gpu_id, u32 sink, u32 fec, u32 fec_ready, u32 power_off);
 
 /* ---- Low-level RM kernel op helpers ---- */
 
@@ -1206,6 +1209,7 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 	 * flag.  No lock is held by the caller (nv_rs_modeset_unregister_gpu drops its guard). */
 	mutex_lock(&nv_rs_kms_open_lock);
 	mutex_lock(&nv_rs_kms_lock);
+	kms_dp_settle_removed_gpu_locked(gpu_id);
 	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
 		if (dev->gpu_id == gpu_id)
 			dev->gpu_removed = true;
@@ -1840,7 +1844,8 @@ static void kms_dp_retain_pending_cleanups(struct nv_rs_kms_device *dev,
  * the firmware stopped.  The record can go, but the sink-side work it still holds cannot: a stopped
  * firmware proves nothing about whether the monitor was told to disable DSC or FEC, or to power
  * off, so those masks move to the retained-DSC table where the next device on this GPU adopts them
- * and retries the link work.  The caller has already marked the record retiring and linked it into
+ * and retries the link work, unless the GPU was removed since (gpu_id may name another one then).
+ * The caller has already marked the record retiring and linked it into
  * the retiring list, so a concurrent open cannot pick the same record. */
 static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 {
@@ -1852,10 +1857,16 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 	list_del_init(&s->retiring_link);
 	spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 	list_del_init(&s->link);
-	kms_dp_retain_masks_locked(s->gpu_id, s->unquiesced_sink_mask,
-				   s->unquiesced_fec_mask,
-				   s->unquiesced_fec_ready_mask,
-				   s->unquiesced_power_off_mask);
+	if (s->gpu_removed)
+		kms_dp_log_dropped_cleanup(s->gpu_id, s->unquiesced_sink_mask,
+					   s->unquiesced_fec_mask,
+					   s->unquiesced_fec_ready_mask,
+					   s->unquiesced_power_off_mask);
+	else
+		kms_dp_retain_masks_locked(s->gpu_id, s->unquiesced_sink_mask,
+					   s->unquiesced_fec_mask,
+					   s->unquiesced_fec_ready_mask,
+					   s->unquiesced_power_off_mask);
 	mutex_unlock(&nv_rs_kms_lock);
 	if (s->core_pb.os_handle)
 		nv_rs_modeset_dma_free(&s->core_pb);
@@ -2067,6 +2078,75 @@ static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *dev)
 		if ((r->sink_mask | r->fec_mask | r->fec_ready_mask | r->power_off_mask) != 0U)
 			dev->dsc_teardown_gen++;
 		memset(r, 0, sizeof(*r));
+	}
+}
+
+static void kms_dp_log_dropped_cleanup(u32 gpu_id, u32 sink, u32 fec, u32 fec_ready, u32 power_off)
+{
+	if ((sink | fec | fec_ready | power_off) != 0U)
+		pr_warn("nvidia_rs_modeset: gpu_id=0x%x removed: dropping display cleanup dsc=0x%x fec=0x%x fec_ready=0x%x power_off=0x%x\n",
+			gpu_id, sink, fec, fec_ready, power_off);
+}
+
+/* Ends every pending DSC/FEC/power-off cleanup of a GPU that is going away, whoever holds it: the
+ * next GPU with this gpu_id may be another one.  The GPU and RM are still present (see
+ * nv_rs_ms_cb_remove), so a session that outlived DRM tries its work once here, like a final close,
+ * except on a display a head may still scan.  What is left is logged and dropped. */
+static void kms_dp_settle_removed_gpu_locked(u32 gpu_id)
+{
+	struct nv_rs_kms_retained_session *s;
+	struct nv_rs_kms_device *dev;
+	u32 i;
+
+	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+		u32 busy = 0U;
+
+		if (dev->gpu_id != gpu_id || dev->gpu_removed || dev->h_client == 0U)
+			continue;
+		kms_dp_adopt_retained_cleanups_locked(dev);
+		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+			struct nv_rs_kms_head_state *hs = &dev->heads[i];
+
+			if (!hs->hw_active && !hs->hw_scanout_live && !kms_head_needs_quiesce(hs))
+				continue;
+			busy |= hs->hw_dpy_id;
+			if (hs->hw_dsc_enabled)
+				kms_dp_mark_dsc_cleanup(dev, hs->hw_dpy_id, hs->hw_dpy_id,
+							hs->hw_dpy_id);
+		}
+		for (i = 0; i < 32U; i++) {
+			u32 dpy = 1U << i;
+
+			if ((busy & dpy) != 0U ||
+			    ((kms_dp_pending_dsc_mask(dev) | dev->dsc_pending_power_off_mask) & dpy) == 0U)
+				continue;
+			if (kms_dp_teardown_dsc_gsp(dev, dpy) &&
+			    (dev->dsc_pending_power_off_mask & dpy) != 0U &&
+			    kms_set_monitor_power_gsp(dev, dpy, false) == 0)
+				dev->dsc_pending_power_off_mask &= ~dpy;
+		}
+		kms_dp_log_dropped_cleanup(gpu_id, dev->dsc_teardown_sink_mask,
+					   dev->dsc_teardown_fec_mask,
+					   dev->dsc_teardown_fec_ready_mask,
+					   dev->dsc_pending_power_off_mask);
+		dev->dsc_teardown_sink_mask = 0U;
+		dev->dsc_teardown_fec_mask = 0U;
+		dev->dsc_teardown_fec_ready_mask = 0U;
+		dev->dsc_pending_power_off_mask = 0U;
+	}
+	for (i = 0; i < NV_RS_KMS_MAX_RETAINED_DSC; i++) {
+		struct nv_rs_kms_retained_dsc_cleanup *r = &nv_rs_retained_dsc_cleanups[i];
+
+		if (!r->active || r->gpu_id != gpu_id)
+			continue;
+		kms_dp_log_dropped_cleanup(gpu_id, r->sink_mask, r->fec_mask, r->fec_ready_mask,
+					   r->power_off_mask);
+		memset(r, 0, sizeof(*r));
+	}
+	/* Still gates a reopen until RM confirms its client is gone; only the replay is cancelled. */
+	list_for_each_entry(s, &nv_rs_retained_session_list, link) {
+		if (s->gpu_id == gpu_id)
+			s->gpu_removed = true;
 	}
 }
 
@@ -2457,9 +2537,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 
 	/* Removed GPU (gpu_removed is set under nv_rs_kms_lock and never cleared): its BAR, RM
 	 * client, VRAM and open reference belong to a dead instance, while a re-probed GPU may
-	 * already reuse the gpu_id and the BAR address.  Touch none of it: unmap the CPU views and
-	 * leak the session (DMA buffers, VRAM tokens, memory entries a leaked DRM device may still
-	 * reference, and the device struct itself). */
+	 * already reuse the gpu_id and the BAR address.  Touch none of it (removal already
+	 * settled its pending display cleanup): unmap the CPU views and leak the session (DMA
+	 * buffers, VRAM tokens, memory entries a leaked DRM device may still reference, and the
+	 * device struct itself). */
 	if (READ_ONCE(dev->gpu_removed)) {
 		pr_warn("nvidia_rs_modeset: leaking the display session of removed gpu_id=0x%x\n",
 			dev->gpu_id);
@@ -5955,7 +6036,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      ((m->flags & (1U << 3)) ? (1U << 3) : 0U) |
 			      ((dev->caps.core_channel_class >= 0xc57dU) ? (0x3fU << 26) : 0U);
 
-		{
+		if (!commit->mode_validated) {
 			int vrc = kms_validate_mode_locked(dev, commit->dpy_id,
 							   commit->connector_type,
 							   commit->sor_index, m,

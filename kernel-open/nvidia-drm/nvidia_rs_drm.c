@@ -3458,7 +3458,7 @@ static void nv_rs_crtc_clear_inflight_locked(struct nv_rs_drm_crtc *nv_crtc)
  * update can never fail and never has to leak a reference. */
 #define NV_RS_INFLIGHT_RESERVE 2
 /* A display that never confirms an update must not pin every fb userspace creates. Past
- * this many, a new fb is submitted only after a confirmed disable released the old pins. */
+ * this many, new fbs are submitted only after a confirmed disable released the old pins. */
 #define NV_RS_INFLIGHT_MAX 16
 
 static void nv_rs_inflight_unreserve(struct nv_rs_inflight_fb *spare[NV_RS_INFLIGHT_RESERVE])
@@ -3522,18 +3522,19 @@ static bool nv_rs_head_is_off(int disable_rc)
 }
 
 /* Allocation and mode validation come before the forced disable, so failing them leaves the head
- * on. Two later failures can leave it dark until the next flip retries: a disable that times out
- * after queuing the detach, and link training when the head is lit again. Neither can be tested
- * before the disable. The caller unreserves `spare` on failure too. */
+ * on; mode_validated keeps the relight from validating (and allocating) again. Two later failures
+ * can leave it dark until the next flip retries: a disable that times out after queuing the detach,
+ * and link training when the head is lit again. Neither can be tested before the disable.
+ * The caller unreserves `spare` on failure too. */
 static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
-					 const struct nv_rs_kms_head_commit *next,
+					 struct nv_rs_kms_head_commit *next,
 					 struct drm_framebuffer *primary,
 					 struct drm_framebuffer *cursor,
 					 struct nv_rs_inflight_fb *spare[NV_RS_INFLIGHT_RESERVE])
 {
 	struct nv_rs_inflight_fb *n;
-	bool new_primary = primary != NULL, new_cursor = cursor != NULL;
-	unsigned int i, held = 0;
+	bool new_primary = primary != NULL, new_cursor = cursor != NULL && cursor != primary;
+	unsigned int i, held = 0, added;
 
 	for (i = 0; i < NV_RS_INFLIGHT_RESERVE; i++) {
 		spare[i] = kzalloc(sizeof(*spare[i]), GFP_KERNEL);
@@ -3547,7 +3548,8 @@ static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
 		if (n->fb == cursor)
 			new_cursor = false;
 	}
-	if (held >= NV_RS_INFLIGHT_MAX && (new_primary || new_cursor)) {
+	added = (unsigned int)new_primary + (unsigned int)new_cursor;
+	if (added != 0 && held + added > NV_RS_INFLIGHT_MAX) {
 		struct nv_rs_kms_device *kms_dev = to_nv_drm_dev(nv_crtc->base.dev)->kms_dev;
 		struct nv_rs_kms_head_commit off;
 		int rc;
@@ -3564,6 +3566,7 @@ static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
 			return rc;
 		nv_rs_crtc_clear_inflight_locked(nv_crtc);
 		nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);
+		next->mode_validated = 1;
 	}
 	return 0;
 }

@@ -193,7 +193,10 @@ struct nv_rs_kms_head_commit {
 	u32 sor_index;
 	u8  enable;
 	u8  tearing;
-	u8  pad[2];
+	/* This mode passed validate_mode() and the caller then turned the head off to apply it:
+	 * commit_head() must not refuse it again while the head is dark. */
+	u8  mode_validated;
+	u8  pad[1];
 	struct nv_rs_kms_mode_timings mode;
 	struct nv_rs_kms_memory *primary_mem;
 	u64 primary_dma_addr; /* Fallback DMA address for foreign DMA-BUF FBs */

@@ -251,7 +251,7 @@ static struct nv_rs_kms_device devs[3] = {
     {1, false, {{{1}, 3}, {{1}, -1}}, 7}, {2, false, {{{1}, 4}, {{0}, -1}}, 8}, {1, false, {{{0}, -1}, {{1}, 5}}, -1}};
 static int lifecycle, locked, lock_n, nv_rs_kms_lock, nv_rs_kms_open_lock, nv_rs_kms_devices, nv_rs_drm_lifecycle_rwsem, drm_removed;
 static int *lock_log[16];
-static u32 unreg[8], unreg_n;
+static u32 unreg[8], unreg_n, settled;
 /* Unregistering waits for in-flight callbacks: only the outer open_lock may be held. */
 static void nv_rs_modeset_unregister_irq_callback(u32 slot) { assert(locked == 1); unreg[unreg_n++] = slot; }
 static struct { void (*gpu_remove)(u32); } nv_rs_drm_cbs;
@@ -260,11 +260,14 @@ static void drm_remove(u32 id) {
     assert(id == 1 && lifecycle == 1 && locked == 0 && !devs[0].gpu_removed && !devs[2].gpu_removed);
     drm_removed++;
 }
+/* Pending display cleanup ends while the session may still reach RM: after DRM, before the mark. */
+static void kms_dp_settle_removed_gpu_locked(u32 id)
+{ assert(id == 1 && locked == 2 && drm_removed == 1 && !devs[0].gpu_removed && !devs[2].gpu_removed); settled++; }
 %s
 int main(void) {
     nv_rs_drm_cbs.gpu_remove = drm_remove;
     nv_rs_ms_cb_remove(1);
-    assert(drm_removed == 1 && locked == 0 && lifecycle == 0);
+    assert(drm_removed == 1 && settled == 1 && locked == 0 && lifecycle == 0);
     assert(lock_log[0] == &nv_rs_kms_open_lock && lock_log[1] == &nv_rs_kms_lock);
     for (int i = 2; i < lock_n; i++)
         assert(lock_log[i] == &nv_rs_kms_lock);
@@ -955,7 +958,7 @@ enum { NV_RS_GEM_DMABUF = 1 };
 struct nv_rs_kms_memory { int unused; };
 struct nv_rs_gem_object { int kind; struct sg_table *import_sgt; struct nv_rs_kms_memory *kms_mem; };
 struct nv_rs_drm_fb { struct drm_framebuffer base; struct nv_rs_gem_object *nv_gem; bool has_modifier; };
-struct nv_rs_kms_head_commit { u32 head, dpy_id, connector_type, sor_index; uint8_t enable, tearing;
+struct nv_rs_kms_head_commit { u32 head, dpy_id, connector_type, sor_index; uint8_t enable, tearing, mode_validated;
     struct nv_rs_kms_mode_timings { u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal, vdisplay, vsync_start, vsync_end,
              vtotal, flags; } mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem; u64 primary_dma_addr, fb_modifier;
@@ -977,6 +980,7 @@ struct nv_rs_drm_crtc { struct drm_crtc base; u32 head; struct delayed_work flip
 #define to_nv_drm_dev(d) ((struct nv_rs_drm_device *)(d)->dev_private)
 #define to_nv_crtc(c) container_of(c, struct nv_rs_drm_crtc, base)
 #define to_nv_fb(f) container_of(f, struct nv_rs_drm_fb, base)
+static int relight_validated; /* mode_validated of the last enabling commit */
 static int depth, commits, offs, off_rc, sent, armed, rearmed, commit_rc;
 __attribute__((unused)) static bool drm_dev_enter(struct drm_device *d, int *idx)
 { *idx = 7; if (d->unplugged) return false; depth++; return true; }
@@ -1004,6 +1008,7 @@ static int commit_head(void *k, struct nv_rs_kms_head_commit *c)
         return off_rc;
     }
     commits++;
+    relight_validated = c->mode_validated;
     return commit_rc;
 }
 static int quiesce_scanout(void *k) { (void)k; quiesces++; return quiesce_rc; }
@@ -1287,6 +1292,57 @@ int main(int argc, char **argv)
         assert(nv_rs_drm_quiesce_crtcs(&nd) && armed == 0 && sent == 1 && vblank_offs == 1 && offs == 0);
         break;
     }
+    case 9: { /* the new fbs count before submission: 14/15/16 pinned, 0/1/2 of them new */
+        static const struct { int p, q, added; } t[] = { /* fb index: below 14 is always pinned */
+            { 0, 1, 0 }, { 3, 3, 0 }, { 20, 1, 1 }, { 0, 21, 1 }, { 20, 20, 1 }, { 20, -1, 1 }, { 20, 21, 2 } };
+        static struct nv_rs_drm_fb many[22];
+        static struct drm_format_info format = { 24 };
+        struct drm_connector_state on_crtc = { &c.base };
+        int held, worker, i;
+        unsigned int k;
+
+        for (held = 14; held <= 16; held++)
+            for (worker = 0; worker < 2; worker++)
+                for (k = 0; k < sizeof(t) / sizeof(t[0]); k++) {
+                    bool off = t[k].added && held + t[k].added > 16;
+                    struct drm_framebuffer *q = t[k].q < 0 ? NULL : &many[t[k].q].base;
+
+                    reset(true, -ETIMEDOUT);
+                    nodes = 0; validate_rc = 0;
+                    memset(many, 0, sizeof(many));
+                    for (i = 0; i < 22; i++)
+                        many[i].base.format = &format;
+                    for (i = 0; i < held; i++) {
+                        struct nv_rs_inflight_fb *n = node_alloc(sizeof(*n));
+
+                        n->fb = &many[i].base; n->fb->refs = 1;
+                        list_add_tail(&n->link, &c.inflight_fbs);
+                    }
+                    crtc_state.adjusted_mode.hdisplay = 1920;
+                    nd.num_connectors = 1;
+                    nd.connectors[0].base.state = &on_crtc;
+                    nd.connectors[0].info.dpy_id = 4;
+                    nd.connectors[0].info.type = 2;
+                    nd.connectors[0].info.sor_index = 1;
+                    ps.fb = &many[t[k].p].base; cs.fb = q; cs.visible = q != NULL;
+                    if (worker) {
+                        c.pending_commit = (struct nv_rs_kms_head_commit){ .head = 1, .enable = 1, .dpy_id = 4,
+                            .connector_type = 2, .sor_index = 1, .fb_format = 24, .mode = { .hdisplay = 1920 } };
+                        c.pending_primary_fb = ps.fb; c.pending_cursor_fb = q; c.has_pending_commit = true;
+                        ps.fb->refs++;
+                        if (q)
+                            q->refs++;
+                        nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+                    } else {
+                        nv_rs_crtc_atomic_flush(&c.base, &state);
+                    }
+                    assert(commits == 1 && offs == off && relight_validated == off);
+                    assert(nodes == (off ? 1 + (q && q != ps.fb) : held + t[k].added));
+                    assert(nodes <= 16 && in_flight(ps.fb) == 1 && (!q || in_flight(q) == 1));
+                    assert((c.active_primary_fb == NULL) == off && c.pending_lock == 0 && depth == 0);
+                }
+        break;
+    }
     default:
         assert(0);
     }
@@ -1348,7 +1404,7 @@ class DrmTeardownBlocksLateCommits(unittest.TestCase):
                            input=UNPLUG_LIGHT_HARNESS.replace("%s", body), text=True, check=True)
             for case, what in enumerate(("unchanged fb", "cursor cleared", "retry worker", "plugged", "disable",
                                          "pin bound", "reservation and timeout", "disable paths",
-                                         "armed events")):
+                                         "armed events", "pin bound counts new fbs")):
                 with self.subTest(what):
                     run = subprocess.run([str(exe), str(case)], capture_output=True, text=True)
                     self.assertEqual(run.returncode, 0, run.stderr)

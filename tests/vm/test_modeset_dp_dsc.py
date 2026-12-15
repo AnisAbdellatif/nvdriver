@@ -1946,6 +1946,7 @@ static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
 }
 """ + "\n".join((
         extract_function(source, "static void kms_dma_release("),
+        extract_function(source, "static void kms_dp_log_dropped_cleanup(u32 gpu_id, u32 sink, u32 fec, u32 fec_ready, u32 power_off)\n{"),
         extract_function(source, "static void kms_retained_session_release("),
         extract_function(source, "static void kms_retire_retained_sessions("),
     ))
@@ -2362,6 +2363,8 @@ int main(void) {{
         retain_masks_fn = extract_function(source, "static void kms_dp_retain_masks_locked(")
         retain_fn = extract_function(source, "static void kms_dp_retain_pending_cleanups(")
         close_fn = extract_function(source, "static void kms_close_device(")
+        adopt_fn = extract_function(source, "static void kms_dp_adopt_retained_cleanups_locked(")
+        settle_fn = extract_function(source, "static void kms_dp_settle_removed_gpu_locked(u32 gpu_id)\n{")
         harness = f"""
 #include <assert.h>
 #include <stdbool.h>
@@ -2378,7 +2381,8 @@ typedef int64_t s64;
 #define __iomem
 #define __user
 #define U64_MAX (~0ULL)
-#define pr_warn(...) ((void)0)
+static u32 warns;
+#define pr_warn(...) ((void)warns++)
 #define READ_ONCE(x) (x)
 #define pr_err(...) ((void)0)
 #define NV_RS_KMS_MAX_HEADS   4U
@@ -2421,7 +2425,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
     struct list_head retiring_link;
-    bool retiring;
+    bool retiring, gpu_removed;
     u64 seq;
     u32 gpu_id;
     u32 h_client;
@@ -2438,7 +2442,7 @@ struct nv_rs_kms_head_state {{
     u32 vblank_seq;
     int vblank_irq_slot;
     int vblank_work;
-    bool hw_active;
+    bool hw_active, hw_scanout_live;
     bool hw_detach_pending;
     bool hw_disable_cleanup_pending;
     u32  hw_pending_cleanup_dpy_mask;
@@ -2584,6 +2588,8 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {retain_fn}
 {close_dependencies(source)}
 {close_fn}
+{adopt_fn}
+{settle_fn}
 
 static struct nv_rs_kms_device *make_dev(u32 *bar0, u32 *pb) {{
     struct nv_rs_kms_device *d = calloc(1, sizeof(*d));
@@ -2767,6 +2773,83 @@ int main(void) {{
     assert(ev_n == 1U && ev_log[0] == EV_IOUNMAP);
     assert(d6->disp_bar0 == NULL && list_empty(&d6->closing_link));
     assert(dma_free_calls == 0U && pwr_off_calls == 0U && !nv_rs_retained_dsc_cleanups[0].active);
+
+    /* Case 7: GPU removal ends the pending cleanup of every holder (live session, published table
+     * entry, retained session): tried once while RM is present, then dropped with one log line per
+     * holder that has some left.  A replacement GPU with the same gpu_id gets none of it. */
+    for (u32 ok = 0U; ok < 2U; ok++) {{
+        struct nv_rs_kms_retained_session *rs = calloc(1, sizeof(*rs));
+        struct nv_rs_kms_device *d7 = make_dev(bar0, &pb), *other = make_dev(bar0, &pb);
+        struct nv_rs_kms_device *gone = make_dev(bar0, &pb), *next = make_dev(bar0, &pb);
+
+        ev_n = 0U; dma_free_calls = 0U;
+        mock_teardown_ok = ok != 0U;
+        mock_power_off_rc = ok ? 0 : -5;
+        d7->dsc_teardown_sink_mask = 0x0800U;
+        d7->dsc_pending_power_off_mask = 0x0800U | 0x1000U | 0x2000U | 0x8000U;
+        d7->heads[1].hw_active = true; /* leaked with DSC scanout on: its link must not be touched */
+        d7->heads[1].hw_dsc_enabled = true;
+        d7->heads[1].hw_dpy_id = 0x2000U;
+        d7->heads[2].hw_scanout_live = true; /* Core detached, Window not confirmed */
+        d7->heads[2].hw_dpy_id = 0x8000U;
+        other->gpu_id = 0x20U;
+        other->dsc_teardown_sink_mask = 0x0800U;
+        gone->gpu_removed = true; /* an older instance with this gpu_id: never programmed */
+        gone->dsc_pending_power_off_mask = 0x4000U;
+        list_add_tail(&gone->link, &nv_rs_kms_devices);
+        list_add_tail(&d7->link, &nv_rs_kms_devices);
+        list_add_tail(&other->link, &nv_rs_kms_devices);
+        memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+        nv_rs_retained_dsc_cleanups[0].active = true;
+        nv_rs_retained_dsc_cleanups[0].gpu_id = 0x10U;
+        nv_rs_retained_dsc_cleanups[0].fec_mask = nv_rs_retained_dsc_cleanups[0].power_off_mask = 0x0400U;
+        nv_rs_retained_dsc_cleanups[1].active = true;
+        nv_rs_retained_dsc_cleanups[1].gpu_id = 0x20U;
+        nv_rs_retained_dsc_cleanups[1].sink_mask = 0x0400U;
+        INIT_LIST_HEAD(&rs->retiring_link);
+        rs->gpu_id = 0x10U;
+        rs->h_client = 0xc1d00001U;
+        rs->core_pb.os_handle = (void *)0xdead0003ULL;
+        rs->unquiesced_sink_mask = rs->unquiesced_power_off_mask = 0x4000U;
+        list_add_tail(&rs->link, &nv_rs_retained_session_list);
+
+        u32 w = warns;
+        kms_dp_settle_removed_gpu_locked(0x10U);
+        assert(warns == w + 1U); /* 0x2000 and 0x8000 are always left; plus all others when RM fails */
+        for (u32 ei = 0U; ei < ev_n; ei++)
+            assert((ev_log[ei] == EV_DSC_TEARDOWN || ev_log[ei] == EV_PWR_OFF) &&
+                   (ev_arg[ei] & (0x2000U | 0x8000U | 0x4000U)) == 0U);
+        assert(ev_n == (ok ? 6U : 3U)); /* 0x0400, 0x0800 and 0x1000; power-off only after the teardown */
+        assert(kms_dp_pending_dsc_mask(d7) == 0U && d7->dsc_pending_power_off_mask == 0U);
+        assert(other->dsc_teardown_sink_mask == 0x0800U && gone->dsc_pending_power_off_mask == 0x4000U);
+        assert(!nv_rs_retained_dsc_cleanups[0].active && nv_rs_retained_dsc_cleanups[1].sink_mask == 0x0400U);
+        assert(rs->unquiesced_sink_mask == 0x4000U); /* still gates a reopen */
+
+        d7->gpu_removed = true;
+        ev_n = 0U;
+        kms_close_device(d7);
+        assert(ev_n == 1U && ev_log[0] == EV_IOUNMAP && !nv_rs_retained_dsc_cleanups[0].active);
+
+        list_add_tail(&next->link, &nv_rs_kms_devices); /* the replacement GPU */
+        kms_dp_adopt_retained_cleanups_locked(next);
+        mock_free_root_st = 0x57U;
+        w = warns;
+        kms_retire_retained_sessions(0x10U, true);
+        assert(list_empty(&nv_rs_retained_session_list) && dma_free_calls == 1U && warns == w + 1U);
+        kms_dp_adopt_retained_cleanups_locked(next);
+        assert(kms_dp_pending_dsc_mask(next) == 0U && next->dsc_pending_power_off_mask == 0U);
+        assert(next->heads[0].hw_pending_cleanup_dpy_mask == 0U);
+
+        /* A published entry with no session left on the GPU is dropped too. */
+        nv_rs_retained_dsc_cleanups[0].active = true;
+        nv_rs_retained_dsc_cleanups[0].gpu_id = 0x10U;
+        nv_rs_retained_dsc_cleanups[0].power_off_mask = 0x0400U;
+        next->gpu_removed = true;
+        w = warns; ev_n = 0U;
+        kms_dp_settle_removed_gpu_locked(0x10U);
+        assert(warns == w + 1U && ev_n == 0U && !nv_rs_retained_dsc_cleanups[0].active);
+        INIT_LIST_HEAD(&nv_rs_kms_devices);
+    }}
     return 0;
 }}
 """
@@ -3160,7 +3243,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
     struct list_head retiring_link;
-    bool retiring;
+    bool retiring, gpu_removed;
     u64 seq;
     u32 gpu_id;
     u32 h_client;
@@ -3696,7 +3779,7 @@ struct nv_rs_kms_device {{
 struct nv_rs_kms_head_commit {{
     u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
     u64 fb_modifier, primary_dma_addr;
-    u8 tearing;
+    u8 tearing, mode_validated;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     s32 cursor_x, cursor_y;
@@ -4019,6 +4102,16 @@ int main(void) {{
     assert(kms_hw_commit_head(&dev, &c) == -EINVAL);
     assert(detach_kickoff_calls == ko_before && link_train_calls == lt_before);
     assert(dev.heads[0].hw_active && dev.heads[0].hw_dsc_enabled && dev.heads[0].hw_dpy_id == 0x2000U);
+
+    /* 7b. A head the caller turned off for this already validated mode is lit without validating
+     * again (that allocates the DSC plan), and only for a commit that says so. */
+    memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+    mock_validate_mode_rc = -ENOMEM;
+    assert(kms_hw_commit_head(&dev, &c) == -ENOMEM && link_train_calls == lt_before);
+    c.mode_validated = 1U;
+    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(link_train_calls == lt_before + 1U && dev.heads[0].hw_active);
+    c.mode_validated = 0U;
     mock_validate_mode_rc = 0;
 
     /* 8. Arch Minor: Authorized DPMS ON cancels A's pending power-off while keeping DSC cleanup
