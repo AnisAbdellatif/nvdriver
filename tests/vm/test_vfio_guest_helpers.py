@@ -1507,6 +1507,17 @@ class SignalPolicyTests(unittest.TestCase):
             why = vfio.alias_refusal([("--log-out", kernel)], [kernel])
             self.assertIn("is also an input", why or "")
 
+    def test_file_sha256_hashes_regular_files_only(self) -> None:
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "rom.bin"
+            f.write_bytes(b"ROM")
+            self.assertEqual(vfio.file_sha256(str(f)), hashlib.sha256(b"ROM").hexdigest())
+            self.assertIsNone(vfio.file_sha256(td))
+            self.assertIsNone(vfio.file_sha256(None))
+            self.assertIsNone(vfio.file_sha256(str(Path(td) / "missing")))
+        self.assertIn('"romfile_sha256": file_sha256(args.romfile)', Path(vfio.__file__).read_text())
+
     def test_timed_out_host_step_kills_the_whole_process_group(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             pidf = Path(td) / "child.pid"

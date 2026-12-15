@@ -899,6 +899,22 @@ class Workspace:
         if not self.keep:
             shutil.rmtree(self.path, ignore_errors=True)
 
+def file_sha256(path: Optional[str]) -> Optional[str]:
+    """SHA-256 of a regular file, None when there is none to hash (no path, or not a readable regular file)."""
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+            return digest.hexdigest()
+    except OSError:
+        return None
+
+
 def root_refusal() -> Optional[str]:
     if os.geteuid() == 0:
         return None
@@ -2329,6 +2345,7 @@ def _main(flag: SignalFlag) -> int:
             "with_companions": bool(args.with_companions),
             "rombar_off": bool(args.rombar_off),
             "romfile": args.romfile,
+            "romfile_sha256": file_sha256(args.romfile),  # a pathname can name different bytes in two captures
             "home_mount": args.home_mount,
             "extra_blk": list(args.extra_blk),
             "ram_mb": ram_mb,
