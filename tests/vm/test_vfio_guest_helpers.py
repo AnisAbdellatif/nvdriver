@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import gzip
 import hashlib
 import io
@@ -1978,6 +1979,21 @@ class MainEndToEndTests(unittest.TestCase):
             out.chmod(0o644)  # the target is no longer executable: the input is not the same
             self.assertNotEqual(before, vfio._hash_files(root, ["run"]))
 
+    def test_a_failed_lookup_of_a_file_below_an_input_directory_is_an_unknown_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "tree"
+            d.mkdir()
+            (d / "a").write_text("x")
+            real = os.lstat
+
+            def bad(p, *a, **k):
+                if str(p).endswith("/a"):
+                    raise OSError(errno.EIO, "eio")
+                return real(p, *a, **k)
+            with mock.patch.object(vfio.os, "lstat", bad):
+                self.assertIsNone(vfio.dir_digest("tree", Path(td)))  # unknown, not an escaping error
+            self.assertEqual(vfio.dir_digest("missing", Path(td)), "absent")  # a missing top level stays absent
+
     def test_a_failed_symlink_target_lookup_is_unknown_not_dangling(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2234,13 +2250,15 @@ class SignalPolicyTests(unittest.TestCase):
             p = Path(td)
             cmd, _pidf = self._stub(p, ignore_term=True)
             flag = vfio.SignalFlag()
+            started = []
+            self.addCleanup(lambda: [self._reap(x) for x in started])  # also when an assertion fails or the runner raises
             with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.2), mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.2), \
                     mock.patch.object(vfio.subprocess.Popen, "kill", lambda self_: None), \
                     mock.patch.object(vfio.subprocess.Popen, "terminate", lambda self_: None):
                 with self.assertRaises(vfio.QemuStillRunning) as cm:  # replaces the Interrupted in flight
-                    vfio.run_qemu_streaming(cmd, p / "l.log", 60, flag=flag, on_start=lambda _pid: setattr(flag, "signum", 2))
-            os.kill(cm.exception.pid, 9)
-            os.waitpid(cm.exception.pid, 0)  # reaped: no leftover zombie
+                    vfio.run_qemu_streaming(cmd, p / "l.log", 60, flag=flag,
+                                            on_start=lambda _pid: (started.append(_pid), setattr(flag, "signum", 2)))
+            self.assertEqual(cm.exception.pid, started[0])
 
     def test_failed_final_publish_still_names_the_live_qemu_and_chains(self) -> None:
         import contextlib
@@ -2445,7 +2463,7 @@ class SignalPolicyTests(unittest.TestCase):
                     pr.wait(timeout=5)
                 # only processes this test started are checked (a /proc with hidepid hides foreign ones): the shell (reaped
                 # above) and its sleep, whose PID the shell wrote down
-                for _ in range(50):
+                for _ in range(50 if made else 0):  # no process started: there is no marker to wait for
                     if childf.exists() and childf.read_text().strip():
                         break
                     time.sleep(0.1)
