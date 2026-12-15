@@ -7570,11 +7570,8 @@ static int kms_open_for_rm_device(u32 rm_device_id,
 	if (rm_device_id < kms_enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS))
 		return -ENODEV;
 	if (!virtual_display)
-		return 0;
-
-	if (kms_open_device(gpu_id, out_dev) != 0)
-		*out_dev = NULL;
-	return 0;
+		return -ENODEV;
+	return kms_open_device(gpu_id, out_dev);
 }
 
 static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,

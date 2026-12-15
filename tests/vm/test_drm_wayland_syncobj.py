@@ -450,7 +450,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             c_file, binary = Path(tmp) / "dumb.c", Path(tmp) / "dumb"
             c_file.write_text(code, encoding="utf-8")
-            subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-Wall", "-Werror", "-o", str(binary), str(c_file)], check=True)
+            subprocess.run([*cc_cmd(), "-Wall", "-Werror", "-o", str(binary), str(c_file)], check=True)
             subprocess.run([str(binary)], check=True, timeout=30)
 
     def test_drm_module_refcount_zero_on_orphan_wait_and_fence_teardown_races(self) -> None:

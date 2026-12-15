@@ -2044,7 +2044,7 @@ fn main() {{
             )
             subprocess.run(
                 [
-                    os.environ.get("RUSTC", "rustc"),
+                    os.environ.get("RUSTC") or "rustc",
                     "--edition=2024",
                     tmp_path / "probe.rs",
                     "-C",
@@ -4859,7 +4859,7 @@ struct nv_rs_modeset_file {{
 static bool virtual_display = true;
 static u32 mock_gpu_count = 1U;
 static u32 mock_gpu_ids[4] = {{ 0x10U, 0, 0, 0 }};
-static int mock_open_rc = 0;
+static int mock_open_rc = 0, mock_virt_rc = 0;
 /* the RM device instance of mock_gpu_ids[i]; ~0U: not attached */
 static u32 mock_instances[4] = {{ 0U, 0, 0, 0 }};
 static u32 mock_reattached_as = ~0U;    /* the open attaches the GPU under this one */
@@ -4900,6 +4900,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev) {{
         *out_dev = &mock_dev_b;
         return 0;
     }}
+    if (mock_virt_rc != 0) return mock_virt_rc;
     *out_dev = &mock_dev_virt;
     return 0;
 }}
@@ -4964,20 +4965,29 @@ int main(void) {{
     assert(f.devices[1].in_use && f.devices[1].kms_dev == &mock_dev_virt);
     assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS && rep->num_disps == 1U);
 
+    /* Without the virtual display no GPU has that number, and stock opens nothing. */
     virtual_display = false;
-    memset(buf, 0, sizeof(buf));
+    memset(buf, 0xaa, sizeof(buf));
     req->rm_device_id = 2U;
-    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
-    assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL && f.devices[2].table_index == NV_RS_KMS_MAX_GPUS && rep->num_disps == 0U);
+    req->mig_device = 0U;
+    opens = 0;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV && opens == 0);
+    assert(!f.devices[2].in_use && rep->status == 0xaaaaaaaaU);
+    /* A virtual display that does not open gives no handle either. */
+    virtual_display = true;
+    mock_virt_rc = -EBUSY;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EBUSY && !f.devices[2].in_use);
+    mock_virt_rc = 0;
+    virtual_display = false;
 
     /* A registered GPU that is not attached has no instance: nothing is opened, as in stock
      * (nvkms-rm.c OpenDevice), although its open would succeed. */
     mock_instances[0] = ~0U;
     req->rm_device_id = 0U;
     opens = 0;
-    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV && !f.devices[3].in_use && opens == 0);
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV && !f.devices[2].in_use && opens == 0);
     virtual_display = true;
-    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV && !f.devices[3].in_use && opens == 0);
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV && !f.devices[2].in_use && opens == 0);
     virtual_display = false;
 
     /* 4. A, B and C had instances 0, 1 and 2. A was removed, so C took its place in the
@@ -4991,13 +5001,13 @@ int main(void) {{
     assert(kms_find_device_instance(0U, &inst) == -ENODEV);
     req->rm_device_id = 1U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
-    assert(f.devices[3].kms_dev == &mock_dev_b && f.devices[3].table_index == 7U);
+    assert(f.devices[2].kms_dev == &mock_dev_b && f.devices[2].table_index == 7U);
     req->rm_device_id = 0U;
-    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV && !f.devices[4].in_use);
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV && !f.devices[3].in_use);
     /* B was detached after the lookup, and the open attached it as another instance. */
     req->rm_device_id = 1U;
     mock_reattached_as = 0U;
-    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV && !f.devices[4].in_use && closes == 1);
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV && !f.devices[3].in_use && closes == 1);
     /* DRM grants and revokes name B by its table index (7), not by its instance (1). */
     assert(kms_grant_permissions(&mock_dev_b, 1U, 3, 2U, 2U) == 0 && perm_index == 7U);
     perm_index = ~0U;

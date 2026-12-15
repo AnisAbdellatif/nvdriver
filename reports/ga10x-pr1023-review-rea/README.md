@@ -16,7 +16,7 @@ and powers the GPU down again. Everything below, and every test of it, concerns 
 says otherwise. Suspending after use needs: the reference dropped while the worker is parked, GSP-RM unloaded and
 booted again around each suspend (which also zeroes the client heap again), and validation on hardware.
 
-## Default mode (`rm_init_dynamic_power_management`, 0xd74380) `[A]`: matches
+## Default mode (`rm_init_dynamic_power_management`, 0xd74380) `[A]`: matches, except the battery check
 
 - regkey 3 (default): chip = `(pmc_boot_42 >> 20) & 0x3ff`; above 0x171 and (`nv_is_chassis_notebook` or
   `nv_acpi_is_battery_present`) gives FINE (2), otherwise NEVER (d743f6..d7441f, d74690..d746ef). The third input,
@@ -25,7 +25,9 @@ booted again around each suspend (which also zeroes the client heap again), and 
 - `nvp+0x238` keeps the regkey, `nvp+0x1f0` the mode; unknown values give NEVER plus a log line.
 - `nv_allow_runtime_suspend` is called only for mode FINE chosen by regkey 3 (d74507, d74658..d7466a).
 
-`rtd3_pm::rtd3_init_policy` does the same.
+`rtd3_pm::rtd3_init_policy` does the same with one different input: stock's `nv_acpi_is_battery_present` walks the ACPI
+batteries and reads their type from `_BIX` / `_BIF`, while `nv_rs_battery_present` only looks for a PNP0C0A device. On a
+GA102+ machine that is no notebook, a PNP0C0A device that stock would reject gives FINE here and NEVER on stock.
 
 ## `_PR3` lookup `[S]`: matches
 
@@ -118,7 +120,7 @@ So the number is RM's, given at attach, and only attached GPUs are looked at. He
 and `nv_rs_modeset_gpu_of_instance` read it from the RM API's GPU table. Before, the position in the registry was
 used: a removal moves the last entry into the gap, so class `0x80` and ALLOC_DEVICE could name another GPU.
 One difference stays, as on master: an ALLOC_DEVICE id that no GPU has and that is not below the number of GPUs opens
-the virtual display device, or succeeds with zero displays when `virtual_display=0`.
+the virtual display device, unless `virtual_display=0`.
 
 ### Number of a GPU in the NVKMS state tables `[S]`
 The owner, permission and setting tables are indexed by a number the modeset module gives a GPU
@@ -133,7 +135,7 @@ object. Reasoned from the source and tested in `tests/vm/test_modeset_dp_dsc.py`
 | removed, last device closed | nobody | free; cleared when it is given out again |
 | all 32 numbers taken | - | a GPU without one gets -ENOSPC, and the open is undone |
 
-An ALLOC_DEVICE reply without a device behind it (`virtual_display=0`) has no number, so it holds none of that state.
+Every ALLOC_DEVICE handle has a device behind it, and so a number: without one the call fails.
 
 ## GPUs that never have a display: matches `[A]`
 
