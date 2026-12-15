@@ -1920,7 +1920,7 @@ def guest_devices(qemu_cmd: Sequence[str]) -> List[str]:
     """The -machine and -device values of a QEMU command: which host card sits at which slot of which virtual
     root port or switch port, i.e. what fixes the guest PCI addresses. Recorded in `config` so a comparison can
     tell that two arms gave the same guest address to the same card."""
-    return [v for a, v in zip(qemu_cmd, qemu_cmd[1:]) if a in ("-machine", "-device")]
+    return [v for a, v in zip(qemu_cmd, qemu_cmd[1:], strict=False) if a in ("-machine", "-device")]
 
 
 def run_qemu_streaming(
@@ -2565,7 +2565,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
     companions: Dict[str, List[str]] = {}
     if args.with_companions:
-        companions = {bdf: [m for m in plan if m != bdf] for bdf, plan in zip(bdfs, plans)}
+        companions = {bdf: [m for m in plan if m != bdf] for bdf, plan in zip(bdfs, plans, strict=True)}
     pidfile = run_dir / "qemu.pid"
     qemu_cmd = build_qemu_cmd(
         bdfs,
