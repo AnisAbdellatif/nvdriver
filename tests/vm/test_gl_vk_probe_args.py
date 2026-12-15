@@ -2,7 +2,6 @@
 """Argument handling of tools/ioctl_capture/desktop_gl_vk_probe.c, via --dry-run (opens no device)."""
 import os
 import subprocess
-import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
