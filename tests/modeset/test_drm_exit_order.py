@@ -1013,10 +1013,11 @@ static int commit_head(void *k, struct nv_rs_kms_head_commit *c)
 }
 static int quiesce_scanout(void *k) { (void)k; quiesces++; return quiesce_rc; }
 struct nv_rs_kms_device;
-static int validate_rc;
+static int validate_rc, validates;
 static int validate_mode(void *k, u32 dpy_id, u32 type, u32 sor, const struct nv_rs_kms_mode_timings *m, u32 fmt)
 {
     assert(k && dpy_id == 4 && type == 2 && sor == 1 && m->hdisplay == 1920 && fmt == 24);
+    validates++;
     return validate_rc;
 }
 static struct { int (*commit_head)(void *, struct nv_rs_kms_head_commit *); int (*quiesce_scanout)(void *);
@@ -1176,6 +1177,14 @@ int main(int argc, char **argv)
         ps.fb = &many[3].base; /* an fb that is already pinned needs no disable */
         nv_rs_crtc_atomic_flush(&c.base, &state);
         assert(commits == 17 && offs == 25);
+        /* The disable timed out, so the head may be dark: its retry must not validate again. */
+        ps.fb = &many[29].base; crtc_state.event = &ev;
+        nv_rs_crtc_atomic_flush(&c.base, &state);
+        assert(commits == 17 && offs == 26 && c.pending_commit.mode_validated);
+        validates = 0; validate_rc = -EINVAL;
+        nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+        assert(validates == 0 && commits == 17 && offs == 27 && c.has_pending_commit && nodes == 16);
+        offs = 25;
         /* Nothing that can fail may follow the disable: the head stays on and every pin is kept. */
         off_rc = 0;
         for (i = 0; i < 6; i++) {

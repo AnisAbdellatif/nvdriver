@@ -3522,7 +3522,8 @@ static bool nv_rs_head_is_off(int disable_rc)
 }
 
 /* Allocation and mode validation come before the forced disable, so failing them leaves the head
- * on; mode_validated keeps the relight from validating (and allocating) again. Two later failures
+ * on; mode_validated keeps the relight, and a retry after a disable that timed out, from validating
+ * (and allocating) again. Two later failures
  * can leave it dark until the next flip retries: a disable that times out after queuing the detach,
  * and link training when the head is lit again. Neither can be tested before the disable.
  * The caller unreserves `spare` on failure too. */
@@ -3556,8 +3557,10 @@ static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
 
 		/* Relighting the head is a full modeset: refuse here what that would refuse, while
 		 * the head is still on. The confirmed disable leaves both channels drained. */
-		rc = nv_kms.validate_mode(kms_dev, next->dpy_id, next->connector_type,
+		rc = next->mode_validated ? 0 :
+		     nv_kms.validate_mode(kms_dev, next->dpy_id, next->connector_type,
 					  next->sor_index, &next->mode, next->fb_format);
+		next->mode_validated = rc == 0;
 		memset(&off, 0, sizeof(off));
 		off.head = nv_crtc->head;
 		if (rc == 0 && !nv_rs_head_is_off(nv_kms.commit_head(kms_dev, &off)))
@@ -3566,7 +3569,6 @@ static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
 			return rc;
 		nv_rs_crtc_clear_inflight_locked(nv_crtc);
 		nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);
-		next->mode_validated = 1;
 	}
 	return 0;
 }

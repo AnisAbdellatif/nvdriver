@@ -1946,7 +1946,6 @@ static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
 }
 """ + "\n".join((
         extract_function(source, "static void kms_dma_release("),
-        extract_function(source, "static void kms_dp_log_dropped_cleanup(u32 gpu_id, u32 sink, u32 fec, u32 fec_ready, u32 power_off)\n{"),
         extract_function(source, "static void kms_retained_session_release("),
         extract_function(source, "static void kms_retire_retained_sessions("),
     ))
@@ -2364,10 +2363,12 @@ int main(void) {{
         retain_fn = extract_function(source, "static void kms_dp_retain_pending_cleanups(")
         close_fn = extract_function(source, "static void kms_close_device(")
         adopt_fn = extract_function(source, "static void kms_dp_adopt_retained_cleanups_locked(")
+        log_dropped_fn = extract_function(source, "static void kms_dp_log_dropped_cleanup(u32 gpu_id, u32 sink, u32 fec, u32 fec_ready, u32 power_off)\n{")
         settle_fn = extract_function(source, "static void kms_dp_settle_removed_gpu_locked(u32 gpu_id)\n{")
         harness = f"""
 #include <assert.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -2381,8 +2382,21 @@ typedef int64_t s64;
 #define __iomem
 #define __user
 #define U64_MAX (~0ULL)
-static u32 warns;
-#define pr_warn(...) ((void)warns++)
+static u32 warns, drop_n, dropped[16][5]; /* gpu_id and the four masks of each dropped-cleanup line */
+static void pr_warn(const char *fmt, ...)
+{{
+    va_list ap;
+
+    warns++;
+    if (!strstr(fmt, "dropping display cleanup"))
+        return;
+    va_start(ap, fmt);
+    assert(drop_n < 16U);
+    for (int i = 0; i < 5; i++)
+        dropped[drop_n][i] = va_arg(ap, u32);
+    drop_n++;
+    va_end(ap);
+}}
 #define READ_ONCE(x) (x)
 #define pr_err(...) ((void)0)
 #define NV_RS_KMS_MAX_HEADS   4U
@@ -2589,6 +2603,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {close_dependencies(source)}
 {close_fn}
 {adopt_fn}
+{log_dropped_fn}
 {settle_fn}
 
 static struct nv_rs_kms_device *make_dev(u32 *bar0, u32 *pb) {{
@@ -2786,12 +2801,14 @@ int main(void) {{
         mock_teardown_ok = ok != 0U;
         mock_power_off_rc = ok ? 0 : -5;
         d7->dsc_teardown_sink_mask = 0x0800U;
-        d7->dsc_pending_power_off_mask = 0x0800U | 0x1000U | 0x2000U | 0x8000U;
+        d7->dsc_pending_power_off_mask = 0x0800U | 0x1000U | 0x2000U | 0x8000U | 0x0200U;
         d7->heads[1].hw_active = true; /* leaked with DSC scanout on: its link must not be touched */
         d7->heads[1].hw_dsc_enabled = true;
         d7->heads[1].hw_dpy_id = 0x2000U;
         d7->heads[2].hw_scanout_live = true; /* Core detached, Window not confirmed */
         d7->heads[2].hw_dpy_id = 0x8000U;
+        d7->heads[3].hw_detach_pending = true; /* Core detach not confirmed */
+        d7->heads[3].hw_dpy_id = 0x0200U;
         other->gpu_id = 0x20U;
         other->dsc_teardown_sink_mask = 0x0800U;
         gone->gpu_removed = true; /* an older instance with this gpu_id: never programmed */
@@ -2813,12 +2830,17 @@ int main(void) {{
         rs->unquiesced_sink_mask = rs->unquiesced_power_off_mask = 0x4000U;
         list_add_tail(&rs->link, &nv_rs_retained_session_list);
 
+        /* d7, then rs.  What a head may still scan is always left; the rest only when RM fails. */
+        const u32 left[2][2][5] = {{
+            {{ {{ 0x10U, 0x2800U, 0x2400U, 0x2000U, 0xbe00U }}, {{ 0x10U, 0x4000U, 0U, 0U, 0x4000U }} }},
+            {{ {{ 0x10U, 0x2000U, 0x2000U, 0x2000U, 0xa200U }}, {{ 0x10U, 0x4000U, 0U, 0U, 0x4000U }} }} }};
         u32 w = warns;
+        drop_n = 0U;
         kms_dp_settle_removed_gpu_locked(0x10U);
-        assert(warns == w + 1U); /* 0x2000 and 0x8000 are always left; plus all others when RM fails */
+        assert(warns == w + 2U && drop_n == 2U && memcmp(dropped, left[ok], sizeof(left[ok])) == 0);
         for (u32 ei = 0U; ei < ev_n; ei++)
             assert((ev_log[ei] == EV_DSC_TEARDOWN || ev_log[ei] == EV_PWR_OFF) &&
-                   (ev_arg[ei] & (0x2000U | 0x8000U | 0x4000U)) == 0U);
+                   (ev_arg[ei] & (0x2000U | 0x8000U | 0x4000U | 0x0200U)) == 0U);
         assert(ev_n == (ok ? 6U : 3U)); /* 0x0400, 0x0800 and 0x1000; power-off only after the teardown */
         assert(kms_dp_pending_dsc_mask(d7) == 0U && d7->dsc_pending_power_off_mask == 0U);
         assert(other->dsc_teardown_sink_mask == 0x0800U && gone->dsc_pending_power_off_mask == 0x4000U);
@@ -2827,6 +2849,8 @@ int main(void) {{
 
         d7->gpu_removed = true;
         ev_n = 0U;
+        kms_dp_settle_removed_gpu_locked(0x10U); /* nothing is tried or logged twice */
+        assert(ev_n == 0U && drop_n == 2U);
         kms_close_device(d7);
         assert(ev_n == 1U && ev_log[0] == EV_IOUNMAP && !nv_rs_retained_dsc_cleanups[0].active);
 
@@ -2835,7 +2859,7 @@ int main(void) {{
         mock_free_root_st = 0x57U;
         w = warns;
         kms_retire_retained_sessions(0x10U, true);
-        assert(list_empty(&nv_rs_retained_session_list) && dma_free_calls == 1U && warns == w + 1U);
+        assert(list_empty(&nv_rs_retained_session_list) && dma_free_calls == 1U && warns == w);
         kms_dp_adopt_retained_cleanups_locked(next);
         assert(kms_dp_pending_dsc_mask(next) == 0U && next->dsc_pending_power_off_mask == 0U);
         assert(next->heads[0].hw_pending_cleanup_dpy_mask == 0U);

@@ -193,8 +193,8 @@ struct nv_rs_kms_head_commit {
 	u32 sor_index;
 	u8  enable;
 	u8  tearing;
-	/* This mode passed validate_mode() and the caller then turned the head off to apply it:
-	 * commit_head() must not refuse it again while the head is dark. */
+	/* This mode passed validate_mode() before the caller asked for the head to go off to apply
+	 * it: commit_head() must not refuse it again while the head may be dark. */
 	u8  mode_validated;
 	u8  pad[1];
 	struct nv_rs_kms_mode_timings mode;

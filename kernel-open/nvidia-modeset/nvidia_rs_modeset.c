@@ -827,7 +827,7 @@ struct nv_rs_kms_retained_session {
 	struct list_head link;
 	struct list_head retiring_link;
 	bool retiring;
-	bool gpu_removed;	/* its sink cleanup may no longer reach a device of this gpu_id */
+	bool gpu_removed;	/* its sink cleanup was logged and dropped, the masks only gate a reopen */
 	u64 seq;
 	u32 gpu_id;
 	u32 h_client;
@@ -1844,7 +1844,7 @@ static void kms_dp_retain_pending_cleanups(struct nv_rs_kms_device *dev,
  * the firmware stopped.  The record can go, but the sink-side work it still holds cannot: a stopped
  * firmware proves nothing about whether the monitor was told to disable DSC or FEC, or to power
  * off, so those masks move to the retained-DSC table where the next device on this GPU adopts them
- * and retries the link work, unless the GPU was removed since (gpu_id may name another one then).
+ * and retries the link work, unless the GPU was removed since (removal logged and dropped them).
  * The caller has already marked the record retiring and linked it into
  * the retiring list, so a concurrent open cannot pick the same record. */
 static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
@@ -1857,12 +1857,7 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 	list_del_init(&s->retiring_link);
 	spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 	list_del_init(&s->link);
-	if (s->gpu_removed)
-		kms_dp_log_dropped_cleanup(s->gpu_id, s->unquiesced_sink_mask,
-					   s->unquiesced_fec_mask,
-					   s->unquiesced_fec_ready_mask,
-					   s->unquiesced_power_off_mask);
-	else
+	if (!s->gpu_removed)
 		kms_dp_retain_masks_locked(s->gpu_id, s->unquiesced_sink_mask,
 					   s->unquiesced_fec_mask,
 					   s->unquiesced_fec_ready_mask,
@@ -2143,10 +2138,14 @@ static void kms_dp_settle_removed_gpu_locked(u32 gpu_id)
 					   r->power_off_mask);
 		memset(r, 0, sizeof(*r));
 	}
-	/* Still gates a reopen until RM confirms its client is gone; only the replay is cancelled. */
+	/* Still gates a reopen until RM confirms its client is gone; only the replay is cancelled.
+	 * Logged here: RM may never confirm, and module exit frees the record as it is. */
 	list_for_each_entry(s, &nv_rs_retained_session_list, link) {
-		if (s->gpu_id == gpu_id)
-			s->gpu_removed = true;
+		if (s->gpu_id != gpu_id || s->gpu_removed)
+			continue;
+		kms_dp_log_dropped_cleanup(gpu_id, s->unquiesced_sink_mask, s->unquiesced_fec_mask,
+					   s->unquiesced_fec_ready_mask, s->unquiesced_power_off_mask);
+		s->gpu_removed = true;
 	}
 }
 
