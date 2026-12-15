@@ -329,6 +329,51 @@ u32 dither(u32 t, u32 a, u32 dp, u32 bpc) { return nvdisp_dither_control(t, a, d
         for off, name in ((0x440, "ILUT_CONTROL"), (0x444, "CTX_DMA_ILUT"), (0x448, "OFFSET_ILUT")):
             self.assertEqual(self.define(f"NVDISP_WIN_SET_{name}"), off)
 
+    def test_window_composition_unbinds_the_ilut_before_bypass(self):
+        # Stock flip with bypassComposition: SetILUTSurfaceAddress(NULL, 0), then BYPASS.
+        c = function(self.src, "static int kms_hw_commit_head(")
+        start = c.index("if (dev->caps.window_channel_class >= 0xc57eU && !dev->identity_lut_ready)")
+        body = c[start:c.rindex("if (dev->caps.window_channel_class >= 0xc57eU)", start, c.index("u32 fi;", start))]
+        names = sorted(set(re.findall(r"\bNVDISP_\w+", body)))
+        defs = "\n".join(f"#define {n} {self.define(n):#x}U" for n in names)
+        harness = """
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef unsigned int u32;
+%s
+#define NV_KMS_H_LUT_CTX 0x777U
+#define NV_DRM_FMT_ABGR16161616F 1U
+#define NV_DRM_FMT_XBGR16161616F 2U
+#define nvdisp_pb_push1(pb, put, m, d) ((void)(pb), (void)(put), (void)printf("%%x %%x\\n", (m), (d)))
+struct dev { struct { u32 window_channel_class; } caps; bool identity_lut_ready; int win_pb[1]; u32 win_put[1]; };
+int main(int argc, char **argv) {
+    struct dev d = { .caps = { (u32)strtoul(argv[1], 0, 16) }, .identity_lut_ready = argv[2][0] == '1' }, *dev = &d;
+    struct { u32 fb_format; } c = { (u32)atoi(argv[3]) }, *commit = &c;
+    int head = 0;
+    (void)argc; (void)commit;
+    %s
+    return 0;
+}
+""" % (defs, body)
+        c3 = [(0x2ec, 0x80), (0x2f0, 0), (0x2f4, 0x11)]
+        cases = {
+            ("c67e", "0", "0"): [(0x444, 0), (0x448, 0), (0x2ec, 0x10000)],
+            ("c57e", "0", "1"): [(0x444, 0), (0x448, 0), (0x2ec, 0x10000)],
+            ("c97e", "0", "0"): [(0x688, 0), (0x68c, 0), (0x2ec, 0x10000)],
+            ("c67e", "1", "0"): [(0x440, 0x40508), (0x444, 0x777), (0x448, 0)] + c3,
+            ("c67e", "1", "1"): [(0x444, 0), (0x448, 0)] + c3,
+            ("c37e", "0", "0"): c3,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = str(Path(tmp) / "comp")
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", exe],
+                           input=harness, text=True, check=True)
+            for args, want in cases.items():
+                with self.subTest(args=args):
+                    out = subprocess.run([exe, *args], capture_output=True, text=True, check=True).stdout
+                    self.assertEqual([tuple(int(x, 16) for x in l.split()) for l in out.splitlines()], want)
+
     def test_head_method_bases_follow_the_class_stride(self):
         # C97D+ heads are 0x800 apart: no head base may be built with a fixed 0x400 stride.
         self.assertIsNone(re.search(r"0x2000U \+ [^;]*\* 0x400U", self.src))

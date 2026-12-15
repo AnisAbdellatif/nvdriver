@@ -573,6 +573,8 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_WIN_SET_ILUT_CONTROL    0x0440U
 #define NVDISP_WIN_SET_CTX_DMA_ILUT    0x0444U
 #define NVDISP_WIN_SET_OFFSET_ILUT     0x0448U
+#define NVDISP_WIN_SET_SURF_HI_ILUT    0x0688U /* NVC97E+ */
+#define NVDISP_WIN_SET_SURF_LO_ILUT    0x068cU /* NVC97E+ */
 /* Stock 580 default LUT surface (NVEvoLutDataRec, nvkms-types.h): base[1029] then output[1029]
  * aligned to 0x100, 8-byte entries, so sizeof() carries tail padding to 0x4200;
  * AllocLutSurfaceEvoInVidmem allocates (sizeof + 63) & ~63. */
@@ -6747,8 +6749,15 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * (DIRECT10, 1029 entries, base LUT at offset 0) for non-FP16 formats,
 		 * unbinds it for FP16, then UpdateCompositionC3 (0x80/0/0x11).  Without a
 		 * LUT surface this writes the BYPASS form stock uses for console restore
-		 * (EvoBypassCompositionC5, COMPOSITION_CONTROL_BYPASS 0x00010000). */
+		 * (EvoBypassCompositionC5, COMPOSITION_CONTROL_BYPASS 0x00010000), after
+		 * unbinding the ILUT as EvoFlipC5Common does: an earlier flip may have bound it. */
 		if (dev->caps.window_channel_class >= 0xc57eU && !dev->identity_lut_ready) {
+			bool c9 = dev->caps.window_channel_class >= 0xc97eU;
+
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					c9 ? NVDISP_WIN_SET_SURF_HI_ILUT : NVDISP_WIN_SET_CTX_DMA_ILUT, 0U);
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					c9 ? NVDISP_WIN_SET_SURF_LO_ILUT : NVDISP_WIN_SET_OFFSET_ILUT, 0U);
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_COMP_CTRL, 0x00010000U);
 		} else {
