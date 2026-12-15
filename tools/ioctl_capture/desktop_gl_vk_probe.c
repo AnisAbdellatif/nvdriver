@@ -8,8 +8,11 @@
  *   gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl
  *
  * Usage:
- *   desktop-gl-vk-probe [drm_render_node] [--egl-device] [--only-gles|--only-vk]
- *                       [--expect-renderer <substring>]
+ *   desktop-gl-vk-probe [drm_render_node] [--egl-device] [--only-gles|--only-vk|--with-vk]
+ *                       [--expect-renderer <substring>] [--dry-run]
+ * A bare invocation (or a render node alone) is GBM GLES only. Vulkan selects its own device, so it
+ * runs only when asked: --only-vk, or --with-vk for GLES followed by Vulkan (neither takes a render node).
+ * --dry-run validates the arguments, prints the plan and exits without opening any device.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -1445,19 +1448,20 @@ int main(int argc, char **argv)
     const char *expect_renderer = NULL;
     int use_egl_device = 0;
     int run_gles = 1;
-    int run_vk = 1;
+    int run_vk = 0; /* opt-in: Vulkan picks its own device, a bare run stays GLES only as before */
+    int dry_run = 0;
     int pos = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--expect-renderer") == 0) {
             if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
-                fprintf(stderr, "usage: %s [drm_render_node (GBM GLES only)] [--egl-device] [--only-gles|--only-vk] [--expect-renderer <substring>]\n", argv[0]);
+                fprintf(stderr, "usage: %s [drm_render_node (GBM GLES only)] [--egl-device] [--only-gles|--only-vk|--with-vk] [--expect-renderer <substring>] [--dry-run]\n", argv[0]);
                 return 2;
             }
             expect_renderer = argv[++i];
         } else if (strncmp(argv[i], "--expect-renderer=", 18) == 0) {
             if (argv[i][18] == '\0') {
-                fprintf(stderr, "usage: %s [drm_render_node (GBM GLES only)] [--egl-device] [--only-gles|--only-vk] [--expect-renderer <substring>]\n", argv[0]);
+                fprintf(stderr, "usage: %s [drm_render_node (GBM GLES only)] [--egl-device] [--only-gles|--only-vk|--with-vk] [--expect-renderer <substring>] [--dry-run]\n", argv[0]);
                 return 2;
             }
             expect_renderer = argv[i] + 18;
@@ -1466,6 +1470,11 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--only-gles") == 0) {
             run_gles = 1;
             run_vk = 0;
+        } else if (strcmp(argv[i], "--with-vk") == 0) {
+            run_gles = 1;
+            run_vk = 1;
+        } else if (strcmp(argv[i], "--dry-run") == 0) {
+            dry_run = 1;
         } else if (strcmp(argv[i], "--only-vk") == 0) {
             run_gles = 0;
             run_vk = 1;
@@ -1481,16 +1490,13 @@ int main(int argc, char **argv)
         }
     }
 
-    if (pos > 0 && (!run_gles || use_egl_device)) {
-        fprintf(stderr, "the positional render node applies only to the GBM GLES path; it cannot be honored with --only-vk or --egl-device\n");
+    if (pos > 0 && (!run_gles || run_vk || use_egl_device)) {
+        fprintf(stderr, "the positional render node applies only to the GBM GLES path; it cannot be honored with --only-vk, --with-vk or --egl-device\n");
         return 2;
     }
-    /* legacy form `probe <render_node>` was GBM GLES only; Vulkan picks its own device, so it stays opt-in
-     * for a pinned node (use the wrapper or --only-vk without a node for Vulkan). */
-    int vk_skip = 0;
-    if (pos > 0 && run_gles && run_vk) {
-        run_vk = 0;
-        vk_skip = 1;
+    if (dry_run) {
+        printf("plan: gles=%d vk=%d egl_device=%d node=%s\n", run_gles, run_vk, use_egl_device, drm_path);
+        return 0;
     }
     int gles_rc = 0;
     int vk_rc = 0;
@@ -1502,8 +1508,6 @@ int main(int argc, char **argv)
     /* stop policy: a failed GLES result is final, no further driver work in the same run */
     if (run_vk && gles_rc != 0)
         printf("vk_result=SKIP reason=gles_failed\n");
-    else if (vk_skip)
-        printf("vk_result=SKIP reason=positional_render_node_is_gles_only\n");
     if (run_vk && gles_rc == 0) {
         vk_rc = test_vulkan(expect_renderer);
     }

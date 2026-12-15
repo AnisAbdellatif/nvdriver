@@ -109,6 +109,7 @@ else
 fi
 step result_gate python3 tests/vm/test_result_gate.py
 step desktop_output_route python3 tests/vm/test_desktop_output_route.py
+step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
 # A fresh tree needs the compat32 probe before the live control test can run.
 if [ "$SKIP_LIVE" = "1" ]; then
     skip_step live "--offline / NV_RS_SKIP_LIVE=1"
