@@ -9,6 +9,7 @@ import unittest
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
 MOCK = r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,12 @@ int main(void) {
     assert(nv_rs_conn_detect(&virt.base, true) == connector_status_connected && virt.info.is_virtual == 1);
     count = 1;
     assert(nv_rs_conn_detect(&virt.base, true) == connector_status_disconnected && virt.info.is_virtual == 0);
+    /* A failed query keeps the last state; a removed GPU (-ENODEV) has nothing connected. */
+    struct nv_rs_drm_connector gone = { .base.dev = &dev, .info = {4, 1, 1, 3, 0} };
+    query_error = -5;
+    assert(nv_rs_conn_detect(&gone.base, true) == connector_status_connected);
+    query_error = -ENODEV;
+    assert(nv_rs_conn_detect(&gone.base, true) == connector_status_disconnected);
 }
 '''
 

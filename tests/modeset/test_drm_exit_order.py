@@ -326,6 +326,107 @@ int main(void) {
 """
 
 
+REMOVED_OPS_HARNESS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef uint8_t u8;
+#define READ_ONCE(x) (x)
+#define __iomem
+#define __force
+#define NV_KMS_H_DEVICE 1U
+#define NV_KMS_H_SUBDEVICE 2U
+struct page { int r; };
+struct list_head { struct list_head *next, *prev; };
+#define LIST_HEAD(n) struct list_head n = { &n, &n }
+#define spin_lock_irqsave(l, f) ((void)(l), (void)(f))
+#define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
+#define list_splice_init(a, b) ((void)(a), (void)(b))
+#define list_for_each_entry_safe(pos, n, head, member) for ((pos) = NULL, (n) = NULL; (pos) || (n); )
+#define list_del(l) ((void)(l))
+struct nv_rs_kms_memory { u32 page_count; u8 is_vidmem; u64 vram_token, bar1_phys, bar1_cookie;
+                          u32 rm_mem_handle, rm_ctxdma_handle; u64 sysmem_pin_token; struct page **pages;
+                          void *kmap_addr; };
+struct nv_rs_kms_mem_entry { struct nv_rs_kms_memory mem; };
+struct nv_rs_kms_semsurf_waiter { struct list_head link; };
+struct nv_rs_kms_semsurf { int lock; struct list_head waiters; u32 rm_client, rm_max_mem_handle, rm_sem_mem_handle,
+                           rm_semsurf_handle; u64 *values; };
+struct nv_rs_kms_mode_timings { int unused; };
+typedef struct { int v; } atomic_t;
+#define atomic_set(a, x) ((a)->v = (x))
+#define atomic_xchg(a, x) ({ int _o = (a)->v; (a)->v = (x); _o; })
+struct nv_rs_kms_head_state { int vblank_work_lock, vblank_work; atomic_t hw_vblank_seen, vblank_enabled; };
+static int queued, nv_rs_kms_wq_obj, *nv_rs_kms_wq = &nv_rs_kms_wq_obj;
+#define queue_delayed_work(wq, w, d) ((void)(wq), (void)(w), (void)(d), queued++)
+#define kms_vblank_delay_jiffies(hs) ((void)(hs), 1)
+struct nv_rs_kms_device { u32 gpu_id, h_client, num_heads; bool gpu_removed; struct nv_rs_kms_head_state heads[1]; };
+static int locked, nv_rs_kms_lock;
+#define mutex_lock(m) ((void)(m), locked++)
+#define mutex_unlock(m) ((void)(m), locked--)
+static int rm_frees, vram_frees, unmaps, zaps, iounmaps, vunmaps, puts, pin_releases, syncs, validated;
+static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { (void)m; zaps++; }
+static void iounmap(void *p) { (void)p; iounmaps++; }
+static void vunmap(void *p) { (void)p; vunmaps++; }
+static void put_page(struct page *p) { (void)p; puts++; }
+static void kvfree(const void *p) { free((void *)p); }
+static void kfree(const void *p) { free((void *)p); }
+static void nv_rs_rmapi_os_release_kms_pages(u64 t) { (void)t; pin_releases++; }
+static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *e) { (void)e; syncs++; }
+static void nv_rs_modeset_bar1_unmap(u32 g, u64 c) { (void)g; (void)c; unmaps++; }
+static void nv_rs_modeset_vram_free(u32 g, u64 t) { (void)g; (void)t; vram_frees++; }
+static void kms_rm_free(u32 c, u32 p, u32 h) { (void)c; (void)p; (void)h; rm_frees++; }
+static int kms_validate_mode_locked(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c,
+                                    const struct nv_rs_kms_mode_timings *m, u32 f) {
+    (void)d; (void)a; (void)b; (void)c; (void)m; (void)f; assert(locked == 1); validated++; return 0;
+}
+%s
+static struct nv_rs_kms_mem_entry *vid_entry(void) {
+    struct nv_rs_kms_mem_entry *e = calloc(1, sizeof(*e));
+    e->mem = (struct nv_rs_kms_memory){ .is_vidmem = 1, .vram_token = 5, .bar1_cookie = 6, .bar1_phys = 7,
+                                        .rm_mem_handle = 8, .rm_ctxdma_handle = 9, .kmap_addr = e };
+    return e;
+}
+static struct nv_rs_kms_mem_entry *sys_entry(void) {
+    struct nv_rs_kms_mem_entry *e = calloc(1, sizeof(*e));
+    e->mem = (struct nv_rs_kms_memory){ .page_count = 1, .pages = calloc(1, sizeof(struct page *)),
+                                        .sysmem_pin_token = 3, .rm_mem_handle = 8, .rm_ctxdma_handle = 9 };
+    e->mem.pages[0] = (struct page *)e;
+    return e;
+}
+static struct nv_rs_kms_semsurf *semsurf(void) {
+    struct nv_rs_kms_semsurf *ss = calloc(1, sizeof(*ss));
+    ss->rm_client = 4; ss->rm_sem_mem_handle = 1; ss->rm_max_mem_handle = 2; ss->rm_semsurf_handle = 3;
+    ss->values = calloc(1, 8);
+    return ss;
+}
+int main(void) {
+    struct nv_rs_kms_device dev = { .gpu_id = 1, .h_client = 4, .num_heads = 1, .gpu_removed = true };
+    struct nv_rs_kms_mode_timings mode = { 0 };
+    /* Removed: CPU-side state goes, RM handles, VRAM and BAR1 cookies are leaked with the instance. */
+    kms_free_memory_entry(&dev, vid_entry());
+    kms_free_memory_entry(&dev, sys_entry());
+    kms_semsurf_destroy(&dev, semsurf());
+    assert(rm_frees == 0 && vram_frees == 0 && unmaps == 0);
+    assert(zaps == 1 && iounmaps == 1 && puts == 1 && pin_releases == 1 && syncs == 2);
+    assert(kms_validate_mode(&dev, 1, 0, 0, &mode, 0) == -ENODEV && validated == 0 && locked == 0);
+    assert(kms_enable_vblank(&dev, 0) == -ENODEV && queued == 0 && dev.heads[0].vblank_enabled.v == 0);
+    /* Live: the same calls release everything. */
+    dev.gpu_removed = false;
+    kms_free_memory_entry(&dev, vid_entry());
+    kms_free_memory_entry(&dev, sys_entry());
+    kms_semsurf_destroy(&dev, semsurf());
+    assert(rm_frees == 2 + 2 + 3 && vram_frees == 1 && unmaps == 1);
+    assert(kms_validate_mode(&dev, 1, 0, 0, &mode, 0) == 0 && validated == 1 && locked == 0);
+    assert(kms_enable_vblank(&dev, 0) == 0 && queued == 1 && dev.heads[0].vblank_enabled.v == 1);
+    return 0;
+}
+"""
+
+
 class GpuRemovalLeak(unittest.TestCase):
     """A session or DRM device leaked at GPU removal or module exit is never reused or called back."""
 
@@ -375,6 +476,22 @@ class GpuRemovalLeak(unittest.TestCase):
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                            input=REMOVED_IOCTL_HARNESS.replace("%s", body), text=True, check=True)
             subprocess.run([str(exe)], check=True)
+        ops = "\n".join(fn(sig) for sig in ("static void kms_free_memory_entry(", "static void kms_semsurf_destroy(",
+                                             "static int kms_validate_mode(struct", "static int kms_enable_vblank("))
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "removed_ops"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                           input=REMOVED_OPS_HARNESS.replace("%s", ops), text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+        # The remaining RM-reaching ops refuse a removed session before any RM call.
+        for sig, guard in (("static struct nv_rs_kms_memory *kms_alloc_memory(", "READ_ONCE(dev->gpu_removed)"),
+                           ("static struct nv_rs_kms_memory *kms_import_memory_fd(", "READ_ONCE(dev->gpu_removed)"),
+                           ("static int kms_export_memory_fd(", "READ_ONCE(dev->gpu_removed)"),
+                           ("static int kms_export_dmabuf_sgt_fd(", "READ_ONCE(dev->gpu_removed)"),
+                           ("static struct nv_rs_kms_semsurf *kms_semsurf_import(", "!READ_ONCE(dev->gpu_removed)")):
+            op = fn(sig)
+            first_rm = min(i for i in (op.find("kms_rm_"), op.find("nv_rs_modeset_")) if i >= 0)
+            self.assertLess(op.index(guard), first_rm, sig)
         # The read-only RM helpers refuse a removed session before their first RM call.
         for sig, first_rm in (("static int kms_query_connectors(", "kms_rm_control("),
                               ("static int kms_get_edid(", "kms_rm_control(")):

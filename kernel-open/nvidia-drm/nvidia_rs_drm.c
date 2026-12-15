@@ -3491,8 +3491,13 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 
 		conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*conns), GFP_KERNEL);
 		if (conns) {
-			if (nv_kms.query_connectors(nv_dev->kms_dev, conns,
-						    NV_RS_KMS_MAX_CONNECTORS, &count) == 0) {
+			int rc = nv_kms.query_connectors(nv_dev->kms_dev, conns,
+							 NV_RS_KMS_MAX_CONNECTORS, &count);
+
+			/* -ENODEV: the GPU is gone, nothing is behind any connector. */
+			if (rc == -ENODEV)
+				nv_conn->info.connected = 0;
+			if (rc == 0) {
 				for (i = 0; i < count; i++) {
 					if (conns[i].dpy_id == nv_conn->info.dpy_id) {
 						nv_conn->info.connected = conns[i].connected;

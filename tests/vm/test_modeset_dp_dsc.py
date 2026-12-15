@@ -2893,8 +2893,10 @@ static u32 conn_sample_seq = 0U;
 static u32 first_sample_val = 0U;
 static u32 second_sample_val = 0U;
 
+static u32 rm_calls_total = 0U;
 static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32 size) {{
     (void)h_client; (void)h_object; (void)size;
+    rm_calls_total++;
     /* Independently verify production wire opcodes (0x00730107 GET_SUPPORTED, 0x00730108 GET_CONNECT_STATE). */
     if (cmd == 0x00730107U) {{
         ((struct nv0073_get_supported_params *)params)->display_mask = mock_supported_mask;
@@ -2958,6 +2960,11 @@ int main(void) {{
     dev.num_heads = 4U;
     dev.caps.max_sors = 4U;
     active_dev = &dev;
+
+    /* 0. A session kept past GPU removal makes no RM call through its dead client. */
+    dev.gpu_removed = true;
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == -ENODEV && rm_calls_total == 0U);
+    dev.gpu_removed = false;
 
     /* 1. Minor C3Z5J + Arch Trivial: Disconnect retires absent-sink DPCD bits (sink + fec_ready)
      * AND stale deferred power-off while PRESERVING source-side dsc_teardown_fec_mask! */

@@ -2331,6 +2331,10 @@ static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *mem)
 static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 				  struct nv_rs_kms_mem_entry *entry)
 {
+	/* A GPU-removed session's RM client, VRAM tokens and BAR1 cookies belong to a dead
+	 * instance whose gpu_id a re-probe may reuse: drop only CPU-side state and leak the
+	 * rest, as kms_close_device's removed arm does. */
+	bool live = dev && !READ_ONCE(dev->gpu_removed);
 	u32 i;
 
 	if (!entry)
@@ -2342,22 +2346,22 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 			iounmap((void __iomem __force *)entry->mem.kmap_addr);
 			entry->mem.kmap_addr = NULL;
 		}
-		if (dev && entry->mem.bar1_cookie) {
+		if (live && entry->mem.bar1_cookie) {
 			nv_rs_modeset_bar1_unmap(dev->gpu_id, entry->mem.bar1_cookie);
 			entry->mem.bar1_cookie = 0;
 			entry->mem.bar1_phys = 0;
 		}
-		if (dev && entry->mem.rm_ctxdma_handle && dev->h_client) {
+		if (live && entry->mem.rm_ctxdma_handle && dev->h_client) {
 			kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
 				    entry->mem.rm_ctxdma_handle);
 			entry->mem.rm_ctxdma_handle = 0;
 		}
-		if (dev && entry->mem.rm_mem_handle && dev->h_client) {
+		if (live && entry->mem.rm_mem_handle && dev->h_client) {
 			kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
 				    entry->mem.rm_mem_handle);
 			entry->mem.rm_mem_handle = 0;
 		}
-		if (dev && entry->mem.vram_token) {
+		if (live && entry->mem.vram_token) {
 			nv_rs_modeset_vram_free(dev->gpu_id, entry->mem.vram_token);
 			entry->mem.vram_token = 0;
 		}
@@ -2384,12 +2388,12 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		nv_rs_rmapi_os_release_kms_pages(entry->mem.sysmem_pin_token);
 		entry->mem.sysmem_pin_token = 0;
 	}
-	if (dev && entry->mem.rm_ctxdma_handle && dev->h_client) {
+	if (live && entry->mem.rm_ctxdma_handle && dev->h_client) {
 		kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
 			    entry->mem.rm_ctxdma_handle);
 		entry->mem.rm_ctxdma_handle = 0;
 	}
-	if (dev && entry->mem.rm_mem_handle && dev->h_client) {
+	if (live && entry->mem.rm_mem_handle && dev->h_client) {
 		kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
 			    entry->mem.rm_mem_handle);
 		entry->mem.rm_mem_handle = 0;
@@ -3144,7 +3148,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	u64 aligned_size, max_bytes;
 	u32 page_count, i;
 
-	if (!dev || size == 0)
+	if (!dev || size == 0 || READ_ONCE(dev->gpu_removed))
 		return NULL;
 
 	max_bytes = (u64)max_alloc_mb << 20;
@@ -3453,7 +3457,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 	u32 slot, h_mem, h_dev, type_rm, st;
 	u8 p[20];
 
-	if (!dev || !dev->h_client || size == 0)
+	if (!dev || !dev->h_client || size == 0 || READ_ONCE(dev->gpu_removed))
 		return NULL;
 
 	aligned_size = PAGE_ALIGN(size);
@@ -3693,6 +3697,8 @@ static int kms_export_memory_fd(struct nv_rs_kms_device *dev,
 
 	if (!dev || !mem)
 		return -EINVAL;
+	if (READ_ONCE(dev->gpu_removed))
+		return -ENODEV;
 	if (!dev->h_client)
 		return 0; /* Synthetic/guest mode without RM client. */
 	if (!mem->rm_mem_handle)
@@ -3726,6 +3732,10 @@ static int kms_export_dmabuf_sgt_fd(struct nv_rs_kms_device *dev,
 
 	if (!dev || !dev->h_client || !sgt || size == 0 || (size & (PAGE_SIZE - 1))) {
 		ret = -EINVAL;
+		goto err_release;
+	}
+	if (READ_ONCE(dev->gpu_removed)) {
+		ret = -ENODEV;
 		goto err_release;
 	}
 
@@ -5703,8 +5713,8 @@ static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (!dev)
 		return -EINVAL;
 	mutex_lock(&nv_rs_kms_lock);
-	rc = kms_validate_mode_locked(dev, dpy_id, connector_type, sor_index,
-				      mode, fb_format);
+	rc = dev->gpu_removed ? -ENODEV :
+	     kms_validate_mode_locked(dev, dpy_id, connector_type, sor_index, mode, fb_format);
 	mutex_unlock(&nv_rs_kms_lock);
 	return rc;
 }
@@ -6458,6 +6468,9 @@ static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
 
 	if (!dev || head >= dev->num_heads)
 		return -EINVAL;
+	/* nv_rs_ms_cb_remove gave back the IRQ slots and cleared vblank_enabled for good. */
+	if (READ_ONCE(dev->gpu_removed))
+		return -ENODEV;
 
 	hs = &dev->heads[head];
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
@@ -6555,7 +6568,7 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev
 	ss = kms_semsurf_create(dev, size);
 	if (!ss)
 		return NULL;
-	if (dev && dev->h_client && rm_client != 0 && rm_object != 0) {
+	if (dev && dev->h_client && !READ_ONCE(dev->gpu_removed) && rm_client != 0 && rm_object != 0) {
 		u32 h_dup = 0x000b0000U +
 			    ((u32)atomic64_inc_return(&nv_rs_kms_handle_gen) & 0xffffU);
 		/* Exact `nvKmsKapiImportSemaphoreSurface` sequence:
@@ -6595,7 +6608,8 @@ static void kms_semsurf_destroy(struct nv_rs_kms_device *dev,
 		list_del(&w->link);
 		kfree(w);
 	}
-	if (dev && ss->rm_client != 0) {
+	/* A removed GPU's dead RM client is not called; its handles are leaked with it. */
+	if (dev && ss->rm_client != 0 && !READ_ONCE(dev->gpu_removed)) {
 		if (ss->rm_max_mem_handle &&
 		    ss->rm_max_mem_handle != ss->rm_sem_mem_handle)
 			kms_rm_free(ss->rm_client, NV_KMS_H_DEVICE, ss->rm_max_mem_handle);
