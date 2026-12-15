@@ -120,7 +120,7 @@ class DrmTeardownRetention(unittest.TestCase):
                      "nv_rs_drm_quiesce_or_defer", "teardown_link"):
             self.assertNotIn(gone, self.src)
         body = re.search(r"\nstatic void nv_rs_drm_destroy_device\(.*?\n\}", self.src, re.S).group(0)
-        self.assertRegex(body, r"if \(nv_rs_drm_quiesce_crtcs\(nv_dev\)\) \{\s*drm_dev_put\(nv_dev->dev\);\s*\} else")
+        self.assertRegex(body, r"if \(quiesced\) \{\s*drm_dev_put\(nv_dev->dev\);\s*\} else")
         self.assertIn("leaking drm device", body)
 
     def test_kms_ops_handoff_is_size_checked(self):
@@ -561,7 +561,7 @@ struct nv_rs_drm_crtc { int pending_lock, flip_retry_work; bool has_pending_comm
                         struct drm_framebuffer *active_primary_fb, *active_cursor_fb, *pending_primary_fb,
                                                *pending_cursor_fb;
                         struct list_head inflight_fbs; };
-struct nv_rs_drm_device { u32 num_heads; bool hw_suspended; struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
+struct nv_rs_drm_device { u32 num_heads; bool hw_suspended, mode_config_inited; struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
                           struct drm_device *dev; };
 static struct nv_rs_kms_memory mem;
 static void revoke(struct nv_rs_kms_bar1_revoker *r) { (void)r; assert(mem.bar1_revoked && locked >= 1); revokes++; }
@@ -591,7 +591,7 @@ int main(void) {
                                            .bar1_revoker_attached = true };
         fbs[i].nv_gem = &gs[i];
     }
-    struct nv_rs_drm_device leaked = { .num_heads = 2 };
+    struct nv_rs_drm_device leaked = { .num_heads = 2, .mode_config_inited = true };
     for (u32 i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
         leaked.crtcs[i].inflight_fbs.next = &leaked.crtcs[i].inflight_fbs;
     struct nv_rs_inflight_fb in = { .link = { &leaked.crtcs[1].inflight_fbs }, .fb = &fbs[4].base };
@@ -609,6 +609,16 @@ int main(void) {
     for (int i = 0; i < 6; i++)
         assert(!gs[i].bar1_revoker_attached);
     assert(gs[6].bar1_revoker_attached);
+    /* Quiesce succeeded (no CRTC pins) but a failed shutdown left an fb in plane state only. */
+    struct drm_plane_state ps3 = { .fb = &fbs[6].base };
+    struct drm_device ddev2 = { .planes = { { &ps3 } } };
+    struct nv_rs_drm_device clean = { .num_heads = 1, .mode_config_inited = true, .dev = &ddev2 };
+    clean.crtcs[0].inflight_fbs.next = &clean.crtcs[0].inflight_fbs;
+    nv_rs_drm_retire_leaked_revokers(&clean);
+    assert(!gs[6].bar1_revoker_attached && locked == 0);
+    /* modeset=0: the plane list must not be walked. */
+    struct nv_rs_drm_device nokms = { .num_heads = 0, .dev = NULL };
+    nv_rs_drm_retire_leaked_revokers(&nokms);
     return 0;
 }
 """
@@ -874,6 +884,10 @@ class DrmTeardownBlocksLateCommits(unittest.TestCase):
         for name in ("nv_rs_drm_destroy_device", "nv_rs_drm_cb_gpu_remove"):
             body = func(drm, name)
             self.assertLess(body.index("drm_dev_unplug("), body.index("nv_rs_drm_retire_leaked_revokers("), name)
+            # Both quiesce outcomes: a failed shutdown can leave an fb in plane state only.
+            self.assertEqual(body.count("nv_rs_drm_retire_leaked_revokers("), 1, name)
+            self.assertRegex(body, r"= nv_rs_drm_quiesce_crtcs\(\w+\);\s*nv_rs_drm_retire_leaked_revokers\(\w+\);",
+                             name)
         walk = func(drm, "nv_rs_drm_retire_leaked_revokers")
         self.assertRegex(walk, r"drm_for_each_plane\(plane, nv_dev->dev\) \{\s*\(void\)drm_modeset_lock\("
                                r"&plane->mutex, NULL\);\s*if \(plane->state\)")

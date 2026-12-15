@@ -4094,7 +4094,9 @@ static void nv_rs_gem_retire_bar1_revoker(struct drm_framebuffer *fb)
  * state still references when drm_atomic_helper_shutdown() did not disable the planes.  Both
  * callers quiesce the CRTCs first, which drops pending fbs; they are walked anyway so a caller
  * that skips the quiesce cannot leave one behind.  Their BAR1 revokers must not outlive this
- * module; the framebuffers themselves are kept.  Call only after drm_dev_unplug():
+ * module; the framebuffers themselves are kept.  Also run after a successful quiesce: it
+ * does not look at plane state, and a framebuffer a failed shutdown left there keeps the
+ * device alive through its GEM object's drm_device reference.  Call only after drm_dev_unplug():
  * nv_rs_atomic_commit() then refuses every commit that attaches a new framebuffer. */
 static void nv_rs_drm_retire_leaked_revokers(struct nv_rs_drm_device *nv_dev)
 {
@@ -4114,6 +4116,8 @@ static void nv_rs_drm_retire_leaked_revokers(struct nv_rs_drm_device *nv_dev)
 			nv_rs_gem_retire_bar1_revoker(n->fb);
 		mutex_unlock(&nv_crtc->pending_lock);
 	}
+	if (!nv_dev->mode_config_inited)
+		return; /* modeset=0: the plane list was never initialised */
 	/* Unplugged, so nv_rs_atomic_commit() refuses fb-attaching commits and drm_dev_unplug()
 	 * waited out any that had entered; a later swap can only clear plane->state->fb.  The
 	 * swap holds the plane lock; a NULL acquire context makes this a wait that cannot fail. */
@@ -4127,6 +4131,8 @@ static void nv_rs_drm_retire_leaked_revokers(struct nv_rs_drm_device *nv_dev)
 
 static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 {
+	bool quiesced;
+
 	if (!nv_dev)
 		return;
 	if (nv_dev->dev) {
@@ -4137,12 +4143,13 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		 * CRTC-held FB refs so GEM -> drm_device refcount reaches zero safely. */
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
 		 * runs in nv_rs_drm_release() once the last DRM reference is dropped. */
-		if (nv_rs_drm_quiesce_crtcs(nv_dev)) {
+		quiesced = nv_rs_drm_quiesce_crtcs(nv_dev);
+		nv_rs_drm_retire_leaked_revokers(nv_dev);
+		if (quiesced) {
 			drm_dev_put(nv_dev->dev);
 		} else {
 			/* Nothing can retry later (module exit, or PCI access already gone): keep
 			 * the device and its fb pins. A leak is safe, freeing under live scanout is not. */
-			nv_rs_drm_retire_leaked_revokers(nv_dev);
 			pr_err("nvidia_rs_drm: leaking drm device for gpu_id=0x%x: scanout not quiesced\n",
 			       nv_dev->gpu_id);
 		}
@@ -4211,6 +4218,7 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 		 * otherwise the list-ownership ref and the pins are leaked below. */
 		bool done = nv_rs_drm_quiesce_crtcs(found);
 
+		nv_rs_drm_retire_leaked_revokers(found);
 		drm_dev_put(dev); /* temporary ref */
 		if (done) {
 			drm_dev_put(dev); /* list ownership ref -> nv_rs_drm_release() */
@@ -4219,7 +4227,6 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 			 * deferred retry would touch a dead BAR. Keep the list-ownership
 			 * reference (and the framebuffer pins) instead: a leak is safe, a
 			 * free under possibly-live scanout is not. */
-			nv_rs_drm_retire_leaked_revokers(found);
 			pr_err("nvidia_rs_drm: leaking drm device for gpu_id=0x%x: scanout not quiesced before GPU removal\n",
 			       found->gpu_id);
 		}
