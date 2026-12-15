@@ -693,7 +693,11 @@ def output_refusal(path: Path) -> Optional[str]:
 
 
 def open_output(path: Path) -> int:
-    """Open `path` for writing, checking and truncating the opened file itself (no path re-use).
+    """Open `path` for writing and check the opened file itself (no path re-use); do NOT truncate.
+
+    The fd holds an exclusive flock, so two runs cannot interleave into one output, and the old
+    content survives until `write_output`/the log stream replaces it (a run refused before the
+    guest starts leaves the previous result intact).
 
     O_NOFOLLOW refuses a symlink at the leaf; the checks run on the fd, so a file swapped in
     after the early `output_refusal` pre-check cannot be truncated unless it is a marked,
@@ -714,11 +718,21 @@ def open_output(path: Path) -> int:
             why = "exists and was not produced by this tool (move or delete it first)"
         if why:
             raise ValueError(f"{path}: {why}")
-        os.ftruncate(fd, 0)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError(f"{path}: another run is writing this output") from exc
     except BaseException:
         os.close(fd)
         raise
     return fd
+
+
+def write_output(fd: int, text: str) -> None:
+    """Replace the content of an fd returned by `open_output` and close it (releases the flock)."""
+    os.ftruncate(fd, 0)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
 
 
 def alias_refusal(outputs: Sequence[Tuple[str, Path]], inputs: Sequence[Path]) -> Optional[str]:
@@ -748,8 +762,19 @@ def lock_exclusive(name: str) -> int:
     Serialises invocations that would prepare the same devices or result paths. The lock file
     is opened O_NOFOLLOW and is never read or written, so a planted link cannot redirect anything.
     """
-    path = Path(tempfile.gettempdir()) / f"nv-rs-vfio-{name}.lock"
-    fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    # In the checkout's target/ (not sticky /tmp, where fs.protected_regular refuses a lock file
+    # created by the other of user/root), world-openable so a run as user and one under sudo agree.
+    lock_dir = ROOT / "target/vm-vfio-locks"
+    path = lock_dir / f"{name}.lock"
+    try:
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o666)
+    except OSError as exc:
+        raise SystemExit(f"cannot open lock {path}: {exc.strerror}") from exc
+    try:
+        os.fchmod(fd, 0o666)
+    except OSError:
+        pass  # not the owner: the file is already shared
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
@@ -1374,6 +1399,7 @@ def run_qemu_streaming(
     log_out: Path,
     timeout: float,
     digest: Any = None,
+    log_fd: Optional[int] = None,
 ) -> Tuple[str, Optional[int], bool]:
     """Run QEMU and stream stdout+stderr directly to `log_out` with fsync so guest dmesg
     survives a mid-VM host panic or power loss. `digest` (a hashlib object) receives exactly the
@@ -1382,7 +1408,9 @@ def run_qemu_streaming(
     chunks: List[bytes] = []
     timed_out = False
     deadline = time.monotonic() + timeout
-    with os.fdopen(open_output(log_out), "wb", buffering=0) as log_f:
+    fd_ = log_fd if log_fd is not None else open_output(log_out)
+    os.ftruncate(fd_, 0)  # the guest run starts now: only here does the old log go
+    with os.fdopen(fd_, "wb", buffering=0) as log_f:
         head = f"# {OUTPUT_MARKER}\n".encode()
         log_f.write(head)
         if digest is not None:
@@ -1783,12 +1811,12 @@ def main() -> int:
     ap.add_argument(
         "--report-out",
         default=None,
-        help="Override path for JSON result report (default: reports/vfio-guest-<tag>.json)",
+        help="Override path for JSON result report (default: target/vfio-guest-reports/vfio-guest-<tag>.json; tracked reports/ evidence is never a default)",
     )
     ap.add_argument(
         "--log-out",
         default=None,
-        help="Override path for serial log (default: reports/vfio-guest-<tag>.log)",
+        help="Override path for serial log (default: target/vfio-guest-reports/vfio-guest-<tag>.log)",
     )
     ap.add_argument(
         "--cmd",
@@ -1822,9 +1850,9 @@ def main() -> int:
     out_dir = Path(tempfile.mkdtemp(prefix=f"nv-rs-vfio-{tag}-"))
     atexit.register(shutil.rmtree, out_dir, ignore_errors=True)
     initramfs_path = out_dir / "initramfs.cpio.gz"
-    log_out = Path(args.log_out) if args.log_out else ROOT / f"reports/vfio-guest-{tag}.log"
-    report_out = Path(args.report_out) if args.report_out else ROOT / f"reports/vfio-guest-{tag}.json"
-    guard_inputs = [VMLINUZ] + [Path(x) for x in (args.romfile, args.stock_kmods_dir, args.home_mount) if x]
+    log_out = Path(args.log_out) if args.log_out else ROOT / f"target/vfio-guest-reports/vfio-guest-{tag}.log"
+    report_out = Path(args.report_out) if args.report_out else ROOT / f"target/vfio-guest-reports/vfio-guest-{tag}.json"
+    guard_inputs = [VMLINUZ] + [Path(x) for x in (args.romfile, args.stock_kmods_dir) if x]  # --home-mount is read-only in the guest: an output below it is harmless
     guard_inputs += [Path(spec.partition(":")[0]) for spec in args.extra_blk]
     why = alias_refusal([("--log-out", log_out), ("--report-out", report_out)], guard_inputs)
     if why:
@@ -1901,15 +1929,16 @@ def main() -> int:
         if why:
             raise SystemExit(f"{opt} {out_path}: {why}")
     try:
-        report_fd = open_output(report_out)  # held across the run: written by fd, never by name again
+        report_fd = open_output(report_out)  # held (flocked) across the run, written by fd only
+        log_fd = open_output(log_out)
     except ValueError as exc:
-        raise SystemExit(f"--report-out {exc}") from exc
+        raise SystemExit(f"output refused: {exc}") from exc
     # Everything that can fail on the host side (staging, SSDT, QEMU layout, outputs) is done
     # before the first unbind, so a refusal never leaves a GPU detached from its host driver.
     ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
     t0 = time.monotonic()
     log_digest = hashlib.sha256()
-    out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout), digest=log_digest)
+    out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout), digest=log_digest, log_fd=log_fd)
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
     run_rc = None
     for line in out.splitlines():
@@ -1951,10 +1980,13 @@ def main() -> int:
             "with_companions": bool(args.with_companions),
             "rombar_off": bool(args.rombar_off),
             "romfile": args.romfile,
+            "home_mount": args.home_mount,
+            "extra_blk": list(args.extra_blk),
+            "ram_mb": ram_mb,
+            "cpu": os.environ.get("NV_RS_VM_CPU"),
         },
     }
-    with os.fdopen(report_fd, "w") as report_f:
-        report_f.write(json.dumps(report, indent=2) + "\n")
+    write_output(report_fd, json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
     return 0 if passed else 1
 

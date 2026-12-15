@@ -759,10 +759,31 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             self.assertEqual((p / "foreign").read_text(), "user data")
             (p / "own").write_text(f"# {vfio.OUTPUT_MARKER}\nold\n")
             fd = vfio.open_output(p / "own")
-            os.close(fd)
-            self.assertEqual((p / "own").read_text(), "")
+            self.assertIn("old", (p / "own").read_text())  # opening does not destroy the previous result
+            with self.assertRaises(ValueError):  # a second writer of the same output is refused
+                vfio.open_output(p / "own")
+            vfio.write_output(fd, f"# {vfio.OUTPUT_MARKER}\nnew\n")
+            self.assertIn("new", (p / "own").read_text())
+            os.close(vfio.open_output(p / "own"))  # released by write_output
             os.close(vfio.open_output(p / "new"))
             self.assertTrue((p / "new").is_file())
+
+    def test_defaults_never_target_tracked_reports(self) -> None:
+        import inspect
+        src = inspect.getsource(vfio.main)
+        self.assertNotIn('"reports/vfio-guest-', src)
+        self.assertIn("target/vfio-guest-reports/", src)
+        self.assertIn("log_fd = open_output(log_out)", src)  # the log is validated before the unbind too
+
+    def test_stream_log_replaces_old_content_only_when_the_run_starts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "s.log"
+            log.write_text(f"# {vfio.OUTPUT_MARKER}\nOLD\n")
+            fd = vfio.open_output(log)
+            self.assertIn("OLD", log.read_text())
+            out, *_ = vfio.run_qemu_streaming([sys.executable, "-c", "print('new')"], log, 5.0, log_fd=fd)
+            self.assertNotIn("OLD", log.read_text())
+            self.assertIn("new", log.read_text())
 
     def test_stage_stock_kmods_refuses_linked_module(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -792,7 +813,7 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         finally:
             os.close(fd)
         os.close(vfio.lock_exclusive(name))  # free again once released
-        (Path(tempfile.gettempdir()) / f"nv-rs-vfio-{name}.lock").unlink(missing_ok=True)
+        (vfio.ROOT / "target/vm-vfio-locks" / f"{name}.lock").unlink(missing_ok=True)
 
     def test_report_records_log_digest_and_config(self) -> None:
         import inspect
