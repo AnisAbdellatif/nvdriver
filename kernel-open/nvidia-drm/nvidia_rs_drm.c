@@ -4241,13 +4241,24 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	nv_dev->gpu_id = gpu_id;
 	ret = (fallback_pdev ? nv_kms.open_unbound_device : nv_kms.open_device)(gpu_id,
 										&nv_dev->kms_dev);
-	if (ret)
+	if (ret == -EIO && !modeset) {
+		/* The GPU, its display session or Core did not come up.  As in stock, the render
+		 * node of modeset=0 does not need them: register it without a KMS device. */
+		nv_dev->pdev = pci_get_domain_bus_and_slot(gpu_id >> 16, (gpu_id >> 8) & 0xffU,
+							   PCI_DEVFN(gpu_id & 0xffU, 0));
+		if (!nv_dev->pdev)
+			goto err_free;
+	} else if (ret) {
 		goto err_free;
-	ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);
-	if (ret)
-		goto err_close_kms;
+	} else {
+		ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);
+		if (ret)
+			goto err_close_kms;
+	}
 
-	if (nv_dev->caps.os_device_ptr) {
+	if (nv_dev->pdev) {
+		parent_dev = &nv_dev->pdev->dev;
+	} else if (nv_dev->caps.os_device_ptr) {
 		parent_dev = (struct device *)nv_dev->caps.os_device_ptr;
 		if (parent_dev->bus == &pci_bus_type)
 			nv_dev->pdev = pci_dev_get(to_pci_dev(parent_dev));
