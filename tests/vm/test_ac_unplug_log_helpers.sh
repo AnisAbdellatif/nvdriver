@@ -139,7 +139,7 @@ cat > "$STUB/nvidia-smi" <<'S'
 #!/bin/sh
 case "$*" in
   *pci.bus_id*) [ -e @T@/busstderr ] && echo "ld.so: object cannot be preloaded" >&2; echo 00000000:01:00.0;;
-  *--query-gpu=*) [ -e @T@/smifail ] && exit 1; [ -e @T@/smistderr ] && echo "ld.so: object cannot be preloaded" >&2; echo "2026/12/15 10:00:00.000, 20.0, 80.0, 90.0, 300, 400, P8, 40, 0, 0x0";;
+  *--query-gpu=*) [ -e @T@/smislow ] && sleep "$(cat @T@/smislow)"; [ -e @T@/smifail ] && exit 1; [ -e @T@/smistderr ] && echo "ld.so: object cannot be preloaded" >&2; echo "2026/12/15 10:00:00.000, 20.0, 80.0, 90.0, 300, 400, P8, 40, 0, 0x0";;
   *) [ -e @T@/reportfail ] && exit 1; echo "stub nvidia-smi report";;
 esac
 S
@@ -230,6 +230,14 @@ printf 5 > "$T/helperlife"; E2E_D=2 e2e "$LDR sleep 9"; refuses "helper dying in
 : > "$T/jhint"; e2e "$LDR sleep 3"; refuses "journal without access reported complete" "capture incomplete" $?; rm -f "$T/jhint"
 e2e "$LDR exit 3"; refuses "failed load got the prompt" "failed before the prompt" $?
 ! grep -q 'UNPLUG NOW' "$T/e2e.out" || fail "failed load printed UNPLUG NOW"
+# the AC transition is dated at the AC read, not after a slow GPU query
+printf 3 > "$T/smislow"; UNPLUG_AT=1 E2E_D=7 e2e "$LDR sleep 12"; rc=$?; rm -f "$T/smislow"
+[ $rc -eq 0 ] && grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "slow query run did not finish (rc=$rc)"; }
+ev=$(sed -n 's/^AC 1 -> 0 at //p' "$(ls -d "$T"/out/*/ | tail -1)events.txt" | head -1); sd=$(awk -F, '$2 == 0 {print $1; exit}' "$(ls -d "$T"/out/*/ | tail -1)samples.csv")
+[ -n "$ev" ] && [ -n "$sd" ] || fail "slow query: no transition or no ac=0 sample"
+[ "$(awk -v e="$(date -d "${ev%.*}" +%s)" -v s="${sd%.*}" 'BEGIN { print (e - s < 2) ? 1 : 0 }')" = 1 ] || fail "AC transition dated after the GPU query ($ev vs sample $sd)"
+# a non-root run whose mounts file cannot be read is refused (hidepid unknown)
+if [ "$(id -u)" -ne 0 ]; then AC_UNPLUG_MOUNTS=$T/nomounts e2e "$LDR sleep 3"; refuses "unreadable mounts file" "cannot read the mounts file" $?; fi
 # the gate-input hooks alone (a real capture, no AC_UNPLUG_PS) are refused
 AC_UNPLUG_TAINT=$T/taint0 bash "$SRC" -d 2 >"$T/hook.out" 2>&1; [ $? -eq 1 ] && grep -q "honoured only by the host tests" "$T/hook.out" || fail "gate hook honoured outside the host tests"
 # a capture without a load that saw no unplug says so

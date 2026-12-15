@@ -53,6 +53,7 @@ health_gate() {
   taint=$(cat "${AC_UNPLUG_TAINT:-/proc/sys/kernel/tainted}" 2>/dev/null) || { echo "failed to read /proc/sys/kernel/tainted: stop" >&2; return 1; } # AC_UNPLUG_TAINT: test hook
   case $taint in ''|*[!0-9]*) echo "non-numeric kernel taint '$taint': stop" >&2; return 1;; esac
   if [ $((10#$taint & 128)) -ne 0 ]; then echo "kernel oops taint ($taint): stop" >&2; return 1; fi
+  [ "$(id -u)" -eq 0 ] || [ -r "${AC_UNPLUG_MOUNTS:-/proc/self/mounts}" ] || { echo "cannot read the mounts file (hidepid unknown): stop" >&2; return 1; }
   if [ "$(id -u)" -ne 0 ] && proc_hides_tasks "${AC_UNPLUG_MOUNTS:-}"; then
     echo "/proc is mounted with hidepid: other users' tasks are hidden, the D-state gate cannot pass (mount /proc without hidepid): stop" >&2; return 1
   fi
@@ -314,6 +315,7 @@ while [ "$(date +%s)" -lt "$END" ]; do
   ts=$(date +%s.%N)
   latch_ready; READY_PRE=$LOAD_READY # read BEFORE the AC sample
   ac=$(cat "$AC/online") && st=$(cat "$BAT/status") || { echo "cannot read the AC/battery state" >&2; sync; exit 1; }
+  acat=$(date +%T.%N) # the time of the AC observation, not of the (possibly slow) GPU query below
   # watts with 3 decimals; NA when the battery exposes neither power_now nor current_now*voltage_now
   uw=$(awk -v d="$BAT" 'function rd(f,  v){ if ((getline v < (d "/" f)) <= 0) return ""; return v }
     BEGIN { p = rd("power_now"); if (p == "") { i = rd("current_now"); v = rd("voltage_now"); if (i != "" && v != "") p = i * v / 1000000 }
@@ -326,7 +328,7 @@ while [ "$(date +%s)" -lt "$END" ]; do
   [ "$(tr -cd , <<<"$g" | wc -c)" -eq 9 ] || { echo "unexpected nvidia-smi sample (not 10 fields): $g" >&2; sync; exit 1; }
   echo "$ts,$ac,$st,$uw,$g" >> "$OUT/samples.csv" || { echo "cannot append to samples.csv" >&2; exit 1; }
   if [ "$ac" != "$prev" ]; then
-    echo "AC $prev -> $ac at $(date +%T.%N)" | tee -a "$OUT/events.txt" || { echo "cannot write events.txt" >&2; exit 1; }
+    echo "AC $prev -> $ac at $acat" | tee -a "$OUT/events.txt" || { echo "cannot write events.txt" >&2; exit 1; }
     prev=$ac; [ "$AC_SEEN" = 1 ] || { AC_SEEN=1; READY_BEFORE_AC=$READY_ONLINE; }
   fi
   [ "$ac" != 1 ] || READY_ONLINE=$READY_PRE # readiness known before a sample that still saw AC online
@@ -337,6 +339,7 @@ while [ "$(date +%s)" -lt "$END" ]; do
   sleep "$(awk -v i="$INT" -v r="$rem" 'BEGIN { print (i < r ? i : r) }')"
 done
 helpers_alive || { echo "a logger helper exited before the end; capture incomplete" >&2; sync; exit 1; }
+[ "$(wc -l < "$OUT/samples.csv")" -gt 1 ] || { echo "no sample was recorded in the capture window: run FAILED" >&2; sync; exit 1; }
 health_gate || { sync; exit 1; }
 if ! { date -Is; B nvidia-smi -i "$GPU_IDX" -q -d POWER,CLOCK,PERFORMANCE; } > "$OUT/after.txt" 2>&1; then
   echo "final nvidia-smi report incomplete (see $OUT/after.txt): capture is missing its last GPU snapshot" >&2
