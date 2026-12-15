@@ -7,15 +7,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from git_isolation import fixture_env, isolate_git_env
 
 HERE = Path(__file__).resolve().parent
-# Every Git command of THIS harness runs with the caller's GIT_* variables removed (computed before the first
-# Git call): the harness itself must not touch whatever repository the caller points at.
-CLEAN = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
 
 def git(*args, **kw):
-    return subprocess.run(["git", *args], env=CLEAN, capture_output=True, text=True, **kw)
+    return subprocess.run(["git", *args], env=fixture_env(), capture_output=True, text=True, **kw)
 
 
 def snapshot(root):
@@ -28,6 +28,24 @@ def snapshot(root):
 
 @unittest.skipUnless(shutil.which("git"), "Git required")
 class GitIsolationTests(unittest.TestCase):
+    def test_harness_and_direct_fixtures_preserve_config(self):
+        policy = dict(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                      GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="fixture.marker",
+                      GIT_CONFIG_VALUE_0="preserved", GIT_CONFIG_PARAMETERS="'fixture.other'='yes'")
+        with patch.dict(os.environ, **policy, GIT_DIR="decoy", GIT_INDEX_FILE="decoy-index"):
+            self.assertEqual(git("config", "--get", "fixture.marker", check=True).stdout.strip(), "preserved")
+            self.assertEqual(git("config", "--get", "fixture.other", check=True).stdout.strip(), "yes")
+            case = unittest.TestCase()
+            try:
+                isolate_git_env(case)
+                self.assertNotIn("GIT_DIR", os.environ)
+                self.assertNotIn("GIT_INDEX_FILE", os.environ)
+                for key, value in policy.items():
+                    self.assertEqual(os.environ.get(key), value)
+            finally:
+                case.doCleanups()
+            self.assertEqual(os.environ["GIT_DIR"], "decoy")
+
     def make_repo(self, tmp, name, linked=False):
         """A throwaway repo standing in for the real one. Returns (gitdir, extra env the caller would export)."""
         work = Path(tmp) / name
@@ -42,7 +60,7 @@ class GitIsolationTests(unittest.TestCase):
         return gitdir, dict(GIT_DIR=str(gitdir))
 
     def run_under(self, args, exported):
-        env = dict(CLEAN, **exported, GIT_AUTHOR_NAME="x", GIT_AUTHOR_EMAIL="x@example.invalid",
+        env = dict(fixture_env(), **exported, GIT_AUTHOR_NAME="x", GIT_AUTHOR_EMAIL="x@example.invalid",
                    GIT_COMMITTER_NAME="x", GIT_COMMITTER_EMAIL="x@example.invalid")
         return subprocess.run([sys.executable, *args], cwd=HERE, env=env, capture_output=True, text=True, timeout=600)
 

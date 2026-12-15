@@ -4,16 +4,18 @@ import subprocess
 from unittest.mock import patch
 
 
-def isolate_git_env(case):
-    """Drop git's repository-local variables (GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE, ...) for one test.
-
-    A git hook exports GIT_DIR; a fixture `git -C <tmp> init/commit` then writes into the real repository
-    instead of <tmp>. Only the repository-local variables are dropped (git rev-parse --local-env-vars); global config such as
-    commit.gpgsign or core.hooksPath is not isolated here. Restored by an automatic cleanup."""
+def fixture_env():
+    """Detach from the caller's repository without discarding its Git configuration policy."""
     names = subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True,
                                     env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}).split()
-    env = patch.dict(os.environ)
+    # Git calls these local too, but dropping them can undo caller overrides
+    # for signing and hooks. GIT_CONFIG itself can name a repo file; drop it.
+    local = set(names) - {"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"}
+    return {key: value for key, value in os.environ.items() if key not in local}
+
+
+def isolate_git_env(case):
+    """Apply the same policy to direct fixture runs and restore it after the test."""
+    env = patch.dict(os.environ, fixture_env(), clear=True)
     env.start()
     case.addCleanup(env.stop)
-    for name in names:
-        os.environ.pop(name, None)
