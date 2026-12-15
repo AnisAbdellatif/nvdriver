@@ -121,7 +121,7 @@ python3 tools/vm/run_vfio_guest.py \
   --cmd 'timeout 15 nvidia-smi && timeout 15 /repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
 ```
 
-Logs and structured JSON results are saved automatically under `reports/vfio-guest-<bdf_underscored>-rust.{log,json}` (with `:` and `.` replaced by `_`, e.g. `reports/vfio-guest-0000_b3_00_0-rust.{log,json}`).
+Logs and structured JSON results are saved by default under `target/vfio-guest-reports/vfio-guest-<bdf_underscored>-<driver>.{log,json}` (`:` and `.` replaced by `_`; override with `--log-out`/`--report-out`; the tracked `reports/vfio-guest-*` evidence is never a default target). The report is published atomically and carries `state`: `started`, `refused`, `interrupted`, `failed` or `passed`; only the last two are verdicts. The checkout is exported to the guest **read-only**; pass `--repo-rw` only for a `--cmd` that must write under `/repo` (parity comparison refuses such runs).
 
 ---
 

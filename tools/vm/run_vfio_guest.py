@@ -25,6 +25,7 @@ import os
 import re
 import select
 import shlex
+import signal
 import shutil
 import stat
 import struct
@@ -32,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -697,8 +699,8 @@ def open_output(path: Path) -> int:
     """Open `path` for writing and check the opened file itself (no path re-use); do NOT truncate.
 
     The fd holds an exclusive flock, so two runs cannot interleave into one output, and the old
-    content survives until `write_output`/the log stream replaces it (a run refused before the
-    guest starts leaves the previous result intact).
+    content survives until the log stream replaces it (when the guest starts; the report is
+    published separately and atomically by `publish_json`).
 
     O_NOFOLLOW refuses a symlink at the leaf; the checks run on the fd, so a file swapped in
     after the early `output_refusal` pre-check cannot be truncated unless it is a marked,
@@ -729,13 +731,6 @@ def open_output(path: Path) -> int:
     return fd
 
 
-def write_output(fd: int, text: str) -> None:
-    """Replace the content of an fd returned by `open_output` and close it (releases the flock)."""
-    os.ftruncate(fd, 0)
-    with os.fdopen(fd, "w") as fh:
-        fh.write(text)
-
-
 def alias_refusal(outputs: Sequence[Tuple[str, Path]], inputs: Sequence[Path]) -> Optional[str]:
     """The one guard for every written path: each output passes `output_refusal`, differs by
     identity (samefile, so hard links count) from every other output and from EVERY input
@@ -757,31 +752,181 @@ def alias_refusal(outputs: Sequence[Tuple[str, Path]], inputs: Sequence[Path]) -
     return None
 
 
-def lock_exclusive(name: str) -> int:
-    """Hold an exclusive non-blocking flock named `name` for the life of the process; exit if taken.
+def lock_pci(bdf: str, sys_root: Path = Path("/sys")) -> int:
+    """Exclusive non-blocking flock on a read-only fd of the device's sysfs directory.
 
-    Serialises invocations that would prepare the same devices or result paths. The lock file
-    is opened O_NOFOLLOW and is never read or written, so a planted link cannot redirect anything.
+    Host-wide (every checkout, user and sudo), creates nothing, reads nothing from the device.
+    The fd is returned open; hand it to QEMU (`pass_fds`) so the lock outlives a killed runner.
     """
-    # In the checkout's target/ (not sticky /tmp, where fs.protected_regular refuses a lock file
-    # created by the other of user/root), world-openable so a run as user and one under sudo agree.
-    lock_dir = ROOT / "target/vm-vfio-locks"
-    path = lock_dir / f"{name}.lock"
+    path = sys_root / "bus/pci/devices" / bdf
     try:
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o666)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError as exc:
-        raise SystemExit(f"cannot open lock {path}: {exc.strerror}") from exc
-    try:
-        os.fchmod(fd, 0o666)
-    except OSError:
-        pass  # not the owner: the file is already shared
+        raise ValueError(f"cannot open {path} to lock it: {exc.strerror}") from exc
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
         os.close(fd)
-        raise SystemExit(f"another run holds {path}; wait for it to finish") from exc
+        raise ValueError(f"{bdf} is in use by another run (flock on {path})") from exc
     return fd
+
+
+# Report/log lifecycle (one writer per state; a reader may conclude only what is in the last column):
+#   absent       nobody     -- no run reached "started" for this path; nothing is known
+#   started      runner     -- published (valid JSON, passed=false) before the first unbind; a run is
+#                              or was in progress; never a result
+#   refused      runner     -- the run did not start the guest (bind/launch failed); `error` says why; no result
+#   interrupted  runner     -- SIGTERM/SIGINT/SIGHUP; QEMU stopped; log is partial; no result
+#   failed       runner     -- the guest ran to the end and a verdict condition was false
+#   passed       runner     -- the guest ran to the end and every condition held
+# Every publish replaces the previous report atomically, so an old passed=true cannot sit next to a
+# newer log, and an empty or half-written report cannot exist. Only passed/failed carry a verdict.
+FINAL_STATES = ("passed", "failed")
+
+
+class Interrupted(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+def publish_json(path: Path, obj: Dict[str, Any], tool: str = "run_vfio_guest") -> None:
+    """Atomically replace `path` with `obj` (temp file in the same directory, fsync, os.replace).
+
+    The marker/alias rule is checked first; os.replace never follows a link at the final component.
+    """
+    why = output_refusal(path)
+    if why:
+        raise ValueError(f"{path}: {why}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps({"_nv_rs_output": f"{tool} {OUTPUT_MARKER}", **obj}, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        why = output_refusal(path)  # again, right before the swap
+        if why:
+            raise ValueError(f"{path}: {why}")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def run_lifecycle(
+    report_out: Path,
+    run_id: str,
+    base: Dict[str, Any],
+    do_run: Any,
+    handle_signals: bool = True,
+    tool: str = "run_vfio_guest",
+) -> Dict[str, Any]:
+    """started -> (passed|failed) | refused | interrupted, each published atomically.
+
+    `do_run()` returns the final fields (must include `passed`). Raises only when nothing was
+    published as started (the previous report is then untouched and still its own run's).
+    """
+    ident = {"run_id": run_id, **base}
+    publish_json(report_out, {**ident, "state": "started", "passed": False}, tool)
+    old: Dict[int, Any] = {}
+    if handle_signals:
+        def _raise(signum: int, _frame: Any) -> None:
+            raise Interrupted(signum)
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            old[sig] = signal.signal(sig, _raise)
+    try:
+        try:
+            fields = do_run()
+        except Interrupted as exc:
+            publish_json(report_out, {**ident, "state": "interrupted", "passed": False,
+                                      "error": f"signal {exc.signum}"}, tool)
+            raise SystemExit(128 + exc.signum) from None
+        except Exception as exc:  # noqa: BLE001 -- the report must say why, then the error propagates
+            publish_json(report_out, {**ident, "state": "refused", "passed": False, "error": str(exc)}, tool)
+            raise
+        final = {**ident, **fields, "state": "passed" if fields.get("passed") else "failed"}
+        publish_json(report_out, final, tool)
+        return final
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
+
+
+def module_version(ko: Path) -> Optional[str]:
+    """`modinfo -F version` of a staged (uncompressed) module file; None when absent/unreadable."""
+    try:
+        r = subprocess.run(["modinfo", "-F", "version", str(ko)], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    v = r.stdout.strip().splitlines()
+    return v[0] if r.returncode == 0 and v else None
+
+
+def stock_module_version(staged_dir: Optional[Path], work: Path, kver: str) -> str:
+    """Version of the stock nvidia.ko the guest will load, read from the module file (never a running driver)."""
+    if staged_dir is not None and (staged_dir / "nvidia.ko").is_file():
+        src_ko = staged_dir / "nvidia.ko"
+    else:
+        src_ko = None
+        for base in (Path(f"/usr/lib/modules/{kver}/updates/dkms"), ROOT / "target/stock-580-kmods"):
+            ko = resolve_host_kmod(base, "nvidia.ko")
+            if ko is not None:
+                (work / "probe").mkdir(exist_ok=True)
+                src_ko = stage_kmod(ko, work / "probe", "nvidia")
+                break
+    if src_ko is None:
+        raise ValueError("no stock nvidia.ko found to read a version from (dkms, target/stock-580-kmods)")
+    v = module_version(src_ko)
+    if not v:
+        raise ValueError(f"cannot read the stock module version from {src_ko} (modinfo missing or no version field)")
+    return v
+
+
+def validate_inputs(
+    args: Any, outputs: Sequence[Tuple[str, Path]], sys_root: Path = Path("/sys")
+) -> Optional[str]:
+    """Phase A, before any lock, build or unbind: every input exists and is usable; first problem wins."""
+    def readable(label: str, path: str, kinds: Tuple[str, ...]) -> Optional[str]:
+        try:
+            st = os.stat(path)
+        except OSError as exc:
+            return f"{label} {path}: {exc.strerror}"
+        ok = (("file" in kinds and stat.S_ISREG(st.st_mode)) or ("block" in kinds and stat.S_ISBLK(st.st_mode))
+              or ("dir" in kinds and stat.S_ISDIR(st.st_mode)))
+        if not ok:
+            return f"{label} {path}: must be a {' or '.join(kinds)}"
+        return None if os.access(path, os.R_OK) else f"{label} {path}: not readable"
+    checks: List[Optional[str]] = []
+    if args.romfile:
+        checks.append(readable("--romfile", args.romfile, ("file",)))
+    for spec in args.extra_blk:
+        checks.append(readable("--extra-blk", spec.partition(":")[0], ("file", "block")))
+    if args.home_mount:
+        checks.append(readable("--home-mount", args.home_mount, ("dir",)))
+    if args.stock_kmods_dir:
+        checks.append(readable("--stock-kmods-dir", args.stock_kmods_dir, ("dir",)))
+        if resolve_host_kmod(Path(args.stock_kmods_dir), "nvidia.ko") is None:
+            checks.append(f"--stock-kmods-dir {args.stock_kmods_dir} does not contain nvidia.ko (or .ko.zst/.xz/.gz)")
+    for bdf in args.bdf or []:
+        if not (sys_root / "bus/pci/devices" / bdf).is_dir():
+            checks.append(f"--bdf {bdf}: no such PCI device")
+    for label, out in outputs:
+        parent = out.parent
+        while not parent.exists() and parent != parent.parent:
+            parent = parent.parent
+        if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+            checks.append(f"{label} {out}: directory {parent} is not writable")
+    guard_inputs = [Path(x) for x in (args.romfile, args.stock_kmods_dir) if x]
+    guard_inputs += [Path(spec.partition(":")[0]) for spec in args.extra_blk]
+    checks.append(alias_refusal(outputs, guard_inputs + [VMLINUZ]))
+    return next((c for c in checks if c), None)
 
 
 def parse_suite_summaries(text: str) -> List[Dict[str, Any]]:
@@ -1414,6 +1559,7 @@ def run_qemu_streaming(
     timeout: float,
     digest: Any = None,
     log_fd: Optional[int] = None,
+    pass_fds: Sequence[int] = (),
 ) -> Tuple[str, Optional[int], bool]:
     """Run QEMU and stream stdout+stderr directly to `log_out` with fsync so guest dmesg
     survives a mid-VM host panic or power loss. `digest` (a hashlib object) receives exactly the
@@ -1435,6 +1581,7 @@ def run_qemu_streaming(
             list(cmd),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            pass_fds=tuple(pass_fds),  # e.g. the PCI lock fds: held as long as QEMU lives
         )
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
@@ -1796,6 +1943,7 @@ def main() -> int:
         help="export the checkout read-write to the guest (default: read-only; the guest then cannot "
         "alter the runner, workloads or evidence). Needed only for a --cmd that writes under /repo",
     )
+    ap.add_argument("--run-id", default=None, help="opaque id written into the report (set by a parent that must recognise it)")
     ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
     ap.add_argument(
         "--home-mount",
@@ -1853,20 +2001,28 @@ def main() -> int:
     if args.self_check:
         return run_self_check()
     bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
+    args.bdf = bdfs
     if args.acpi_pr3 and len(bdfs) > 1:
         ap.error("--acpi-pr3 supports a single --bdf (the SSDT powers only the first root port)")
-    # Fail before ensure_all_vfio_bound() unbinds anything from the host.
-    if args.stock_kmods_dir and resolve_host_kmod(Path(args.stock_kmods_dir), "nvidia.ko") is None:
-        ap.error(f"--stock-kmods-dir {args.stock_kmods_dir} does not contain nvidia.ko (or .ko.zst/.xz/.gz)")
-
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
     if taint & 128:
         print(f"ABORT: host kernel has oops taint bit set ({taint})")
         return 1
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
-    for b in sorted(bdfs):
-        lock_exclusive(b.replace(":", "_").replace(".", "_"))  # fd stays open (held) until exit
+    log_out = Path(args.log_out) if args.log_out else ROOT / f"target/vfio-guest-reports/vfio-guest-{tag}.log"
+    report_out = Path(args.report_out) if args.report_out else ROOT / f"target/vfio-guest-reports/vfio-guest-{tag}.json"
+    # Phase A: every input and output is validated here, before any lock, build or unbind.
+    why = validate_inputs(args, [("--log-out", log_out), ("--report-out", report_out)])
+    if why:
+        ap.error(why)
+    run_id = args.run_id or uuid.uuid4().hex
+
+    # Host-wide per-device lock, taken on a read-only fd of the sysfs directory and handed to QEMU.
+    try:
+        lock_fds = [lock_pci(b) for b in sorted(bdfs)]
+    except ValueError as exc:
+        ap.error(str(exc))
     # Private per-run workspace (0700, outside the 9p-exported checkout): the initramfs, the
     # staged stock modules and the PR3 table live here only for this run, so nothing is
     # shared with a concurrent run or readable by a later guest, and no path in it can be
@@ -1874,13 +2030,6 @@ def main() -> int:
     out_dir = Path(tempfile.mkdtemp(prefix=f"nv-rs-vfio-{tag}-"))
     atexit.register(shutil.rmtree, out_dir, ignore_errors=True)
     initramfs_path = out_dir / "initramfs.cpio.gz"
-    log_out = Path(args.log_out) if args.log_out else ROOT / f"target/vfio-guest-reports/vfio-guest-{tag}.log"
-    report_out = Path(args.report_out) if args.report_out else ROOT / f"target/vfio-guest-reports/vfio-guest-{tag}.json"
-    guard_inputs = [VMLINUZ] + [Path(x) for x in (args.romfile, args.stock_kmods_dir) if x]  # --home-mount is read-only in the guest: an output below it is harmless
-    guard_inputs += [Path(spec.partition(":")[0]) for spec in args.extra_blk]
-    why = alias_refusal([("--log-out", log_out), ("--report-out", report_out)], guard_inputs)
-    if why:
-        ap.error(why)
     log_out.parent.mkdir(parents=True, exist_ok=True)
     report_out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1927,6 +2076,9 @@ def main() -> int:
         stock_kmods_dir=stock_kmods_dir,
         repo_rw=args.repo_rw,
     )
+    stock_version = stock_module_version(stock_kmods_dir, out_dir, os.uname().release) if args.driver == "stock" else None
+    if not os.access(VMLINUZ, os.R_OK):
+        ap.error(f"kernel image {VMLINUZ} is not readable")
 
     acpi_ssdt: Optional[Path] = None
     if args.acpi_pr3:
@@ -1948,56 +2100,21 @@ def main() -> int:
         companions=companions,
         repo_rw=args.repo_rw,
     )
-
     # The build above may have created files at the output paths (kernel, initramfs, SSDT): re-check.
-    for opt, out_path in (("--log-out", log_out), ("--report-out", report_out)):
-        why = output_refusal(out_path)
-        if why:
-            raise SystemExit(f"{opt} {out_path}: {why}")
+    why = alias_refusal([("--log-out", log_out), ("--report-out", report_out)], [VMLINUZ])
+    if why:
+        raise SystemExit(why)
     try:
-        report_fd = open_output(report_out)  # held (flocked) across the run, written by fd only
-        log_fd = open_output(log_out)
+        log_fd = open_output(log_out)  # checked and flocked before the unbind; truncated when the guest starts
     except ValueError as exc:
         raise SystemExit(f"output refused: {exc}") from exc
-    # Everything that can fail on the host side (staging, SSDT, QEMU layout, outputs) is done
-    # before the first unbind, so a refusal never leaves a GPU detached from its host driver.
-    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
-    t0 = time.monotonic()
-    log_digest = hashlib.sha256()
-    out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, args.timeout, digest=log_digest, log_fd=log_fd)
-    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
-    run_rc = None
-    for line in out.splitlines():
-        s_ = line.strip()
-        if "NV_RS_VFIO_RUN_END rc=" in s_:
-            tail = s_.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()[0]
-            try:
-                run_rc = int(tail)
-            except ValueError:
-                pass
-    summaries = parse_suite_summaries(out)
-    suite_json = summaries[-1] if summaries else None
 
-    clean_unload = check_clean_unload(out, args.driver)
-    rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
-    passed = (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
-        suites_passed(summaries)
-    )
-    report = {
-        "_nv_rs_output": f"run_vfio_guest {OUTPUT_MARKER}",
-        "passed": passed,
+    base = {
         "bdf": bdfs[0] if len(bdfs) == 1 else ",".join(bdfs),
         "bdfs": bdfs,
         "driver": args.driver,
-        "elapsed_ms": elapsed_ms,
-        "timed_out": timed_out,
-        "qemu_rc": rc,
-        "guest_run_rc": run_rc,
-        "rmmod_ok": rmmod_ok,
-        "clean_unload": clean_unload,
-        "suite_result": suite_json,
         "log": str(log_out),
-        "log_sha256": log_digest.hexdigest(),
+        "stock_module_version": stock_version,
         # What this arm ran, so an offline comparison can refuse arms that did not run the same thing.
         "config": {
             "cmd": args.cmd,
@@ -2013,9 +2130,44 @@ def main() -> int:
             "cpu": os.environ.get("NV_RS_VM_CPU"),
         },
     }
-    write_output(report_fd, json.dumps(report, indent=2) + "\n")
+
+    def do_run() -> Dict[str, Any]:
+        ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
+        t0 = time.monotonic()
+        log_digest = hashlib.sha256()
+        out, rc, timed_out = run_qemu_streaming(
+            qemu_cmd, log_out, args.timeout, digest=log_digest, log_fd=log_fd, pass_fds=lock_fds)
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        run_rc = None
+        for line in out.splitlines():
+            s_ = line.strip()
+            if "NV_RS_VFIO_RUN_END rc=" in s_:
+                tail = s_.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()[0]
+                try:
+                    run_rc = int(tail)
+                except ValueError:
+                    pass
+        summaries = parse_suite_summaries(out)
+        clean_unload = check_clean_unload(out, args.driver)
+        rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
+        passed = (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
+            suites_passed(summaries)
+        )
+        return {
+            "passed": passed,
+            "elapsed_ms": elapsed_ms,
+            "timed_out": timed_out,
+            "qemu_rc": rc,
+            "guest_run_rc": run_rc,
+            "rmmod_ok": rmmod_ok,
+            "clean_unload": clean_unload,
+            "suite_result": summaries[-1] if summaries else None,
+            "log_sha256": log_digest.hexdigest(),
+        }
+
+    report = run_lifecycle(report_out, run_id, base, do_run)
     print(json.dumps(report, indent=2))
-    return 0 if passed else 1
+    return 0 if report["passed"] else 1
 
 
 if __name__ == "__main__":
