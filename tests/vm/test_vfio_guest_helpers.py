@@ -1349,7 +1349,10 @@ class SignalPolicyTests(unittest.TestCase):
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
-        return Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0] != "Z"
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0] != "Z"
+        except (FileNotFoundError, ProcessLookupError):  # exited between the two reads
+            return False
 
     def _stub(self, td: Path, ignore_term: bool = False, lines: int = 1):
         stub = td / "stub.py"
