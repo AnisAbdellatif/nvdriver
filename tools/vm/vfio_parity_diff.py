@@ -247,11 +247,9 @@ def diff_nested(
         for k in sorted(set(stock.keys()) | set(rust.keys())):
             path = f"{prefix}.{k}" if prefix else k
             if k not in stock:
-                entry = {"field": path, "stock": None, "rust": rust[k]}
-                (vol_deltas if is_vol(path) else strict).append(entry)
+                strict.append({"field": path, "stock": None, "rust": rust[k]})  # presence is never volatile
             elif k not in rust:
-                entry = {"field": path, "stock": stock[k], "rust": None}
-                (vol_deltas if is_vol(path) else strict).append(entry)
+                strict.append({"field": path, "stock": stock[k], "rust": None})
             else:
                 s_sub, v_sub = diff_nested(stock[k], rust[k], prefix=path, volatile_fields=volatile)
                 strict.extend(s_sub)
@@ -265,28 +263,24 @@ def diff_nested(
             vol_deltas.extend(v_sub)
     elif stock != rust:
         entry = {"field": prefix, "stock": stock, "rust": rust}
-        (vol_deltas if is_vol(prefix) else strict).append(entry)
+        # Only value drift is exempt: both sides must still carry a number (41 C vs N/A is strict).
+        has_num = all(re.search(r"\d", str(v)) for v in (stock, rust))
+        (vol_deltas if is_vol(prefix) and has_num else strict).append(entry)
     return strict, vol_deltas
 
 
-def _generated_artifact(out: Path) -> Path | None:
-    """The generated-artifact root (cached guest kernel, initramfs, staged modules) `out` falls in."""
-    lex = Path(os.path.abspath(out))
-    for root in (ROOT / "target/vm", ROOT / "target/vm-vfio"):
-        for cand in (Path(os.path.abspath(root)), root.resolve()):
-            if lex.is_relative_to(cand) or out.resolve().is_relative_to(cand):
-                return root
-    return None
-
-
-def _aliases(a: Path, b: Path) -> bool:
-    """Same resolved path, or the same inode through a hard link (both must exist)."""
-    if a.resolve() == b.resolve():
-        return True
+def _output_violation(
+    out: Path, extra: list[Path], romfile: str | None = None, stock_kmods_dir: str | None = None
+) -> str | None:
+    """Why `-o out` must be refused (input / generated artifact / ROM / other run file), or None.
+    Reuses run_vfio_guest's guard so both tools protect the same set of host files."""
+    sys.path.insert(0, str(RUN_VFIO.parent))
     try:
-        return a.exists() and b.exists() and a.samefile(b)
-    except OSError:
-        return False
+        import run_vfio_guest as rvg
+    finally:
+        sys.path.pop(0)
+    prot = rvg.protected_input_paths(rvg.OUT / "x", rvg.OUT / "x/initramfs.cpio.gz", romfile, stock_kmods_dir, [])
+    return rvg.output_path_violation(out, prot + extra, [rvg.OUT, ROOT / "target/vm"])
 
 
 def build_guest_probe_command(workload_cmd: str) -> str:
@@ -526,6 +520,8 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--compare-only requires --stock-report and --rust-report")
         s_rep = json.loads(Path(args.stock_report).read_text())
         r_rep = json.loads(Path(args.rust_report).read_text())
+        if Path(args.stock_report).resolve() == Path(args.rust_report).resolve():
+            ap.error("--stock-report and --rust-report name the same file")
         if s_rep.get("bdfs") and r_rep.get("bdfs") and s_rep["bdfs"] != r_rep["bdfs"]:
             ap.error(f"stock and rust reports cover different GPUs: {s_rep['bdfs']} vs {r_rep['bdfs']}")
         captured_bdfs = r_rep.get("bdfs") or s_rep.get("bdfs")
@@ -543,11 +539,10 @@ def main(argv: list[str] | None = None) -> int:
         r_log = r_log_path.read_text(errors="replace")
         tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
         out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
-        if _generated_artifact(out_path):
-            ap.error(f"-o {out_path} lies in generated boot artifacts ({_generated_artifact(out_path)})")
+        why = _output_violation(out_path, [Path(args.stock_report), Path(args.rust_report), s_log_path, r_log_path])
+        if why:
+            ap.error(f"-o {out_path}: {why}")
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        if any(_aliases(out_path, q) for q in (Path(args.stock_report), Path(args.rust_report), s_log_path, r_log_path)):
-            ap.error(f"-o {out_path} would overwrite an input report/log")
     else:
         # An explicit override that does not exist must not silently fall back to a default baseline.
         if args.romfile and not Path(args.romfile).is_file():
@@ -556,8 +551,9 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(f"--stock-kmods-dir not a directory: {args.stock_kmods_dir}")
         tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
         out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
-        if _generated_artifact(out_path):
-            ap.error(f"-o {out_path} lies in generated boot artifacts ({_generated_artifact(out_path)})")
+        out_dir_guard = _output_violation(out_path, [], args.romfile, args.stock_kmods_dir)
+        if out_dir_guard:
+            ap.error(f"-o {out_path}: {out_dir_guard}")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         if not args.cmd and len(bdfs) > 1:
             ap.error("the default workload exercises only the first GPU; pass --cmd for several --bdf")
@@ -567,9 +563,9 @@ def main(argv: list[str] | None = None) -> int:
         s_log_path = ROOT / f"reports/vfio-parity-run-{tag}-stock.log"
         r_rep_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.json"
         r_log_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.log"
-        protected = [s_rep_path, s_log_path, r_rep_path, r_log_path] + ([Path(args.romfile)] if args.romfile else [])
-        if any(_aliases(out_path, q) for q in protected):
-            ap.error(f"-o {out_path} would overwrite a live run report/log")
+        run_files_hit = _output_violation(out_path, [s_rep_path, s_log_path, r_rep_path, r_log_path])
+        if run_files_hit:
+            ap.error(f"-o {out_path}: {run_files_hit}")
         s_rep, s_log = run_vfio_arm(
             "stock",
             bdfs,

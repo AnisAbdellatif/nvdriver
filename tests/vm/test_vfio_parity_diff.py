@@ -359,6 +359,29 @@ class VfioParityDiffTests(unittest.TestCase):
         res = vdiff.compare_artifacts(rep, "FAIL c bad\n", rep, "PASS c ok\n")
         self.assertFalse(res["passed"])
 
+    def test_output_refuses_module_and_workload_inputs(self) -> None:
+        for rel in ("kernel-open/nvidia_rs.ko", "target/stock-580-kmods/nvidia.ko", "target/hardware-hello/cuda-parity-suite"):
+            with mock.patch.object(vdiff, "run_vfio_arm") as arm, self.assertRaises(SystemExit):
+                vdiff.main(["-o", str(vdiff.ROOT / rel)])
+            arm.assert_not_called()
+
+    def test_compare_only_refuses_same_report_twice(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "l.log").write_text("x")
+            rep = p / "r.json"
+            rep.write_text(json.dumps({"passed": True, "log": str(p / "l.log")}))
+            with self.assertRaises(SystemExit):
+                vdiff.main(["--compare-only", "--stock-report", str(rep), "--rust-report", str(rep), "-o", str(p / "o.json")])
+
+    def test_volatile_field_must_still_be_present_and_numeric(self) -> None:
+        strict, _ = vdiff.diff_nested({"temperature": {"gpu_temp": "41 C"}}, {"temperature": {"gpu_temp": "N/A"}})
+        self.assertTrue(strict)
+        strict, _ = vdiff.diff_nested({"temperature": {"gpu_temp": "41 C"}}, {"temperature": {}})
+        self.assertTrue(strict)
+        strict, vol = vdiff.diff_nested({"temperature": {"gpu_temp": "41 C"}}, {"temperature": {"gpu_temp": "44 C"}})
+        self.assertEqual((strict, len(vol)), ([], 1))
+
     def test_run_vfio_arm_ignores_stale_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rep = Path(td) / "r.json"
