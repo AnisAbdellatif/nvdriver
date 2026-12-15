@@ -193,8 +193,9 @@ struct nv_rs_kms_head_commit {
 	u32 sor_index;
 	u8  enable;
 	u8  tearing;
-	/* This mode passed validate_mode() before the caller asked for the head to go off to apply
-	 * it: commit_head() must not refuse it again while the head may be dark. */
+	/* Nonzero once this display, SOR, connector type, format and mode passed validation, so the
+	 * mode is not refused later while the head may be dark. validate_commit() and commit_head()
+	 * write it back; the caller keeps it, and clears it when any of those or the sink changes. */
 	u8  mode_validated;
 	u8  pad[1];
 	struct nv_rs_kms_mode_timings mode;
@@ -270,7 +271,7 @@ struct nv_rs_kms_ops {
 	/* A disable returns -EINPROGRESS when scanout is confirmed off but link or monitor
 	 * power cleanup is still pending: framebuffers may go, repeat it to retry the cleanup. */
 	int (*commit_head)(struct nv_rs_kms_device *dev,
-			   const struct nv_rs_kms_head_commit *commit);
+			   struct nv_rs_kms_head_commit *commit);
 	int (*validate_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
 			     u32 connector_type, u32 sor_index,
 			     const struct nv_rs_kms_mode_timings *mode,
@@ -305,6 +306,9 @@ struct nv_rs_kms_ops {
 	/* Appended last so every older slot keeps its offset. Retries the Core head
 	 * detach of every head still scanning; 0 only when all are confirmed. Frees nothing. */
 	int (*quiesce_scanout)(struct nv_rs_kms_device *dev);
+	/* Validates what commit->mode_validated does not already cover, and updates it. */
+	int (*validate_commit)(struct nv_rs_kms_device *dev,
+			       struct nv_rs_kms_head_commit *commit);
 };
 
 int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops, size_t ops_size);

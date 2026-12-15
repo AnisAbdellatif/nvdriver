@@ -395,12 +395,24 @@ struct nv_rs_inflight_fb {
 	struct drm_framebuffer *fb;
 };
 
+/* Everything a validated mode depends on, apart from the KMS rules that commit_head() checks. */
+struct nv_rs_mode_key {
+	u32 dpy_id, connector_type, sor_index, fb_format;
+	struct nv_rs_kms_mode_timings mode;
+	u32 sink_gen;
+	u64 epoch; /* drm_connector::epoch_counter: status and EDID changes */
+};
+
 struct nv_rs_drm_crtc {
 	struct drm_crtc base;
 	u32 head;
 	struct delayed_work flip_retry_work;
 	struct mutex pending_lock;
 	struct nv_rs_kms_head_commit pending_commit;
+	/* Last validation result (nv_rs_kms_head_commit::mode_validated) and what it is for.
+	 * Written under pending_lock; plain values, nothing to free. */
+	struct nv_rs_mode_key mode_key;
+	u8 mode_validated;
 	struct drm_framebuffer *pending_primary_fb;
 	struct drm_framebuffer *pending_cursor_fb;
 	struct list_head inflight_fbs;
@@ -434,6 +446,8 @@ struct nv_rs_drm_device {
 	/* GPU suspended (BAR0 may be in D3hot): deferred flips wait for resume.  Written under
 	 * every CRTC's pending_lock, so the retry work reads it under its own. */
 	bool hw_suspended;
+	/* Bumped when a sink may have changed: every validated mode is then checked again. */
+	atomic_t sink_gen;
 	u64 modifiers[8];
 	struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
 	struct drm_plane primary_planes[NV_RS_KMS_MAX_HEADS];
@@ -3521,11 +3535,36 @@ static bool nv_rs_head_is_off(int disable_rc)
 	return disable_rc == 0 || disable_rc == -EINPROGRESS;
 }
 
+/* Gives `next` the CRTC's validation result, or drops that result when it is for another
+ * configuration. The sink counters are read before any validation, so a change during one wins. */
+static void nv_rs_crtc_load_validation_locked(struct nv_rs_drm_crtc *nv_crtc,
+					      struct nv_rs_kms_head_commit *next)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(nv_crtc->base.dev);
+	struct nv_rs_mode_key key;
+	u32 i;
+
+	memset(&key, 0, sizeof(key)); /* compared with its padding */
+	key.dpy_id = next->dpy_id;
+	key.connector_type = next->connector_type;
+	key.sor_index = next->sor_index;
+	key.fb_format = next->fb_format;
+	key.mode = next->mode;
+	key.sink_gen = (u32)atomic_read(&nv_dev->sink_gen);
+	for (i = 0; i < nv_dev->num_connectors; i++)
+		if (nv_dev->connectors[i].info.dpy_id == next->dpy_id)
+			key.epoch = READ_ONCE(nv_dev->connectors[i].base.epoch_counter);
+	if (memcmp(&key, &nv_crtc->mode_key, sizeof(key)) != 0) {
+		memcpy(&nv_crtc->mode_key, &key, sizeof(key));
+		nv_crtc->mode_validated = 0;
+	}
+	next->mode_validated = nv_crtc->mode_validated;
+}
+
 /* Allocation and mode validation come before the forced disable, so failing them leaves the head
- * on; mode_validated keeps the relight, and a retry after a disable that timed out, from validating
- * (and allocating) again. Two later failures
- * can leave it dark until the next flip retries: a disable that times out after queuing the detach,
- * and link training when the head is lit again. Neither can be tested before the disable.
+ * on. A disable that times out after queuing the detach, and link training when the head is lit
+ * again, cannot be tested first and can leave it dark. The CRTC keeps the validation result, so
+ * every later retry or flip of the same configuration goes straight to the disable and the relight.
  * The caller unreserves `spare` on failure too. */
 static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
 					 struct nv_rs_kms_head_commit *next,
@@ -3537,6 +3576,7 @@ static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
 	bool new_primary = primary != NULL, new_cursor = cursor != NULL && cursor != primary;
 	unsigned int i, held = 0, added;
 
+	nv_rs_crtc_load_validation_locked(nv_crtc, next);
 	for (i = 0; i < NV_RS_INFLIGHT_RESERVE; i++) {
 		spare[i] = kzalloc(sizeof(*spare[i]), GFP_KERNEL);
 		if (!spare[i])
@@ -3557,10 +3597,8 @@ static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
 
 		/* Relighting the head is a full modeset: refuse here what that would refuse, while
 		 * the head is still on. The confirmed disable leaves both channels drained. */
-		rc = next->mode_validated ? 0 :
-		     nv_kms.validate_mode(kms_dev, next->dpy_id, next->connector_type,
-					  next->sor_index, &next->mode, next->fb_format);
-		next->mode_validated = rc == 0;
+		rc = nv_kms.validate_commit(kms_dev, next);
+		nv_crtc->mode_validated = next->mode_validated;
 		memset(&off, 0, sizeof(off));
 		off.head = nv_crtc->head;
 		if (rc == 0 && !nv_rs_head_is_off(nv_kms.commit_head(kms_dev, &off)))
@@ -3626,8 +3664,10 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 					   nv_crtc->pending_primary_fb,
 					   nv_crtc->pending_cursor_fb, spare);
 	reserved = rc == 0;
-	if (reserved)
+	if (reserved) {
 		rc = nv_kms.commit_head(nv_dev->kms_dev, &nv_crtc->pending_commit);
+		nv_crtc->mode_validated = nv_crtc->pending_commit.mode_validated;
+	}
 	if (rc == 0) {
 		nv_rs_inflight_unreserve(spare);
 		ev = nv_crtc->pending_event;
@@ -3688,6 +3728,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	cancel_delayed_work_sync(&nv_crtc->flip_retry_work);
 	mutex_lock(&nv_crtc->pending_lock);
 	nv_rs_crtc_clear_pending_locked(nv_crtc, true);
+	nv_crtc->mode_validated = 0;
 	mutex_unlock(&nv_crtc->pending_lock);
 	/* Detach scanout window and wait for Core UPDATE completion before
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
@@ -3823,9 +3864,11 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					break;
 				usleep_range(1000, 2000);
 			}
+			mutex_lock(&nv_crtc->pending_lock);
+			if (reserved)
+				nv_crtc->mode_validated = commit.mode_validated;
 			if (rc == 0) {
 				nv_rs_inflight_unreserve(spare);
-				mutex_lock(&nv_crtc->pending_lock);
 				nv_rs_crtc_swap_active_fbs_locked(
 					nv_crtc,
 					(ps && ps->fb) ? ps->fb : NULL,
@@ -3836,7 +3879,6 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit_ok = 0;
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d); deferring\n",
 						    commit.head, rc);
-				mutex_lock(&nv_crtc->pending_lock);
 				if (reserved) {
 					nv_rs_crtc_hold_inflight_locked(nv_crtc, ps ? ps->fb : NULL, spare);
 					nv_rs_crtc_hold_inflight_locked(
@@ -3918,6 +3960,7 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 {
 	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
+	bool had_edid = connector->edid_blob_ptr != NULL;
 	u8 *edid_buf;
 	u32 edid_len = 0;
 	int count = 0;
@@ -3950,6 +3993,9 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 #endif
 	}
 	kfree(edid_buf);
+	/* epoch_counter counts a changed EDID, but not the first one after none. */
+	if (had_edid != (connector->edid_blob_ptr != NULL))
+		atomic_inc(&nv_dev->sink_gen);
 
 	if (count == 0) {
 		count = drm_add_modes_noedid(connector, 1920, 1080);
@@ -4467,6 +4513,7 @@ static bool nv_rs_drm_quiesce_crtcs(struct nv_rs_drm_device *nv_dev)
 			       !list_empty(&nv_crtc->inflight_fbs) ||
 			       nv_crtc->win_update_in_flight;
 		nv_rs_crtc_clear_pending_locked(nv_crtc, true);
+		nv_crtc->mode_validated = 0;
 		mutex_unlock(&nv_crtc->pending_lock);
 		/* A failed atomic shutdown leaves armed events, and no vblank may come any more. */
 		nv_rs_crtc_vblank_off(nv_crtc);
@@ -4699,6 +4746,7 @@ static void nv_rs_drm_set_suspended(struct nv_rs_drm_device *nv_dev, bool suspen
 {
 	u32 i;
 
+	atomic_inc(&nv_dev->sink_gen); /* the sink may be another one after the resume */
 	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
 		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
 		bool pending;
@@ -4747,11 +4795,14 @@ static void nv_rs_drm_cb_hotplug(u32 gpu_id, u32 dpy_mask)
 {
 	struct nv_rs_drm_device *nv_dev;
 
+	/* The mask names plugged displays only (0 for an unplug), so every display counts. */
 	(void)dpy_mask;
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev)
+		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev) {
+			atomic_inc(&nv_dev->sink_gen);
 			drm_kms_helper_hotplug_event(nv_dev->dev);
+		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
 }
@@ -4799,7 +4850,7 @@ static int __init nv_rs_drm_init(void)
 	if (ret)
 		return ret;
 	/* Without MODVERSIONS an older nvidia_rs_modeset can fill a shorter table. */
-	if (!nv_kms.quiesce_scanout)
+	if (!nv_kms.validate_commit)
 		return -EINVAL;
 
 	nv_rs_fence_wq = alloc_workqueue("nv_rs_drm_fence", WQ_UNBOUND, 0);

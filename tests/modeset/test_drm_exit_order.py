@@ -129,7 +129,7 @@ class DrmTeardownRetention(unittest.TestCase):
 
     def test_kms_ops_handoff_is_size_checked(self):
         self.assertRegex(self.src, r"nv_rs_kms_get_ops\(&nv_kms, sizeof\(nv_kms\)\);\s*if \(ret\)\s*return ret;"
-                                   r"[^;]*if \(!nv_kms\.quiesce_scanout\)\s*return -EINVAL;")
+                                   r"[^;]*if \(!nv_kms\.validate_commit\)\s*return -EINVAL;")
 
 
 QUIESCE_HARNESS = r"""
@@ -367,6 +367,8 @@ struct nv_rs_kms_semsurf_waiter { struct list_head link; };
 struct nv_rs_kms_semsurf { int lock; struct list_head waiters; u32 rm_client, rm_max_mem_handle, rm_sem_mem_handle,
                            rm_semsurf_handle; u64 *values; };
 struct nv_rs_kms_mode_timings { int unused; };
+struct nv_rs_kms_head_commit { u32 dpy_id, connector_type, sor_index, fb_format; u8 mode_validated;
+                               struct nv_rs_kms_mode_timings mode; };
 typedef struct { int v; } atomic_t;
 #define atomic_set(a, x) ((a)->v = (x))
 #define atomic_xchg(a, x) ({ int _o = (a)->v; (a)->v = (x); _o; })
@@ -374,11 +376,11 @@ struct nv_rs_kms_head_state { int vblank_work_lock, vblank_work; atomic_t hw_vbl
 static int queued, nv_rs_kms_wq_obj, *nv_rs_kms_wq = &nv_rs_kms_wq_obj;
 #define queue_delayed_work(wq, w, d) ((void)(wq), (void)(w), (void)(d), queued++)
 #define kms_vblank_delay_jiffies(hs) ((void)(hs), 1)
-struct nv_rs_kms_device { u32 gpu_id, h_client, num_heads; bool gpu_removed; struct nv_rs_kms_head_state heads[1]; };
+struct nv_rs_kms_device { u32 gpu_id, h_client, num_heads; bool gpu_removed, dp_manual_enabled; struct nv_rs_kms_head_state heads[1]; };
 static int locked, nv_rs_kms_lock;
 #define mutex_lock(m) ((void)(m), locked++)
 #define mutex_unlock(m) ((void)(m), locked--)
-static int rm_frees, vram_frees, unmaps, zaps, iounmaps, vunmaps, puts, pin_releases, syncs, validated;
+static int rm_frees, vram_frees, unmaps, zaps, iounmaps, vunmaps, puts, pin_releases, syncs, validated, validate_rc;
 static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { (void)m; zaps++; }
 static void iounmap(void *p) { (void)p; iounmaps++; }
 static void vunmap(void *p) { (void)p; vunmaps++; }
@@ -392,7 +394,7 @@ static void nv_rs_modeset_vram_free(u32 g, u64 t) { (void)g; (void)t; vram_frees
 static void kms_rm_free(u32 c, u32 p, u32 h) { (void)c; (void)p; (void)h; rm_frees++; }
 static int kms_validate_mode_locked(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c,
                                     const struct nv_rs_kms_mode_timings *m, u32 f) {
-    (void)d; (void)a; (void)b; (void)c; (void)m; (void)f; assert(locked == 1); validated++; return 0;
+    (void)d; (void)a; (void)b; (void)c; (void)m; (void)f; assert(locked == 1); validated++; return validate_rc;
 }
 %s
 static struct nv_rs_kms_mem_entry *vid_entry(void) {
@@ -433,6 +435,18 @@ int main(void) {
     assert(rm_frees == 2 + 2 + 3 && vram_frees == 1 && unmaps == 1);
     assert(kms_validate_mode(&dev, 1, 0, 0, &mode, 0) == 0 && validated == 1 && locked == 0);
     assert(kms_enable_vblank(&dev, 0) == 0 && queued == 1 && dev.heads[0].vblank_enabled.v == 1);
+    /* A result is kept for as long as the DP rules it was made under apply. */
+    struct nv_rs_kms_head_commit c = { .dpy_id = 4 };
+    validated = 0;
+    assert(kms_validate_commit(&dev, &c) == 0 && validated == 1 && c.mode_validated);
+    validate_rc = -EINVAL;
+    assert(kms_validate_commit(&dev, &c) == 0 && validated == 1 && c.mode_validated);
+    dev.dp_manual_enabled = true; /* latched by another head */
+    assert(kms_validate_commit(&dev, &c) == -EINVAL && validated == 2 && !c.mode_validated);
+    validate_rc = 0;
+    assert(kms_validate_commit(&dev, &c) == 0 && validated == 3 && c.mode_validated);
+    dev.gpu_removed = true;
+    assert(kms_validate_commit(&dev, &c) == -ENODEV && validated == 3 && locked == 0);
     return 0;
 }
 """
@@ -488,6 +502,8 @@ class GpuRemovalLeak(unittest.TestCase):
                            input=REMOVED_IOCTL_HARNESS.replace("%s", body), text=True, check=True)
             subprocess.run([str(exe)], check=True)
         ops = "\n".join(fn(sig) for sig in ("static void kms_free_memory_entry(", "static void kms_semsurf_destroy(",
+                                             "static u8 kms_mode_rules(", "static int kms_validate_commit_locked(",
+                                             "static int kms_validate_commit(struct",
                                              "static int kms_validate_mode(struct", "static int kms_enable_vblank("))
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "removed_ops"
@@ -575,7 +591,8 @@ struct nv_rs_drm_crtc { int pending_lock, flip_retry_work; bool has_pending_comm
                         struct drm_framebuffer *active_primary_fb, *active_cursor_fb, *pending_primary_fb,
                                                *pending_cursor_fb;
                         struct list_head inflight_fbs; };
-struct nv_rs_drm_device { u32 num_heads; bool hw_suspended, mode_config_inited; struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
+#define atomic_inc(p) ((*(p))++)
+struct nv_rs_drm_device { u32 num_heads; int sink_gen; bool hw_suspended, mode_config_inited; struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
                           struct drm_device *dev; };
 static struct nv_rs_kms_memory mem;
 static struct list_head revokers = { &revokers, &revokers };
@@ -587,7 +604,7 @@ int main(void) {
     nv_rs_drm_set_suspended(&d, true);
     assert(d.hw_suspended && cancels == 3 && schedules == 0 && locked == 0);
     nv_rs_drm_set_suspended(&d, false);
-    assert(!d.hw_suspended && cancels == 3 && schedules == 1);
+    assert(!d.hw_suspended && cancels == 3 && schedules == 1 && d.sink_gen == 2);
 
     struct nv_rs_gem_object g = { .kms_mem = &mem, .bar1_revoker = { .revoke = revoke }, .bar1_revoker_attached = true };
     struct nv_rs_drm_fb fb = { .nv_gem = &g };
@@ -776,7 +793,9 @@ class KmsIdleQueryAndAbi(unittest.TestCase):
         self.assertIn("hs->hw_hdmi_pkt_tries = 0;", self.src)
 
     def test_ops_struct_appends_quiesce_and_get_ops_checks_size(self):
-        self.assertRegex(self.hdr, r"int \(\*quiesce_scanout\)\(struct nv_rs_kms_device \*dev\);\n\};")
+        self.assertRegex(self.hdr, r"int \(\*quiesce_scanout\)\(struct nv_rs_kms_device \*dev\);\n[^;]*"
+                                   r"int \(\*validate_commit\)\(struct nv_rs_kms_device \*dev,\s*"
+                                   r"struct nv_rs_kms_head_commit \*commit\);\n\};")
         self.assertIn("int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops, size_t ops_size);", self.hdr)
         self.assertRegex(self.src, r"ops_size != sizeof\(\*out_ops\)")
 
@@ -964,15 +983,22 @@ struct nv_rs_kms_head_commit { u32 head, dpy_id, connector_type, sor_index; uint
     struct nv_rs_kms_memory *primary_mem, *cursor_mem; u64 primary_dma_addr, fb_modifier;
     u32 fb_width, fb_height, fb_pitch, fb_format, fb_offset, cursor_w, cursor_h; s32 cursor_x, cursor_y; };
 struct drm_connector_state { struct drm_crtc *crtc; };
-struct nv_rs_drm_connector { struct { struct drm_connector_state *state; } base;
+struct nv_rs_drm_connector { struct { struct drm_connector_state *state; u64 epoch_counter; } base;
                              struct { u32 dpy_id, type, sor_index; } info; };
 #define NV_RS_KMS_MAX_HEADS 4
 struct nv_rs_drm_crtc;
-struct nv_rs_drm_device { void *kms_dev; bool hw_suspended; u32 num_connectors, num_heads;
+typedef int atomic_t;
+#define atomic_read(p) (*(p))
+#define atomic_inc(p) ((*(p))++)
+#define READ_ONCE(x) (x)
+struct nv_rs_drm_device { struct list_head link; struct drm_device *dev; u32 gpu_id; atomic_t sink_gen;
+                          void *kms_dev; bool hw_suspended; u32 num_connectors, num_heads;
                           struct nv_rs_drm_crtc *crtcs;
-                          struct nv_rs_drm_connector connectors[1]; };
+                          struct nv_rs_drm_connector connectors[2]; };
 struct nv_rs_inflight_fb { struct list_head link; struct drm_framebuffer *fb; };
+%KEY%
 struct nv_rs_drm_crtc { struct drm_crtc base; u32 head; struct delayed_work flip_retry_work; int pending_lock;
+    struct nv_rs_mode_key mode_key; uint8_t mode_validated;
     struct nv_rs_kms_head_commit pending_commit; struct drm_framebuffer *pending_primary_fb, *pending_cursor_fb;
     struct list_head inflight_fbs; struct drm_framebuffer *active_primary_fb, *active_cursor_fb;
     struct drm_pending_vblank_event *pending_event; bool has_pending_commit, win_update_in_flight, vblank_on;
@@ -998,14 +1024,38 @@ static void drm_crtc_send_vblank_event(struct drm_crtc *c, struct drm_pending_vb
 static void drm_crtc_arm_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e)
 { assert(e && c->dev->event_lock == 1); armed++; }
 #define cancel_delayed_work_sync(w) ((void)(w))
-#define schedule_delayed_work(w, d) ((void)(w), assert(depth == 1), rearmed++)
+#define schedule_delayed_work(w, d) ((void)(w), assert(depth == 1 || (d) == 0), rearmed++)
+static int validate_rc, validates, rules = 1; /* rules: the KMS side's current token */
+static bool any_key, dark; /* dark: lighting the head is a modeset, which validates like KMS does */
+static void (*in_kms)(void); /* runs during a validation or a commit, as another CPU would */
+static int validate_commit(void *k, struct nv_rs_kms_head_commit *c)
+{
+    assert(k && (any_key || (c->dpy_id == 4 && c->connector_type == 2 && c->sor_index == 1 &&
+                             c->mode.hdisplay == 1920 && c->fb_format == 24)));
+    if (c->mode_validated == rules)
+        return 0;
+    validates++;
+    if (in_kms)
+        in_kms();
+    c->mode_validated = validate_rc == 0 ? rules : 0;
+    return validate_rc;
+}
 static int commit_head(void *k, struct nv_rs_kms_head_commit *c)
 {
-    (void)k;
+    int rc;
+
     assert(plugged && c->head == 1 && (depth == 1 || (teardown && !c->enable)));
     if (!c->enable) {
         offs++;
+        dark = true; /* a timed-out detach is queued all the same */
         return off_rc;
+    }
+    if (any_key && dark) {
+        rc = validate_commit(k, c);
+        if (rc)
+            return rc;
+        if (commit_rc == 0)
+            dark = false;
     }
     commits++;
     relight_validated = c->mode_validated;
@@ -1013,16 +1063,13 @@ static int commit_head(void *k, struct nv_rs_kms_head_commit *c)
 }
 static int quiesce_scanout(void *k) { (void)k; quiesces++; return quiesce_rc; }
 struct nv_rs_kms_device;
-static int validate_rc, validates;
-static int validate_mode(void *k, u32 dpy_id, u32 type, u32 sor, const struct nv_rs_kms_mode_timings *m, u32 fmt)
-{
-    assert(k && dpy_id == 4 && type == 2 && sor == 1 && m->hdisplay == 1920 && fmt == 24);
-    validates++;
-    return validate_rc;
-}
 static struct { int (*commit_head)(void *, struct nv_rs_kms_head_commit *); int (*quiesce_scanout)(void *);
-                __typeof__(&validate_mode) validate_mode; }
-    nv_kms = { commit_head, quiesce_scanout, validate_mode };
+                int (*validate_commit)(void *, struct nv_rs_kms_head_commit *); }
+    nv_kms = { commit_head, quiesce_scanout, validate_commit };
+static bool modeset = true;
+static int nv_rs_drm_list_lock, hotplug_events;
+static struct list_head nv_rs_drm_devices;
+#define drm_kms_helper_hotplug_event(d) ((void)(d), hotplug_events++)
 #define usleep_range(a, b) ((void)0)
 #define list_empty(h) ((h)->next == (h))
 #define WRITE_ONCE(x, v) ((x) = (v))
@@ -1042,6 +1089,41 @@ static struct dma_fence fence;
 static struct drm_pending_vblank_event ev;
 static struct drm_crtc_state crtc_state;
 static nv_rs_drm_atomic_state_t state = { &crtc_state };
+static struct drm_connector_state lit_by_c = { &c.base };
+static struct drm_format_info formats[2] = { { 24 }, { 30 } };
+static struct nv_rs_drm_fb pool[40];
+
+static void drop(int i)
+{
+    struct nv_rs_drm_connector *conn = &nd.connectors[0];
+
+    switch (i) {
+    /* what the result was for */
+    case 0: conn->info.dpy_id = 8; break;
+    case 1: conn->info.type = 3; break;
+    case 2: conn->info.sor_index = 2; break;
+    case 3: crtc_state.adjusted_mode.clock++; break;
+    case 4: crtc_state.adjusted_mode.hdisplay++; break;
+    case 5: crtc_state.adjusted_mode.vtotal++; break;
+    case 6: crtc_state.adjusted_mode.flags++; break;
+    case 7: break; /* the next fb has another format */
+    case 8: rules = 2; break; /* another head latched manual DP mode */
+    /* what may have changed the sink */
+    case 9: nv_rs_drm_cb_hotplug(7, 4); break;
+    case 10: nv_rs_drm_cb_hotplug(7, 0); break; /* an unplug names no display */
+    case 11: conn->base.epoch_counter++; break; /* status or EDID change */
+    case 12: nv_rs_drm_set_suspended(&nd, true); nv_rs_drm_set_suspended(&nd, false); break;
+    case 13: teardown = true; nv_rs_drm_quiesce_crtcs(&nd); teardown = false; break;
+    case 14: teardown = true; nv_rs_crtc_atomic_disable(&c.base, &state); teardown = false; break;
+    /* nothing the result depends on */
+    case 15: nv_rs_drm_cb_hotplug(9, 4); break; /* another GPU */
+    case 16: nd.connectors[1].base.epoch_counter++; break; /* another display */
+    case 17: cs.fb = &cfb.base; cs.visible = true; crtc_state.async_flip = true; break;
+    }
+}
+#define DROPS 15
+#define KEEPS 18
+static void sink_changes(void) { in_kms = NULL; nv_rs_drm_cb_hotplug(7, 4); }
 
 /* Head 0 lit with a primary and a cursor fb; the new commit carries an event. */
 static void reset(bool is_plugged, int rc)
@@ -1097,6 +1179,44 @@ static void defer(void)
     nv_rs_crtc_atomic_flush(&c.base, &state);
     assert(commits == 3 && rearmed == 1 && c.has_pending_commit && c.pending_event == &ev && !sent && !armed);
     assert(depth == 0 && c.pending_lock == 0);
+}
+/* A lit head with 16 pinned fbs whose forced disable timed out after the mode was validated. */
+static void go_dark(void)
+{
+    int i;
+
+    reset(true, 0);
+    any_key = true; dark = false; in_kms = NULL; rules = 1;
+    nodes = validates = validate_rc = 0;
+    off_rc = -ETIMEDOUT; quiesce_rc = -EBUSY;
+    memset(pool, 0, sizeof(pool));
+    for (i = 0; i < 40; i++)
+        pool[i].base.format = &formats[0];
+    for (i = 0; i < 16; i++) {
+        struct nv_rs_inflight_fb *n = node_alloc(sizeof(*n));
+
+        n->fb = &pool[i].base; n->fb->refs = 1;
+        list_add_tail(&n->link, &c.inflight_fbs);
+    }
+    nd.gpu_id = 7; nd.dev = &dev; nd.num_heads = 1; nd.crtcs = &c; nd.hw_suspended = false;
+    nv_rs_drm_devices.next = nv_rs_drm_devices.prev = &nd.link;
+    nd.link.next = nd.link.prev = &nv_rs_drm_devices;
+    nd.num_connectors = 2;
+    memset(nd.connectors, 0, sizeof(nd.connectors));
+    nd.connectors[0].base.state = &lit_by_c;
+    nd.connectors[0].info.dpy_id = 4; nd.connectors[0].info.type = 2; nd.connectors[0].info.sor_index = 1;
+    nd.connectors[1].info.dpy_id = 16;
+    crtc_state.adjusted_mode.hdisplay = 1920;
+    ps.fb = &pool[20].base; cs.fb = NULL; cs.visible = false;
+    nv_rs_crtc_atomic_flush(&c.base, &state);
+    assert(validates == 1 && offs == 1 && commits == 0 && dark && c.has_pending_commit);
+}
+static void flip(int fb)
+{
+    ps.fb = &pool[fb].base;
+    if (!crtc_state.event)
+        crtc_state.event = &ev;
+    nv_rs_crtc_atomic_flush(&c.base, &state);
 }
 int main(int argc, char **argv)
 {
@@ -1180,7 +1300,7 @@ int main(int argc, char **argv)
         /* The disable timed out, so the head may be dark: its retry must not validate again. */
         ps.fb = &many[29].base; crtc_state.event = &ev;
         nv_rs_crtc_atomic_flush(&c.base, &state);
-        assert(commits == 17 && offs == 26 && c.pending_commit.mode_validated);
+        assert(commits == 17 && offs == 26 && c.mode_validated);
         validates = 0; validate_rc = -EINVAL;
         nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
         assert(validates == 0 && commits == 17 && offs == 27 && c.has_pending_commit && nodes == 16);
@@ -1192,6 +1312,7 @@ int main(int argc, char **argv)
 
             alloc_fail_at = i < 4 ? 1 + i / 2 : 0;
             validate_rc = i < 4 ? 0 : -EINVAL;
+            nd.sink_gen++; /* the sink may be another one: validated again, while the head is on */
             ps.fb = &many[30].base; crtc_state.event = &ev;
             if (worker)
                 nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
@@ -1352,6 +1473,104 @@ int main(int argc, char **argv)
                 }
         break;
     }
+    case 10: { /* the result outlives the flip: a dark head is lit again although validation would fail now */
+        int reuse, i;
+
+        for (reuse = 0; reuse < 2; reuse++) {
+            go_dark();
+            validate_rc = -EINVAL;
+            for (i = 0; i < 21; i++)
+                nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+            assert(!c.has_pending_commit && validates == 1 && offs == 22 && commits == 0 && dark);
+            if (!reuse) {
+                flip(21); /* the disable still times out: tried again, not refused */
+                assert(validates == 1 && offs == 23 && c.has_pending_commit);
+                off_rc = 0;
+            }
+            commit_rc = -EIO; /* link training fails once */
+            flip(reuse ? 3 : 22);
+            assert(validates == 1 && offs == (reuse ? 22 : 24) && commits == 1 && dark);
+            commit_rc = 0;
+            flip(reuse ? 3 : 22);
+            assert(validates == 1 && commits == 2 && !dark && !c.has_pending_commit);
+            assert(c.active_primary_fb == &pool[reuse ? 3 : 22].base && nodes == 0 && c.pending_lock == 0);
+            flip(23); /* and stays on the CRTC while the head is lit */
+            assert(validates == 1 && commits == 3 && relight_validated);
+        }
+        break;
+    }
+    case 11: { /* each key field and each invalidation: validated again before the disable */
+        int i, worker, ok;
+
+        for (i = 0; i < KEEPS; i++)
+            for (worker = 0; worker < 2; worker++)
+                for (ok = 0; ok < 2; ok++) {
+                    bool dropped = i < DROPS;
+                    int before;
+
+                    if (worker && (i < 8 || i == 13 || i == 14 || i == 17))
+                        continue; /* the worker's commit is fixed, or the event cancels it */
+                    go_dark();
+                    drop(i);
+                    if (i == 13 || i == 14) { /* both retried the disable and kept the pins */
+                        assert(!c.has_pending_commit && nodes == 16 && !c.mode_validated);
+                    }
+                    pool[21].base.format = &formats[i == 7];
+                    validate_rc = ok ? 0 : -EINVAL;
+                    off_rc = 0;
+                    before = offs;
+                    if (worker)
+                        nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+                    else
+                        flip(21);
+                    assert(validates == 1 + dropped);
+                    assert(offs == before + (ok || !dropped) && commits == (ok || !dropped));
+                    assert(dark == !(ok || !dropped) && nodes == (dark ? 16 : 0));
+                    assert(c.pending_lock == 0 && nv_rs_drm_list_lock == 0 && depth == 0);
+                }
+        break;
+    }
+    case 12: { /* a sink change during a validation or a commit wins over the result it produced */
+        int in_commit;
+
+        for (in_commit = 0; in_commit < 2; in_commit++) {
+            go_dark();
+            if (in_commit)
+                flip(3); /* lit by a reused fb */
+            else
+                drop(9);
+            in_kms = sink_changes;
+            if (in_commit) {
+                dark = true; rules = 2; /* this commit validates inside commit_head */
+                flip(3);
+            } else {
+                flip(21);
+            }
+            assert(!in_kms && validates == 2 && c.mode_validated);
+            flip(in_commit ? 4 : 22);
+            assert(validates == (in_commit ? 2 : 3) && (in_commit ? commits == 3 : offs == 3));
+            if (in_commit)
+                assert(!relight_validated);
+        }
+        break;
+    }
+    case 13: /* validated inside commit_head, which then failed: neither path validates for the retry */
+        go_dark();
+        drop(9);
+        commit_rc = -EBUSY;
+        flip(3);
+        assert(validates == 2 && commits == 3 && c.has_pending_commit);
+        validate_rc = -EINVAL;
+        nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+        assert(validates == 2 && commits == 4 && c.has_pending_commit);
+        drop(9);
+        validate_rc = 0;
+        nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+        validate_rc = -EINVAL;
+        commit_rc = 0;
+        nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+        assert(validates == 3 && commits == 6 && !dark && !c.has_pending_commit);
+        break;
     default:
         assert(0);
     }
@@ -1404,16 +1623,20 @@ class DrmTeardownBlocksLateCommits(unittest.TestCase):
             "nv_rs_crtc_atomic_enable", "nv_rs_crtc_vblank_off",
             "nv_rs_crtc_complete_event", "nv_rs_crtc_clear_inflight_locked",
             "nv_rs_inflight_unreserve", "nv_rs_crtc_hold_inflight_locked", "nv_rs_crtc_swap_active_fbs_locked",
-            "nv_rs_head_is_off", "nv_rs_inflight_reserve_locked",
+            "nv_rs_head_is_off", "nv_rs_crtc_load_validation_locked", "nv_rs_inflight_reserve_locked",
             "nv_rs_crtc_clear_pending_locked", "nv_rs_crtc_flip_retry_fn", "nv_rs_crtc_atomic_flush",
-            "nv_rs_crtc_atomic_disable", "nv_rs_drm_quiesce_crtcs"))
+            "nv_rs_crtc_atomic_disable", "nv_rs_drm_quiesce_crtcs", "nv_rs_drm_set_suspended",
+            "nv_rs_drm_cb_hotplug"))
+        key = re.search(r"^struct nv_rs_mode_key \{.*?^\};", drm, re.M | re.S).group(0)
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "h"
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
-                           input=UNPLUG_LIGHT_HARNESS.replace("%s", body), text=True, check=True)
+                           input=UNPLUG_LIGHT_HARNESS.replace("%s", body).replace("%KEY%", key), text=True, check=True)
             for case, what in enumerate(("unchanged fb", "cursor cleared", "retry worker", "plugged", "disable",
                                          "pin bound", "reservation and timeout", "disable paths",
-                                         "armed events", "pin bound counts new fbs")):
+                                         "armed events", "pin bound counts new fbs", "relight keeps the result",
+                                         "key fields and invalidations", "concurrent sink change",
+                                         "validated by the failed commit")):
                 with self.subTest(what):
                     run = subprocess.run([str(exe), str(case)], capture_output=True, text=True)
                     self.assertEqual(run.returncode, 0, run.stderr)

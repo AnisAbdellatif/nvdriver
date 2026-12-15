@@ -5783,6 +5783,36 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return rc;
 }
 
+/* The DP rules depend on manual mode, which any head's training can latch for the whole GPU. */
+static u8 kms_mode_rules(const struct nv_rs_kms_device *dev)
+{
+	return dev->dp_manual_enabled ? 2U : 1U;
+}
+
+static int kms_validate_commit_locked(struct nv_rs_kms_device *dev,
+				      struct nv_rs_kms_head_commit *commit)
+{
+	int rc = 0;
+
+	if (commit->mode_validated != kms_mode_rules(dev))
+		rc = kms_validate_mode_locked(dev, commit->dpy_id, commit->connector_type,
+					      commit->sor_index, &commit->mode, commit->fb_format);
+	commit->mode_validated = rc == 0 ? kms_mode_rules(dev) : 0U;
+	return rc;
+}
+
+static int kms_validate_commit(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_commit *commit)
+{
+	int rc;
+
+	if (!dev || !commit)
+		return -EINVAL;
+	mutex_lock(&nv_rs_kms_lock);
+	rc = dev->gpu_removed ? -ENODEV : kms_validate_commit_locked(dev, commit);
+	mutex_unlock(&nv_rs_kms_lock);
+	return rc;
+}
+
 static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 			     u32 connector_type, u32 sor_index,
 			     const struct nv_rs_kms_mode_timings *mode,
@@ -5800,7 +5830,7 @@ static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 }
 
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
-			      const struct nv_rs_kms_head_commit *commit)
+			      struct nv_rs_kms_head_commit *commit)
 {
 	u32 head = commit->head;
 	u32 head_stride = nvdisp_core_is_c9_plus(dev) ? 0x800U : 0x400U;
@@ -6025,6 +6055,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		u32 sor;
 		u32 sor_proto;
 		bool link_ok = true;
+		int vrc;
 		/* NVC57D/NVC67D/NVC77D/NVC97D/NVCA7D_HEAD_SET_CONTROL_OUTPUT_RESOURCE:
 		 * bits [1:0]=COMPLETE_RASTER (1), bit 2=NHSYNC, bit 3=NVSYNC,
 		 * bits [7:4]=PIXEL_DEPTH (4=BPP_24_444 8bpc, 5=BPP_30_444 10bpc),
@@ -6035,18 +6066,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      ((m->flags & (1U << 3)) ? (1U << 3) : 0U) |
 			      ((dev->caps.core_channel_class >= 0xc57dU) ? (0x3fU << 26) : 0U);
 
-		if (!commit->mode_validated) {
-			int vrc = kms_validate_mode_locked(dev, commit->dpy_id,
-							   commit->connector_type,
-							   commit->sor_index, m,
-							   commit->fb_format);
-
-			if (vrc != 0) {
-				pr_warn("nvidia_rs_modeset: head %u mode validation failed dpy=0x%x pclk=%lluHz core=0x%x rc=%d\n",
-					head, commit->dpy_id, (unsigned long long)pclk_hz,
-					dev->caps.core_channel_class, vrc);
-				return vrc;
-			}
+		vrc = kms_validate_commit_locked(dev, commit);
+		if (vrc != 0) {
+			pr_warn("nvidia_rs_modeset: head %u mode validation failed dpy=0x%x pclk=%lluHz core=0x%x rc=%d\n",
+				head, commit->dpy_id, (unsigned long long)pclk_hz,
+				dev->caps.core_channel_class, vrc);
+			return vrc;
 		}
 		if (!kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id))
 			return -EBUSY;
@@ -6095,6 +6120,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			link_ok = kms_train_dp_link_gsp(dev, commit->dpy_id, sor, head,
 							sor_proto, m, pclk_hz, is_10bpc,
 							hs->hw_dsc_enabled, &hs->pending_dsc_plan);
+			/* Only a DSC plan latches manual mode, and the plan check is the same
+			 * in both modes: the result above still holds for this commit. */
+			commit->mode_validated = kms_mode_rules(dev);
 		}
 		if (!link_ok) {
 			/* Any prior active/pending-detach compressed head was already quiesced
@@ -6483,7 +6511,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 }
 
 static int kms_commit_head(struct nv_rs_kms_device *dev,
-			   const struct nv_rs_kms_head_commit *commit)
+			   struct nv_rs_kms_head_commit *commit)
 {
 	struct nv_rs_kms_head_state *hs;
 	int ret;
@@ -6919,6 +6947,7 @@ int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops, size_t ops_size)
 	out_ops->free_memory             = kms_free_memory;
 	out_ops->commit_head             = kms_commit_head;
 	out_ops->quiesce_scanout         = kms_quiesce_scanout;
+	out_ops->validate_commit         = kms_validate_commit;
 	out_ops->validate_mode           = kms_validate_mode;
 	out_ops->enable_vblank           = kms_enable_vblank;
 	out_ops->disable_vblank          = kms_disable_vblank;
