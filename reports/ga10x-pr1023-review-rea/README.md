@@ -93,6 +93,7 @@ work on hardware that is gone, and the next GPU at the same address must not run
 | removed or replaced while open (retired) | the KMS devices still open | retired record (64), no live entry | the open count; each close takes one off | none: the lookup answers -ENODEV, also when the number went to another GPU |
 | new GPU at the id of a retired one | RM API node | its own live entry | an open gets -EBUSY until the old count is 0 | none until its first open |
 | new GPU while all 64 records are used or reserved | RM API node | live entry: it registers | its first open gets -ENOSPC; the RM open is undone | none |
+| removed while a first open of a Maxwell, Pascal or Volta GPU still runs | nobody | known limit, as on master: the open can list the GPU again, without an attachment | none | none: an open gets -ENODEV, because RM does not have the GPU |
 | registration refused (a driver bug: more live GPUs than minors) | RM API node, compute only | none, error in the log | none | not affected |
 | refused open (-EBUSY, -ENOSPC, RM open error) | nobody | unchanged | none added | none kept |
 | failed open (no session, or no Core under GSP-RM) | the opener, under `nv_rs_kms_open_lock`; never on a device list | the count goes back in the same teardown as a last close | none left | released with the RM open |
@@ -115,8 +116,9 @@ read with objdump, because the pseudo-code garbles relocated constants. Addresse
 
 So the number is RM's, given at attach, and only attached GPUs are looked at. Here `nv_rs_modeset_device_instance`
 and `nv_rs_modeset_gpu_of_instance` read it from the RM API's GPU table. Before, the position in the registry was
-used: a removal moves the last entry into the gap, so class `0x80`, ALLOC_DEVICE and permission grants could name another GPU.
-One difference stays: an ALLOC_DEVICE id that no GPU has opens the virtual display device, if that is enabled.
+used: a removal moves the last entry into the gap, so class `0x80` and ALLOC_DEVICE could name another GPU.
+One difference stays, as on master: an ALLOC_DEVICE id that no GPU has and that is not below the number of GPUs opens
+the virtual display device, or succeeds with zero displays when `virtual_display=0`.
 
 ### Number of a GPU in the NVKMS state tables `[S]`
 The owner, permission and setting tables are indexed by a number the modeset module gives a GPU
