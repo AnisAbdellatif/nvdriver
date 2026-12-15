@@ -919,8 +919,11 @@ struct nv_rs_rmapi_dma_map {
     bool coherent;
     bool needs_sync;
     /* Set under nv_rs_rmapi_alloc_lock when the owning pages are abandoned (L2 flush timeout): the map stays in
-     * the registry past the GPU's removal, so syncs through it first check the GPU is still bound. */
+     * the registry past the GPU's removal. */
     bool abandoned;
+    /* Set under nv_rs_rmapi_alloc_lock before the GPU's remove() returns: no more syncs through `dev`, and the final
+     * unmap does not copy a bounce buffer back over the pages. */
+    bool gpu_removed;
     unsigned long *mapped_pfn_ranks;
     unsigned long *mapped_pfn_bits;
     u64 mapped_pfn_unique;
@@ -2252,25 +2255,6 @@ u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u
 u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
 void nv_rs_rmapi_os_flush_gpu_cache(void);
 
-/* Whether `dev` is still the bound device of live GPU `gpu_id` (its IOMMU/DMA state can still be used). */
-static bool nv_rs_rmapi_gpu_dev_live(u32 gpu_id, struct device *dev)
-{
-    unsigned long flags;
-    bool live = false;
-    int i;
-
-    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
-    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
-        if (nv_rs_rmapi_gpu_nodes[i].live && nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
-            nv_rs_rmapi_gpu_nodes[i].dev == dev) {
-            live = true;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
-    return live;
-}
-
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
 {
     unsigned long flags;
@@ -2528,6 +2512,8 @@ static void nv_rs_rmapi_dma_map_unmap_hw(struct nv_rs_rmapi_dma_map *dm,
 {
     if (!dm || dm->coherent)
         return;
+    if (dm->gpu_removed)
+        unmap_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
     if (dm->sg_mapped) {
         dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, unmap_attrs);
     } else if (dm->map_bytes) {
@@ -4249,8 +4235,7 @@ static void nv_rs_dma_sync_range(struct nv_rs_rmapi_dma_map *dm,
         return;
     if (ctx->filter_gpu && dm->gpu_id != ctx->gpu_id)
         return;
-    /* An abandoned map outlives its GPU's teardown: never sync through a device that was removed or rebound. */
-    if (dm->abandoned && !nv_rs_rmapi_gpu_dev_live(dm->gpu_id, dm->dev))
+    if (dm->gpu_removed)
         return;
     if (ctx->length > U64_MAX - req_start)
         return;
@@ -4357,6 +4342,25 @@ static void nv_rs_dma_sync_range_cpu(void *dm_ptr, void *ctx_ptr)
 static void nv_rs_dma_sync_range_dev(void *dm_ptr, void *ctx_ptr)
 {
     nv_rs_dma_sync_range(dm_ptr, ctx_ptr, true);
+}
+
+/* Stops the CPU syncs through the DMA maps of `dev` that are still registered when its GPU is removed: abandoned ones, and
+ * all of them while the stop of a native GPU is unconfirmed. Called before remove() returns. Syncs run under
+ * nv_rs_rmapi_alloc_lock, so none is in flight afterwards, and the node is no longer live, so no map is added. Data that
+ * is only in a bounce buffer is not copied back: the CPU may have newer data in the page. The unmap also leaves out the
+ * cache maintenance, so on a platform without coherent DMA the CPU may read older data from its cache. */
+void nv_rs_rmapi_stop_dev_dma_syncs(struct device *dev)
+{
+    size_t idx;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    for (idx = 0; idx < nv_rs_dma_reg_slot_len(); idx++) {
+        void *map_dev, *dm;
+
+        if (nv_rs_dma_reg_entry_at(idx, NULL, &map_dev, &dm, NULL) && map_dev == dev)
+            ((struct nv_rs_rmapi_dma_map *)dm)->gpu_removed = true;
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
 static int nv_rs_rmapi_has_pending_dma_unmap_locked(struct nv_rs_rmapi_alloc *alloc,
@@ -6662,6 +6666,8 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         put_device(dev);
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
+    /* Never a map with `gpu_removed` set: nv_rs_pci_recover_retained refuses a new binding of the device until the old
+     * one's maps are unmapped, and an abandoned allocation has no token left to look up. */
     dm = nv_rs_dma_reg_find(alloc, gpu_id, dev);
     if (dm) {
         put_device(dev);
@@ -11019,6 +11025,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #endif
         {
             nv_rs_rmapi_allocs_unmap_dev(dev);
+            nv_rs_rmapi_stop_dev_dma_syncs(dev);
             nv_rs_uvm_unmap_gpu_dev(dev);
         }
         put_device(dev);
