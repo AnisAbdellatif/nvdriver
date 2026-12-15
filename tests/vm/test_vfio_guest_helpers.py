@@ -1269,8 +1269,23 @@ class MainEndToEndTests(unittest.TestCase):
     by helpers that tolerate its absence (BAR sizes, which fall back to their floor). No /dev/vfio and no
     /dev/nvidia* is opened."""
     BDFS = ("0000:01:00.0", "0000:02:00.0")
+    # The guest's end of the run: it records what it sees of the lock and of the runner's report while it lives.
+    STUB_HEAD = (
+        "import fcntl,json,os,pathlib,sys,time\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\n"
+        "inherited = [os.path.realpath('/proc/self/fd/' + f) for f in os.listdir('/proc/self/fd')]\n"
+        "for d in sys.argv[3:]:\n"
+        "    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)\n"
+        "    try:\n        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); print('LOCK_FREE', d)\n"
+        "    except OSError:\n        print('LOCK_HELD', d)\n"
+        "    print('LOCK_FD_PASSED' if os.path.realpath(d) in inherited else 'LOCK_FD_MISSING', d)\n"
+        "rep = json.loads(pathlib.Path(sys.argv[2]).read_text())\n"
+        "print('REPORT_STATE', rep['state'], 'PIDS', [c['pid'] for c in rep['live_children']], 'ME', os.getpid())\n"
+        "print('NV_RS_VFIO_BOOT_OK')\n")
+    STUB_OK = STUB_HEAD + "print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')"
 
-    def _run(self, *, fail_bind: str = "", signal_on_bind: str = "", bdfs=BDFS):
+    def _run(self, *, fail_bind: str = "", signal_on_bind: str = "", bdfs=BDFS, stub: str = "", timeout: str = "30",
+             signal_after: float = 0.0):
         td = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, td, True)
         sysfs, repo, ran = td / "sys", td / "repo", td / "qemu-ran"
@@ -1311,19 +1326,21 @@ class MainEndToEndTests(unittest.TestCase):
             assert rust_ko is not None and rust_ko.read_bytes() == b"KO"
             return None
 
-        stub = ("import pathlib,sys; pathlib.Path(sys.argv[1]).write_text('x'); "
-                "print('NV_RS_VFIO_BOOT_OK'); print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')")
+        stub = stub or self.STUB_OK
         run_dir = td / "run"
-        argv = ["run_vfio_guest.py", "--out-dir", str(run_dir), "--timeout", "30", "--cmd", "true"]
+        argv = ["run_vfio_guest.py", "--out-dir", str(run_dir), "--timeout", timeout, "--cmd", "true"]
         for b in bdfs:
             argv += ["--bdf", b]
         out = io.StringIO()
         with mock.patch.object(vfio, "ROOT", repo), mock.patch.object(vfio.os, "geteuid", return_value=0), \
                 mock.patch.object(vfio, "sh", fake_sh), mock.patch.object(vfio, "build_initramfs", fake_initramfs), \
                 mock.patch.object(vfio, "tree_identity", lambda *a: {"head": "h", "diff_sha256": "d", "untracked_sha256": "u"}), \
-                mock.patch.object(vfio, "build_qemu_cmd", lambda *a, **k: [sys.executable, "-c", stub, str(ran)]), \
+                mock.patch.object(vfio, "build_qemu_cmd", lambda *a, **k: [sys.executable, "-c", stub, str(ran), str(run_dir / "report.json"),
+                                                                      *[str(sysfs / "bus/pci/devices" / b) for b in bdfs]]), \
                 mock.patch.dict(os.environ, {"NV_RS_VM_CPU": "host"}), mock.patch.object(sys, "argv", argv), \
                 contextlib.redirect_stdout(out):
+            if signal_after:
+                threading.Timer(signal_after, lambda: setattr(flag, "signum", signal.SIGTERM)).start()
             try:
                 rc = vfio._main(flag, sysfs, td / "taint")
             except SystemExit as exc:
@@ -1360,6 +1377,45 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual([(x["bdf"], x["after"]) for x in report["bindings"]],
                          [(self.BDFS[0], "vfio-pci"), (self.BDFS[1], None)])
         self.assertEqual(drivers[self.BDFS[1]], None)
+
+    def _log(self, report) -> str:
+        return Path(report["log"]).read_text()
+
+    def test_qemu_runs_under_every_lock_with_the_fds_and_its_pid_is_in_the_report(self) -> None:
+        _, report, _, _, _ = self._run()
+        log = self._log(report)
+        for b in self.BDFS:
+            self.assertRegex(log, rf"LOCK_HELD .*{b}")
+            self.assertRegex(log, rf"LOCK_FD_PASSED .*{b}")
+        self.assertNotIn("LOCK_FREE", log)
+        self.assertNotIn("LOCK_FD_MISSING", log)
+        m = re.search(r"REPORT_STATE (\w+) PIDS \[(\d+)\] ME (\d+)", log)
+        self.assertEqual(m.group(1), "started")  # published right after Popen, before the guest ends
+        self.assertEqual(m.group(2), m.group(3))  # the qemu pid, so a dead runner still names it
+
+    def test_qemu_and_guest_exit_codes_decide_failed(self) -> None:
+        for tail in ("print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK'); sys.exit(3)",
+                     "print('NV_RS_VFIO_RUN_END rc=1'); print('NV_RS_VFIO_RMMOD_OK')",
+                     "print('NV_RS_VFIO_RUN_END rc=0')",  # no rmmod
+                     "print('NV_RS_VFIO_RMMOD_OK')"):  # the guest never reported its run's end
+            rc, report, _, _, _ = self._run(stub=self.STUB_HEAD + tail)
+            self.assertEqual((report["state"], report["passed"]), ("failed", False), tail)
+            self.assertNotEqual(rc, 0)
+
+    def test_a_timeout_stops_qemu_and_is_not_a_verdict(self) -> None:
+        rc, report, _, ran, _ = self._run(stub=self.STUB_HEAD + "time.sleep(60)", timeout="1")
+        self.assertEqual((report["state"], report["passed"]), ("timed_out", False))
+        self.assertNotEqual(rc, 0)
+        pid = int(Path(report["log"]).parent.parent.joinpath("qemu-ran").read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)  # reaped, not left running
+
+    def test_a_signal_while_qemu_runs_stops_it_and_reports_interrupted(self) -> None:
+        rc, report, _, _, _ = self._run(stub=self.STUB_HEAD + "time.sleep(60)", signal_after=1.5)
+        self.assertEqual((report["state"], report["passed"]), ("interrupted", False))
+        pid = int(Path(report["log"]).parent.parent.joinpath("qemu-ran").read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
 
     def test_a_signal_between_two_devices_stops_before_the_second_is_touched(self) -> None:
         rc, report, drivers, qemu_ran, steps = self._run(signal_on_bind=self.BDFS[0])
@@ -1918,7 +1974,7 @@ class RunDirectoryDesignTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             marker = Path(td) / "clean-exit"
             code = ("import os,signal,sys,time\n"
-                    "os.close(1)\n"
+                    "os.close(1); os.close(2)\n"
                     "def h(*a):\n    time.sleep(1.0); open(sys.argv[1],'w').write('x'); os._exit(0)\n"
                     "signal.signal(signal.SIGTERM,h)\n"
                     "time.sleep(60)\n")
@@ -1928,7 +1984,7 @@ class RunDirectoryDesignTests(unittest.TestCase):
 
     def test_signal_is_seen_after_serial_eof_while_qemu_lives(self) -> None:
         flag = vfio.SignalFlag()
-        code = "import os,time; os.close(1); time.sleep(30)"
+        code = "import os,time; os.close(1); os.close(2); time.sleep(30)"
         pids: list = []
         def on_start(pid):
             pids.append(pid)
