@@ -1850,6 +1850,7 @@ def build_qemu_cmd(
     acpi_ssdt: Optional[Path] = None,
     companions: Optional[Dict[str, List[str]]] = None,
     qemu: str = "qemu-system-x86_64",
+    pidfile: Optional[Path] = None,
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable.
 
@@ -1866,6 +1867,7 @@ def build_qemu_cmd(
         "-serial", "stdio",
         "-monitor", "none",
         "-no-reboot",
+        *(["-pidfile", str(pidfile)] if pidfile else []),
         "-nic", "none",
         "-global", f"q35-pcihost.pci-hole64-size={hole64_gb}G",
     ]
@@ -2522,10 +2524,6 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     if os.environ.get("NV_RS_VM_CPU") is None:
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
-    companions: Dict[str, List[str]] = {}
-    if args.with_companions:
-        for bdf in bdfs:
-            companions[bdf] = companion_bdfs_for(bdf)
     stock_kmods_dir = Path(args.stock_kmods_dir) if args.stock_kmods_dir else None
     rust_module = stage_rust_module(out_dir / "rust") if args.driver == "rust" else None
     stock = build_initramfs(
@@ -2554,6 +2552,14 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         acpi_ssdt = out_dir / "pr3-ssdt.aml"
         acpi_ssdt.write_bytes(build_pr3_ssdt_aml())  # private 0700 dir: nobody else can pre-place a link
 
+    # The binding plans decide what is passed through, locked and bound: QEMU's companion functions come from
+    # the same plans (never a second sysfs read), and ensure_all_vfio_bound re-checks them under the lock.
+    plans = validate_vfio_targets(bdfs, force_unbind=args.force_unbind, sys_root=sys_root)
+    lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
+    companions: Dict[str, List[str]] = {}
+    if args.with_companions:
+        companions = {bdf: [m for m in plan if m != bdf] for bdf, plan in zip(bdfs, plans)}
+    pidfile = run_dir / "qemu.pid"
     qemu_cmd = build_qemu_cmd(
         bdfs,
         ram_mb=ram_mb,
@@ -2567,18 +2573,16 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         pcie_switch=use_pcie_switch(bdfs),
         acpi_ssdt=acpi_ssdt,
         companions=companions,
+        pidfile=pidfile,
     )
     flag.check()
-    # Every same-slot function of every binding plan is locked (host-wide flock on a read-only fd of the
-    # device's sysfs directory, handed to QEMU), not only the requested BDFs.
-    plans = validate_vfio_targets(bdfs, force_unbind=args.force_unbind, sys_root=sys_root)
-    lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
 
     base = {
         "bdf": bdfs[0] if len(bdfs) == 1 else ",".join(bdfs),
         "bdfs": bdfs,
         "driver": args.driver,
         "log": str(log_out),
+        "qemu_pidfile": str(pidfile),  # QEMU writes its own PID here: a dead runner's report still names it
         "stock_module_version": stock_version,
         "stock": stock,
         "rust_module": rust_module,
@@ -2623,10 +2627,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     phase: Dict[str, Any] = {"bindings": []}
 
     def _guest_started(pid: int) -> None:
+        # No report I/O between Popen and the first signal/deadline check; the PID is in `qemu_pidfile`.
         phase["guest"] = True
-        # One publish right after Popen: a runner that later dies leaves its QEMU PID in the report.
-        publish_json(report_out, {"run_id": run_id, **base, "phase": "hardware", "state": "started", "passed": False,
-                                  "live_children": [live_child("qemu", pid, True)]})
 
     def do_run() -> Dict[str, Any]:
         flag.check()

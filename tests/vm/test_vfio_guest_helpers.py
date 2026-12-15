@@ -1420,9 +1420,37 @@ class MainEndToEndTests(unittest.TestCase):
             self.assertRegex(log, rf"LOCK_FD_PASSED .*{b}")
         self.assertNotIn("LOCK_FREE", log)
         self.assertNotIn("LOCK_FD_MISSING", log)
-        m = re.search(r"REPORT_STATE (\w+) PIDS \[(\d+)\] ME (\d+)", log)
-        self.assertEqual(m.group(1), "started")  # published right after Popen, before the guest ends
-        self.assertEqual(m.group(2), m.group(3))  # the qemu pid, so a dead runner still names it
+        m = re.search(r"REPORT_STATE (\w+) PIDS \[(\d*)\] ME (\d+)", log)
+        self.assertEqual((m.group(1), m.group(2)), ("started", ""))  # no report write after Popen: nothing to race
+        self.assertEqual(self.calls["qemu_build"][1]["pidfile"], Path(report["log"]).parent / "qemu.pid")
+        self.assertEqual(report["qemu_pidfile"], str(Path(report["log"]).parent / "qemu.pid"))
+
+    def test_no_report_is_written_between_starting_qemu_and_the_first_signal_check(self) -> None:
+        writes: list = []
+        real = vfio.publish_json
+        def spy(path, obj):
+            writes.append((time.monotonic(), obj.get("state")))
+            real(path, obj)
+        with mock.patch.object(vfio, "publish_json", spy):
+            _, report, _, _, _ = self._run(stub=self.STUB_OK)
+        self.assertEqual([w[1] for w in writes], ["started", "started", report["state"]])  # prepare, hardware, final
+        self.assertEqual(report["live_children"], [])
+
+    def test_companions_come_from_the_locked_binding_plans_not_a_second_sysfs_read(self) -> None:
+        b0, b1 = self.BDFS
+        plans = [[b0, "0000:01:00.1"], [b1]]
+        with mock.patch.object(vfio, "validate_vfio_targets", lambda *a, **k: plans), \
+             mock.patch.object(vfio, "companion_bdfs_for", side_effect=AssertionError("second read")):
+            self._run(extra_argv=("--with-companions",))  # ends in a refusal: the companion's sysfs dir is not faked
+            companions = self.calls["qemu_build"][1]["companions"]
+        self.assertEqual(companions, {b0: ["0000:01:00.1"], b1: []})
+
+    def test_qemu_args_pidfile_is_part_of_the_command(self) -> None:
+        cmd = vfio.build_qemu_cmd(["0000:01:00.0"], ram_mb=4096, hole64_gb=64, root=Path("/r"), extra_args=[],
+                                  vmlinuz=Path("/k"), initramfs=Path("/i"), cpu="host", pidfile=Path("/run/x/qemu.pid"))
+        self.assertEqual(cmd[cmd.index("-pidfile") + 1], "/run/x/qemu.pid")
+        self.assertNotIn("-pidfile", vfio.build_qemu_cmd(["0000:01:00.0"], ram_mb=4096, hole64_gb=64, root=Path("/r"),
+                                                         extra_args=[], vmlinuz=Path("/k"), initramfs=Path("/i"), cpu="host"))
 
     def test_qemu_and_guest_exit_codes_decide_failed(self) -> None:
         for tail in ("print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK'); sys.exit(3)",
