@@ -22,15 +22,19 @@ def main():
         for args in ([f"{NO}/modeset", "--card", f"{NO}/card1"], [f"{NO}/modeset", f"--card={NO}/card1"],
                      [f"{NO}/card1", "--card", f"{NO}/card2"]):
             cp = run(*args)
-            assert cp.returncode == 2 and "--card must come before positional arguments" in cp.stderr, (args, cp)
+            if not (cp.returncode == 2 and "--card must come before positional arguments" in cp.stderr):
+                raise SystemExit((args, cp))
         for args in (["--card"], ["--card="], ["--connector"], ["--bogus"], ["a", "b", "c"]):
             cp = run(*args)
-            assert cp.returncode == 2 and cp.stdout == "", (args, cp)
+            if not (cp.returncode == 2 and cp.stdout == ""):
+                raise SystemExit((args, cp))
         # accepted forms parse to the node and connector that were named
         cp = run("--card", f"{NO}/card1", "--connector", "DP-2", f"{NO}/modeset")
-        assert cp.returncode == 0 and cp.stdout == f"card={NO}/card1 connector=DP-2 modeset={NO}/modeset\n", cp
+        if not (cp.returncode == 0 and cp.stdout == f"card={NO}/card1 connector=DP-2 modeset={NO}/modeset\n"):
+            raise SystemExit(cp)
         cp = run(f"{NO}/card1", f"{NO}/modeset")
-        assert cp.stdout == f"card={NO}/card1 connector= modeset={NO}/modeset\n", cp
+        if not (cp.stdout == f"card={NO}/card1 connector= modeset={NO}/modeset\n"):
+            raise SystemExit(cp)
     print("desktop smoke args: ok")
 
 
