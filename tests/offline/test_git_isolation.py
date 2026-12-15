@@ -31,8 +31,12 @@ class GitIsolationTests(unittest.TestCase):
     def test_metadata_query_ignores_invalid_home_config(self):
         with tempfile.TemporaryDirectory() as home:
             (Path(home) / ".gitconfig").write_text("[invalid\n")
-            with patch.dict(os.environ, HOME=home, GIT_CONFIG_GLOBAL=os.devnull):
-                self.assertEqual(fixture_env()["GIT_CONFIG_GLOBAL"], os.devnull)
+            # Only HOME points at the bad file: a query that used the caller's environment would die on it.
+            with patch.dict(os.environ, HOME=home):
+                os.environ.pop("GIT_CONFIG_GLOBAL", None)
+                os.environ.pop("GIT_CONFIG_NOSYSTEM", None)
+                env = fixture_env()
+            self.assertNotIn("GIT_CONFIG_GLOBAL", env)
 
     def test_harness_and_direct_fixtures_preserve_config(self):
         policy = dict(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
