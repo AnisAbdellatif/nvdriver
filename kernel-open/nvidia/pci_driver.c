@@ -290,7 +290,8 @@ static void nv_rs_rtd3_enable(struct pci_dev *pdev, struct nv_rs_gpu_owner *owne
     if (nv_rs_rtd3_link_audio(pdev))
         flags |= NV_RS_RTD3_AUDIO_LINK;
     /* Debounce, not a stock value: stock indicates idle at once after the last close and after
-     * 5.2 s with idle clients (reports/ga10x-pr1023-review-rea). Only delays entering D3. */
+     * 5.2 s with idle clients (reports/ga10x-pr1023-review-rea). Only delays entering D3, and
+     * only before the first open: after it the parked runtime worker keeps the GPU in D0. */
     pm_runtime_set_autosuspend_delay(dev, 1000);
     pm_runtime_use_autosuspend(dev);
     pm_runtime_mark_last_busy(dev);
@@ -301,7 +302,7 @@ static void nv_rs_rtd3_enable(struct pci_dev *pdev, struct nv_rs_gpu_owner *owne
         flags |= NV_RS_RTD3_ALLOWED;
     }
     nv_rs_gpu_owner_set_rtd3_flags(owner, flags);
-    dev_info(dev, "RTD3 dynamic power management enabled (%s-grained)\n",
+    dev_info(dev, "RTD3 dynamic power management enabled until the first open (%s-grained)\n",
              (config & 0xff) == 2 ? "fine" : "coarse");
     pm_runtime_put_noidle(dev);
 }
