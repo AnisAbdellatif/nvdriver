@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -169,6 +170,13 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
     }
 
 
+def _as_dict(v: Any) -> dict[str, Any]:
+    """A repeated XML element arrives as a list; use its first mapping, never call .get() on a list."""
+    if isinstance(v, list):
+        v = next((x for x in v if isinstance(x, dict)), {})
+    return v if isinstance(v, dict) else {}
+
+
 def _parse_num_unit(val: Any) -> float | None:
     if not isinstance(val, str):
         return None
@@ -186,8 +194,9 @@ def extract_telemetry_metrics(
     summary = parse_workload_summary(log_text)
     gpus = smi.get("gpus") or []
     gpu0 = gpus[0] if gpus else {}
-    fb = gpu0.get("fb_memory_usage") or {}
-    pwr = gpu0.get("gpu_power_readings") or gpu0.get("power_readings") or {}
+    gpu0 = _as_dict(gpu0)
+    fb = _as_dict(gpu0.get("fb_memory_usage"))
+    pwr = _as_dict(gpu0.get("gpu_power_readings")) or _as_dict(gpu0.get("power_readings"))
     matched_devs = [
         (k, v) for k, v in sorted(hwmon.items())
         if k == "nvdriver" or k.startswith("nvdriver@")
@@ -287,6 +296,16 @@ def _rvg() -> Any:
     return rvg
 
 
+def check_report_binding(report: Any, log_bytes: bytes, driver: str) -> None:
+    """Refuse a report that is not this arm's: wrong/missing driver, or a log it was not derived from."""
+    import hashlib
+    if not isinstance(report, dict) or report.get("driver") != driver:
+        raise ValueError(f"report does not declare driver={driver!r} (got {report.get('driver') if isinstance(report, dict) else None!r})")
+    want = report.get("log_sha256")
+    if not isinstance(want, str) or hashlib.sha256(log_bytes).hexdigest() != want:
+        raise ValueError("log does not match the report's log_sha256 (stale, replaced or foreign log)")
+
+
 def _same_file(a: Path, b: Path) -> bool:
     """Same resolved path, or the same inode through a hard link (both must exist)."""
     if a.resolve() == b.resolve():
@@ -300,21 +319,10 @@ def _same_file(a: Path, b: Path) -> bool:
 def _refuse_bad_outputs(
     ap: argparse.ArgumentParser, outputs: list[tuple[str, Path]], inputs: list[Path] | None = None
 ) -> None:
-    """One rule for everything this tool writes or deletes: each output is new, or is a file the
-    tools produced earlier (marker). Anything else -- ROM, modules, kernel, reports of other
-    tools, hard links -- is never overwritten, so no list of protected inputs is needed."""
-    rvg = _rvg()
-    for label, path in outputs:
-        why = rvg.output_refusal(path)
-        if why:
-            ap.error(f"{label} {path}: {why}")
-    for label, path in outputs:
-        for inp in inputs or []:
-            if _same_file(path, inp):
-                ap.error(f"{label} {path} is also an input ({inp}); inputs carry the marker too")
-    resolved = [p.resolve() for _, p in outputs]
-    if len(set(resolved)) != len(resolved):
-        ap.error("output paths must be distinct: " + ", ".join(str(p) for _, p in outputs))
+    """The runner's single identity-based guard over outputs and the full input list."""
+    why = _rvg().alias_refusal(outputs, inputs or [])
+    if why:
+        ap.error(why)
 
 
 def build_guest_probe_command(workload_cmd: str) -> str:
@@ -327,7 +335,7 @@ def build_guest_probe_command(workload_cmd: str) -> str:
         'dev_id=$(basename "$(readlink -f "$h/device" 2>/dev/null)" 2>/dev/null || basename "$h"); '
         'for f in "$h"/*_input "$h"/*_average "$h"/*_mhz "$h"/*_pct "$h"/*_cap; do '
         '[ -r "$f" ] || continue; '
-        'val=$(cat "$f" 2>/dev/null); '
+        'val=$(cat "$f" 2>/dev/null) || continue; '
         'echo "$hn@$dev_id:${f##*/}=$val"; '
         'done; '
         'done; '
@@ -514,16 +522,28 @@ def run_vfio_arm(
         cmd += ["--modparams", modparams]
 
     # run_vfio_guest.py writes these only when it finishes; never read a previous run's files.
-    report_out.unlink(missing_ok=True)
-    log_out.unlink(missing_ok=True)
+    def _sig(p: Path) -> tuple[int, int, int] | None:
+        try:
+            st = p.lstat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    # The child opens both outputs itself (fd-checked, truncated only if new or tool-marked), so
+    # the parent never deletes anything; a report the child did not rewrite is detected by signature.
+    before = _sig(report_out)
     proc = subprocess.run(cmd, capture_output=True, text=True)
-    if not report_out.is_file():
+    if not report_out.is_file() or _sig(report_out) == before:
         raise RuntimeError(
             f"run_vfio_guest.py ({driver}) failed without report (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
         )
     report = json.loads(report_out.read_text())
-    log_text = log_out.read_text(errors="replace") if log_out.is_file() else ""
-    return report, log_text
+    log_bytes = log_out.read_bytes() if log_out.is_file() else b""
+    try:
+        check_report_binding(report, log_bytes, driver)
+    except ValueError as exc:
+        raise RuntimeError(f"{driver} arm: {exc}") from exc
+    return report, log_bytes.decode(errors="replace")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -571,12 +591,25 @@ def main(argv: list[str] | None = None) -> int:
         for log_path in (s_log_path, r_log_path):
             if not log_path.is_file():
                 ap.error(f"guest log not found: {log_path} (pass --stock-log/--rust-log)")
-        s_log = s_log_path.read_text(errors="replace")
-        r_log = r_log_path.read_text(errors="replace")
+        s_logb, r_logb = s_log_path.read_bytes(), r_log_path.read_bytes()
+        for rep_, logb_, drv_ in ((s_rep, s_logb, "stock"), (r_rep, r_logb, "rust")):
+            try:
+                check_report_binding(rep_, logb_, drv_)
+            except ValueError as exc:
+                ap.error(f"{drv_} side: {exc}")
+            if not rep_.get("bdfs"):
+                ap.error(f"{drv_} report carries no bdfs; use a report written by run_vfio_guest.py")
+        if s_rep.get("config") != r_rep.get("config") or not isinstance(s_rep.get("config"), dict):
+            ap.error(f"stock and rust arms did not run the same configuration: {s_rep.get('config')} vs {r_rep.get('config')}")
+        s_log, r_log = s_logb.decode(errors="replace"), r_logb.decode(errors="replace")
         tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
         out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
         _refuse_bad_outputs(ap, [("-o", out_path)], [Path(args.stock_report), Path(args.rust_report), s_log_path, r_log_path])
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            out_fd = _rvg().open_output(out_path)  # held to the end: truncated now, written by fd, never by name
+        except ValueError as exc:
+            ap.error(f"-o {exc}")
     else:
         # An explicit override that does not exist must not silently fall back to a default baseline.
         if args.romfile and not Path(args.romfile).is_file():
@@ -593,10 +626,16 @@ def main(argv: list[str] | None = None) -> int:
         s_log_path = ROOT / f"reports/vfio-parity-run-{tag}-stock.log"
         r_rep_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.json"
         r_log_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.log"
-        # Checked before any arm runs (and before run_vfio_arm unlinks stale run files).
+        # Checked before any arm runs.
+        _rvg().lock_exclusive(f"parity-{tag}")  # one parity run per BDF list: arm paths are shared
+        live_inputs = [Path(x) for x in (args.romfile, args.stock_kmods_dir) if x]
         _refuse_bad_outputs(ap, [("-o", out_path), ("run report", s_rep_path), ("run log", s_log_path),
-                                 ("run report", r_rep_path), ("run log", r_log_path)])
+                                 ("run report", r_rep_path), ("run log", r_log_path)], live_inputs)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            out_fd = _rvg().open_output(out_path)  # held to the end: truncated now, written by fd, never by name
+        except ValueError as exc:
+            ap.error(f"-o {exc}")
         s_rep, s_log = run_vfio_arm(
             "stock",
             bdfs,
@@ -629,9 +668,9 @@ def main(argv: list[str] | None = None) -> int:
     diff_report = compare_artifacts(s_rep, s_log, r_rep, r_log)
     diff_report["bdfs"] = bdfs
     # The arms may have created files at the output path (e.g. the cached guest kernel): re-check.
-    _refuse_bad_outputs(ap, [("-o", out_path)])
     diff_report = {"_nv_rs_output": f"vfio_parity_diff {_rvg().OUTPUT_MARKER}", **diff_report}
-    out_path.write_text(json.dumps(diff_report, indent=2) + "\n")
+    with os.fdopen(out_fd, "w") as out_f:
+        out_f.write(json.dumps(diff_report, indent=2) + "\n")
     print(json.dumps(diff_report, indent=2))
     return 0 if diff_report["passed"] else 1
 
