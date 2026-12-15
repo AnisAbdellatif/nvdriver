@@ -3183,7 +3183,8 @@ static u64 atomic64_inc_return(atomic_uint_fast64_t *v) {{ return (u64)atomic_fe
 static void *ioremap(u64 a, unsigned long s) {{ (void)a; (void)s; return NULL; }}
 static void iounmap(void *p) {{ (void)p; }}
 static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{ (void)g; memset(c, 0, sizeof(*c)); c->max_heads = 2; return 0; }}
-static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return 0; }}
+static int mock_gpu_open_rc;
+static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return mock_gpu_open_rc; }}
 static void nv_rs_modeset_close_gpu(u32 g, void *p) {{ (void)g; (void)p; }}
 static bool mock_init_rm_ok = true;
 static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
@@ -3375,6 +3376,12 @@ int main(void) {{
     assert(no_rm_dev->dsc_teardown_sink_mask == 0U);
     kms_close_device(no_rm_dev);
     mock_init_rm_ok = true;
+    /* A GPU that does not open (a failed RTD3 wake) publishes no device: the error is returned, the
+     * lock is free again and the next open starts over with a display session. */
+    struct nv_rs_kms_device *unopened_dev = NULL;
+    mock_gpu_open_rc = -EIO;
+    assert(kms_open_device(0x10U, &unopened_dev) == -EIO && unopened_dev == NULL);
+    mock_gpu_open_rc = 0;
     struct nv_rs_kms_device *healthy_dev = NULL;
     assert(kms_open_device(0x10U, &healthy_dev) == 0 && healthy_dev != NULL && healthy_dev->h_client != 0U);
     assert(healthy_dev->dsc_teardown_sink_mask == 0x2000U);
