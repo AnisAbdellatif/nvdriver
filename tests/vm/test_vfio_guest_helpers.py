@@ -669,6 +669,18 @@ class BuildQemuCmdTests(unittest.TestCase):
         kwargs.update(overrides)
         return vfio.build_qemu_cmd(bdfs, **kwargs)
 
+    def test_pass_audio_attaches_multifunction_hda_sibling(self) -> None:
+        cmd = self._cmd(
+            ["0000:2b:00.0"],
+            rombar_off=True,
+            companions={"0000:2b:00.0": ["0000:2b:00.1"]},
+        )
+        self.assertIn(
+            "vfio-pci,host=0000:2b:00.0,bus=rp0,addr=0x00.0,multifunction=on,rombar=0",
+            cmd,
+        )
+        self.assertIn("vfio-pci,host=0000:2b:00.1,bus=rp0,addr=0x00.1", cmd)
+
     def test_cpu_is_the_iommu_clamped_model(self) -> None:
         cmd = self._cmd(["0000:01:00.0"])
         cpu = cmd[cmd.index("-cpu") + 1]
@@ -1183,6 +1195,89 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                 (grp / m).mkdir(exist_ok=True)
         return dev
 
+    def test_separately_grouped_audio_sibling_is_validated_and_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1"],
+            )
+            plans = vfio.validate_vfio_targets(
+                ["0000:2b:00.0"],
+                sys_root=sysfs,
+                audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+            )
+            self.assertEqual(plans, [["0000:2b:00.0", "0000:2b:00.1"]])
+
+    def test_separately_grouped_audio_sibling_unisolated_blocks_all_bindings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1", "0000:2c:00.0"],
+            )
+            self._mkdev(sysfs, "0000:2c:00.0", "0x8086", "0x020000")
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaisesRegex(RuntimeError, "not isolated"):
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:2b:00.0"],
+                        sys_root=sysfs,
+                        audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+                    )
+                mock_sh.assert_not_called()
+
+    def test_separately_grouped_audio_bound_to_snd_hda_intel_refuses_before_unbind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            aud_dir = self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1"],
+            )
+            drv_dir = sysfs / "bus/pci/drivers/snd_hda_intel"
+            drv_dir.mkdir(parents=True)
+            (aud_dir / "driver").symlink_to(drv_dir)
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaisesRegex(RuntimeError, "snd_hda_intel"):
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:2b:00.0"],
+                        sys_root=sysfs,
+                        audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+                    )
+                mock_sh.assert_not_called()
+
+    def test_separately_grouped_audio_sharing_group_with_usb_sibling_refuses(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1", "0000:2b:00.2"],
+            )
+            self._mkdev(sysfs, "0000:2b:00.2", "0x10de", "0x0c0330")
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaisesRegex(RuntimeError, "additional same-slot functions"):
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:2b:00.0"],
+                        sys_root=sysfs,
+                        audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+                    )
+                mock_sh.assert_not_called()
+
     def test_accepts_nvidia_vga_and_3d_controller_with_nvidia_audio_sibling(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sysfs = Path(td)
@@ -1466,7 +1561,7 @@ class MainEndToEndTests(unittest.TestCase):
     def _run(self, *, fail_bind: str = "", signal_on_bind: str = "", bdfs=BDFS, stub: str = "", timeout: str = "30",
              signal_after: float = 0.0, trees=None, extra_argv=(), stock_module: bool = False,
              taint: str = "0", taint_after_build: str = "", userspace=None,
-             taint_on_bind: str = ""):
+             taint_on_bind: str = "", with_audio: bool = False):
         td = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, td, True)
         sysfs, repo, ran = td / "sys", td / "repo", td / "qemu-ran"
@@ -1478,6 +1573,12 @@ class MainEndToEndTests(unittest.TestCase):
             (d / "vendor").write_text("0x10de\n")
             (d / "class").write_text("0x030200\n")
             (d / "driver").symlink_to(sysfs / "bus/pci/drivers/nouveau")
+            if with_audio:  # the card's HDA function sits in its own IOMMU group and has no host driver
+                a = sysfs / "bus/pci/devices" / (b[:-1] + "1")
+                (a / "iommu_group/devices").mkdir(parents=True)
+                (a / "iommu_group/devices" / a.name).write_text("")
+                (a / "vendor").write_text("0x10de\n")
+                (a / "class").write_text("0x040300\n")
         (repo / "kernel-open").mkdir(parents=True)
         (repo / "kernel-open/nvidia_rs.ko").write_bytes(b"KO")
         (td / "taint").write_text(taint + "\n")
@@ -1605,6 +1706,21 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertIsNone(report["guest_run_rc"])
         self.assertIn("log_sha256", report)
         self.assertTrue(self._log(report).rstrip("\n").endswith("NV_RS_VFIO_RUN_END rc="), "the stream was not cut at the marker")
+
+    def test_pass_audio_joins_the_lock_set_the_binding_record_the_taint_check_and_the_qemu_companions(self) -> None:
+        gpu, aud = "0000:01:00.0", "0000:01:00.1"
+        rc, report, drivers, qemu_ran, steps = self._run(bdfs=(gpu,), extra_argv=["--pass-audio"], with_audio=True)
+        self.assertEqual(rc, 0, report)
+        self.assertEqual([b["bdf"] for b in report["bindings"]], [gpu, aud])  # the audio function is bound and recorded
+        self.assertTrue(report["config"]["pass_audio"])
+        self.assertEqual(self.calls["qemu_build"][1]["companions"], {gpu: [aud]})  # only the HDA function, from the plan
+        self.assertEqual(max(len(f) for f in self.calls["host_fds"]), 2)  # one PCI lock per plan member, audio included
+        rc, report, drivers, qemu_ran, steps = self._run(bdfs=(gpu,), extra_argv=["--pass-audio"], with_audio=True,
+                                                         taint_on_bind=f"{gpu}=128")
+        self.assertNotEqual(rc, 0)  # the taint check also guards the audio function's switch
+        self.assertEqual([b["bdf"] for b in report["bindings"]], [gpu])
+        self.assertFalse(qemu_ran)
+        self.assertFalse(any(aud in c for c in steps))
 
     def test_an_oops_taint_during_the_switches_stops_before_the_next_device_and_before_qemu(self) -> None:
         first, last = self.BDFS
