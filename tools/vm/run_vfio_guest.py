@@ -79,22 +79,28 @@ def resolve_host_kmod(kbase: Path, rel: str) -> Path | None:
 
 
 def stage_kmod(src: Path, dst_dir: Path, mod_name: str) -> Path:
-    """Copy or decompress a host kernel module into dst_dir as <mod_name>.ko for busybox insmod."""
-    dst = dst_dir / f"{mod_name}.ko"
-    if src.suffix == ".ko":
-        shutil.copy2(src, dst)
-    elif src.suffix == ".zst":
-        subprocess.run(["zstd", "-d", "-q", "-f", str(src), "-o", str(dst)], check=True, timeout=30)
-    elif src.suffix == ".xz":
-        with dst.open("wb") as out_f:
-            subprocess.run(["xz", "-d", "-c", str(src)], stdout=out_f, check=True, timeout=30)
-    elif src.suffix == ".gz":
-        with dst.open("wb") as out_f:
-            subprocess.run(["gzip", "-d", "-c", str(src)], stdout=out_f, check=True, timeout=30)
-    else:
-        raise ValueError(f"Unsupported kernel module compression suffix: {src}")
-    return dst
+    """Copy or decompress a host kernel module into dst_dir as <mod_name>.ko for busybox insmod.
 
+    The source is opened once with O_NOFOLLOW and checked on that fd; the bytes then come from
+    the fd (copied or fed to the decompressor's stdin), so a path swapped after the check is
+    never read."""
+    dst = dst_dir / f"{mod_name}.ko"
+    tools = {".zst": ["zstd", "-d", "-q", "-c"], ".xz": ["xz", "-d", "-c"], ".gz": ["gzip", "-d", "-c"]}
+    if src.suffix != ".ko" and src.suffix not in tools:
+        raise ValueError(f"Unsupported kernel module compression suffix: {src}")
+    try:
+        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise ValueError(f"{src}: cannot open module without following links: {exc}") from exc
+    with os.fdopen(fd, "rb") as in_f:
+        if not stat.S_ISREG(os.fstat(in_f.fileno()).st_mode):
+            raise ValueError(f"{src}: module must be a regular file")
+        with dst.open("wb") as out_f:
+            if src.suffix == ".ko":
+                shutil.copyfileobj(in_f, out_f)
+            else:
+                subprocess.run(tools[src.suffix], stdin=in_f, stdout=out_f, check=True, timeout=30)
+    return dst
 
 def check_clean_unload(out: str, driver: str) -> bool:
     """Verify clean driver teardown for pre-GSP (GV100/Maxwell/Pascal) and GSP-RM GPUs."""
@@ -1365,7 +1371,7 @@ fi
     init_path = fs / "init"
     init_path.write_text(init_script)
     init_path.chmod(0o755)
-    sh(f"(cd {fs} && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -n -1 > {initramfs_path})")
+    sh(f"(cd {shlex.quote(str(fs))} && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -n -1 > {shlex.quote(str(initramfs_path))})")
 
 
 DEFAULT_PHYS_BITS_LIMIT = 39
@@ -1574,7 +1580,12 @@ def run_qemu_streaming(
     os.ftruncate(fd_, 0)  # the guest run starts now: only here does the old log go
     with os.fdopen(fd_, "wb", buffering=0) as log_f:
         head = f"# {OUTPUT_MARKER}\n".encode()
-        log_f.write(head)
+        view = memoryview(head)
+        while view:  # unbuffered FileIO may write short: hash only what reached the log
+            n = log_f.write(view)
+            if not n:
+                raise OSError("log write made no progress")
+            view = view[n:]
         if digest is not None:
             digest.update(head)
         proc = subprocess.Popen(

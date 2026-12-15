@@ -1337,5 +1337,55 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                 mock_sh.assert_not_called()
 
 
+class CodeRabbitShortWriteQuoteTests(unittest.TestCase):
+    def test_marker_short_write_hashes_exact_log_bytes(self) -> None:
+        import hashlib
+
+        real = os.fdopen
+
+        class Short:
+            def __init__(self, f):
+                self.f = f
+
+            def write(self, b):
+                return self.f.write(bytes(b)[:3])  # at most 3 bytes per call
+
+            def __getattr__(self, n):
+                return getattr(self.f, n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.f.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "l.log"
+            d = hashlib.sha256()
+            with mock.patch.object(vfio.os, "fdopen", lambda *a, **k: Short(real(*a, **k))):
+                vfio.run_qemu_streaming([sys.executable, "-c", "pass"], log, 5.0, digest=d)
+            self.assertTrue(log.read_bytes().startswith(f"# {vfio.OUTPUT_MARKER}\n".encode()))
+            self.assertEqual(d.hexdigest(), hashlib.sha256(log.read_bytes()).hexdigest())
+
+    def test_initramfs_cpio_command_quotes_paths(self) -> None:
+        cmds = []
+        with tempfile.TemporaryDirectory(prefix="a b ") as td:
+            out = Path(td)
+            with mock.patch.object(vfio, "sh", lambda c, *a, **k: cmds.append(c)), mock.patch.object(
+                vfio, "stage_busybox"
+            ), mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(
+                vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)
+            ), mock.patch.object(vfio, "VMLINUZ", out / "vmlinuz"):
+                (out / "vmlinuz").write_bytes(b"k")
+                try:
+                    vfio.build_initramfs("true", "", "rust", out, out / "i r.gz")
+                except Exception:
+                    pass
+        cpio = [c for c in cmds if "cpio" in c]
+        self.assertTrue(cpio)
+        self.assertIn("'" + str(out / "root") + "'", cpio[0])
+        self.assertIn("'" + str(out / "i r.gz") + "'", cpio[0])
+
+
 if __name__ == "__main__":
     unittest.main()
