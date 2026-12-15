@@ -66,7 +66,7 @@ pub fn gsp_debug_mode(
 /// `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM`. Stock `kdispStatePreInitLocked` returns
 /// NOT_SUPPORTED when `gpuFuseSupportsDisplay_HAL` is false, and the HAL entry for GA100 (and
 /// GH100) is `gpuFuseSupportsDisplay_d69453`, a constant NV_FALSE. The other families read
-/// NV_FUSE_STATUS_OPT_DISPLAY (see `display_fused_off`). GH100 is not changed here.
+/// NV_FUSE_STATUS_OPT_DISPLAY, except GB20B and GB20C (constant NV_TRUE; see `display_fused_off`). GH100 is not changed here.
 pub const fn has_display(family: GspFirmwareChipFamily) -> bool {
     !matches!(family, GspFirmwareChipFamily::Ga100)
 }

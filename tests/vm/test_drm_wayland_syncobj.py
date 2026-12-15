@@ -405,7 +405,7 @@ int main(void) {
                 text=True,
                 check=True,
             )
-            subprocess.run([str(exe)], check=True)
+            subprocess.run([str(exe)], check=True, timeout=30)
 
     def test_dumb_create_allocates_only_while_the_device_is_plugged(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")
@@ -1244,7 +1244,7 @@ int main(void) {
                 text=True,
                 check=True,
             )
-            subprocess.run([str(exe)], check=True)
+            subprocess.run([str(exe)], check=True, timeout=30)
 
     def test_drm_concurrent_close_reopen_and_callback_handoff_races(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")
@@ -2007,7 +2007,7 @@ int main(void) {
                 text=True,
                 check=True,
             )
-            subprocess.run([str(exe)], check=True)
+            subprocess.run([str(exe)], check=True, timeout=30)
 
     def test_semsurf_lock_decoupled_fast_path_invariants(self) -> None:
         """Verify 0x00da hot paths bypass global RM locks (NO_API_LOCK|NO_GPUS_LOCK) and drain safely on teardown."""

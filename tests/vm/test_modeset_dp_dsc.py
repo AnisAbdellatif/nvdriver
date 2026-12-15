@@ -2070,7 +2070,7 @@ fn main() {{
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True)
+            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
 
     def test_head_disable_preserves_detach_before_dsc_teardown_and_forces_reattach(self):
         source = MODESET_SOURCE.read_text()
@@ -2321,7 +2321,7 @@ int main(void) {{
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True)
+            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
 
     def test_close_device_quiesces_core_before_dsc_teardown(self):
         source = MODESET_SOURCE.read_text()
@@ -2740,7 +2740,7 @@ int main(void) {{
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True)
+            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
 
     def test_disconnect_probe_generation_guards_new_dsc_cleanup(self):
         source = MODESET_SOURCE.read_text()

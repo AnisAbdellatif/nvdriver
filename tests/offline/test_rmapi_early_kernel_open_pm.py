@@ -288,7 +288,7 @@ def run():
         c, exe = Path(tmp) / "fixture.c", Path(tmp) / "fixture"
         c.write_text(source)
         subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-o", exe, c], check=True)
-        subprocess.run([exe], check=True)
+        subprocess.run([exe], check=True, timeout=15)
 
 
 class EarlyKernelOpenPmTest(unittest.TestCase):
