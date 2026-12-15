@@ -941,7 +941,11 @@ def run_vfio_arm(
         raise _runner_error(outcome, driver, proc, runner, err_text) from None
     finally:
         if proc is not None and not stopped and proc.poll() is None:  # any other way out: ask the runner to stop, never KILL it
-            _stop_runner(proc, signal.SIGTERM)
+            _out, stop_err = _stop_runner(proc, signal.SIGTERM)
+            runner = _read_report(report_out)  # what the runner says about its teardown outranks the error in flight
+            outcome = runner_outcome(runner, proc.returncode, signal.SIGTERM)
+            if outcome in ("live", "live_unknown"):
+                raise _runner_error(outcome, driver, proc, runner, stop_err)
     for line in (out_text or "").splitlines():  # the runner's NOTE lines (e.g. no UVM) are for the user, not only the log
         if line.startswith("NOTE:"):
             print(f"{driver} runner {line}", file=sys.stderr, flush=True)

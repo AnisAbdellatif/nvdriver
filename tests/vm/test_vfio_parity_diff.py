@@ -660,6 +660,39 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertEqual(rep["state"], "interrupted", rep)
         self.assertIsInstance(exc, SystemExit)
 
+    def test_an_unexpected_error_does_not_drop_a_child_the_runner_still_lists(self) -> None:
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            stub = Path(td) / "runner.py"
+            stub.write_text(  # on TERM it reports a QEMU it could not stop, like a runner whose guest ignores the signal
+                "import json, os, signal, sys, time\n"
+                "d = sys.argv[sys.argv.index('--out-dir') + 1]\n"
+                "os.makedirs(d, exist_ok=True)\n"
+                "def term(*a):\n"
+                "    open(d + '/report.json', 'w').write(json.dumps({'state': 'errored', 'phase': 'hardware', 'passed': False,\n"
+                "        'live_children': [{'role': 'qemu', 'pid': 4242, 'holds_lock': True}]}))\n"
+                "    sys.exit(1)\n"
+                "signal.signal(signal.SIGTERM, term)\n"
+                "open(d + '/up', 'w').write('1')\n"
+                "time.sleep(300)\n")
+            arm = Path(td) / "arm"
+
+            class Boom:
+                n = 0
+
+                def check(self):
+                    self.n += 1
+                    if self.n >= 2:
+                        deadline = time.monotonic() + 10
+                        while not (arm / "up").exists() and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        raise ValueError("boom")
+            with mock.patch.object(vdiff, "RUN_VFIO", stub), self.assertRaises(vdiff._rvg().QemuStillRunning) as cm:
+                vdiff.run_vfio_arm("rust", ["0000:01:00.0"], "w", timeout=5, rombar_off=False, romfile=None,
+                                   stock_kmods_dir=None, acpi_pr3=False, with_companions=False, modparams="",
+                                   arm_dir=arm, flag=Boom())
+            self.assertEqual([k["pid"] for k in cm.exception.children], [4242])  # not the ValueError: the live child wins
+
     def test_an_unexpected_exception_leaves_no_runner_process_group_behind(self) -> None:
         import signal
         import time
