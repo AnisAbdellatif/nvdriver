@@ -959,7 +959,9 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         self.assertLess(src.index("flag.install()"), src.index("tempfile.mkdtemp("))
         self.assertLess(src.index("args.expect_stock_version"), src.index("lock_pci("))
         self.assertLess(src.index("lock_pci("), src.index("def do_run"))
-        self.assertIn("on_start=lambda: phase.update(guest=True)", src)  # guest_started only once Popen succeeded
+        self.assertIn("on_start=_guest_started", src)
+        self.assertIn('"qemu_pid": pid', src)  # F6: the QEMU PID is in the report right after Popen
+        self.assertIn("HOST_STEP_FDS[:] = lock_fds", src)  # guest_started only once Popen succeeded
         for key in ('"log_sha256"', '"config"', '"stock_module_version"'):
             self.assertIn(key, src)
 
@@ -1354,7 +1356,7 @@ class SignalPolicyTests(unittest.TestCase):
     def test_decide_state_table_over_every_combination(self) -> None:
         import itertools
         rules = [  # ordered: first match wins; written independently of decide_state
-            (lambda c: c["guest_started"] and not c["reaped"], "errored"),
+            (lambda c: not c["reaped"], "errored"),
             (lambda c: c["signal_seen"], "interrupted"),
             (lambda c: c["raised"] and not c["guest_started"], "refused"),
             (lambda c: c["raised"], "errored"),
@@ -1415,7 +1417,7 @@ class SignalPolicyTests(unittest.TestCase):
                     return _made[-1]
                 with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.5), mock.patch.object(vfio.subprocess, "Popen", spy):
                     with self.assertRaises(vfio.Interrupted):
-                        vfio.run_qemu_streaming(cmd, p / "l.log", 60, flag=flag, on_start=lambda f=flag: setattr(f, "signum", 2))
+                        vfio.run_qemu_streaming(cmd, p / "l.log", 60, flag=flag, on_start=lambda _pid, f=flag: setattr(f, "signum", 2))
                 self.assertFalse(self._alive(made[0].pid))
 
     def test_flag_set_inside_each_stop_wait_never_aborts_the_reap(self) -> None:
@@ -1445,8 +1447,80 @@ class SignalPolicyTests(unittest.TestCase):
                     mock.patch.object(vfio.subprocess.Popen, "kill", lambda self_: None), \
                     mock.patch.object(vfio.subprocess.Popen, "terminate", lambda self_: None):
                 with self.assertRaises(vfio.QemuStillRunning) as cm:  # replaces the Interrupted in flight
-                    vfio.run_qemu_streaming(cmd, p / "l.log", 60, flag=flag, on_start=lambda: setattr(flag, "signum", 2))
+                    vfio.run_qemu_streaming(cmd, p / "l.log", 60, flag=flag, on_start=lambda _pid: setattr(flag, "signum", 2))
             os.kill(cm.exception.pid, 9)
+
+    def test_failed_final_publish_still_names_the_live_qemu_and_chains(self) -> None:
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            real = vfio.publish_json
+            n = [0]
+
+            def pub(path, obj, tool="x"):
+                n[0] += 1
+                if n[0] > 1:
+                    raise OSError(28, "No space left on device")
+                real(path, obj, tool)
+
+            def stuck():
+                raise vfio.QemuStillRunning(4242)
+            err = io.StringIO()
+            with mock.patch.object(vfio, "publish_json", pub), contextlib.redirect_stderr(err):
+                with self.assertRaises(OSError) as cm:
+                    vfio.run_lifecycle(p / "r.json", "i", {}, stuck, phase={"guest": True})
+            self.assertIn("PID 4242", err.getvalue())
+            self.assertIsInstance(cm.exception.__cause__, vfio.QemuStillRunning)
+
+    def test_signal_recorded_with_another_exception_is_still_interrupted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            flag = vfio.SignalFlag()
+
+            def other():
+                flag.signum = 2  # Ctrl-C reached the foreground group: the step died, the flag was recorded
+                raise RuntimeError("sh died with SIGINT")
+            rep, exc, _ws = self._life(p, other, flag=flag)
+            self.assertEqual(rep["state"], "interrupted")
+            self.assertEqual(exc.code, 130)
+
+    def test_unkillable_child_is_stopped_once_and_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            cmd, _pidf = self._stub(p, ignore_term=True)
+            terms = []
+            real_term = vfio.subprocess.Popen.terminate
+            with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.2), mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.2), \
+                    mock.patch.object(vfio.subprocess.Popen, "kill", lambda self_: None), \
+                    mock.patch.object(vfio.subprocess.Popen, "terminate", lambda self_: terms.append(real_term(self_))):
+                with self.assertRaises(vfio.QemuStillRunning) as cm:
+                    vfio.run_qemu_streaming(cmd, p / "l.log", 0.3)
+            self.assertEqual(len(terms), 1)  # the timeout path's stop is the only one
+            os.kill(cm.exception.pid, 9)
+
+    def test_stuck_host_step_is_errored_and_keeps_the_lock_fd(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lockish = os.open(td, os.O_RDONLY | os.O_DIRECTORY)
+            made = []
+            real = vfio.subprocess.Popen
+
+            def spy(*a, **k):
+                made.append(real(*a, **k))
+                return made[-1]
+            try:
+                with mock.patch.object(vfio, "HOST_STEP_FDS", [lockish]), mock.patch.object(vfio, "HOST_STEP_KILL_WAIT_S", 0.2), \
+                        mock.patch.object(vfio.subprocess, "Popen", spy), mock.patch.object(real, "kill", lambda self_: None):
+                    with self.assertRaises(vfio.HostStepStuck) as cm:
+                        vfio.sh("sleep 20", timeout=0.2)
+                self.assertIsInstance(cm.exception, vfio.QemuStillRunning)  # lifecycle: errored, workspace kept
+                self.assertIn(f"PID {made[0].pid}", str(cm.exception))
+                self.assertTrue(Path(f"/proc/{made[0].pid}/fd/{lockish}").exists())  # the step holds the lock fd
+            finally:
+                for pr in made:
+                    pr.kill()
+                    pr.wait(timeout=5)
+                os.close(lockish)
 
     def _life(self, td: Path, do_run, ph=None, flag=None):
         import json

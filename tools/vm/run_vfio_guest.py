@@ -107,8 +107,31 @@ def check_clean_unload(out: str, driver: str) -> bool:
     return evaluate_clean_unload(driver, out)
 
 
+# The PCI lock fds, set once the lock is taken: every host step that touches the device (unbind/bind
+# writes) inherits them, so the lock lasts as long as a step stuck in the kernel does.
+HOST_STEP_FDS: List[int] = []
+HOST_STEP_KILL_WAIT_S = 5.0
+
+
 def sh(cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, shell=True, text=True, capture_output=True, check=check, timeout=timeout)
+    """Run a host shell step with a bounded life: after `timeout` it is killed and waited for a
+    bounded time; a step that survives the KILL (stuck in the kernel) raises HostStepStuck with its
+    PID while its inherited lock fds keep the PCI lock held."""
+    proc = subprocess.Popen(cmd, shell=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            pass_fds=tuple(HOST_STEP_FDS))
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        try:
+            proc.communicate(timeout=HOST_STEP_KILL_WAIT_S)
+        except subprocess.TimeoutExpired:
+            raise HostStepStuck(proc.pid, cmd) from exc
+        raise
+    res = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    if check:
+        res.check_returncode()
+    return res
 
 
 def pci_slot_prefix(bdf: str) -> str:
@@ -658,7 +681,7 @@ def stage_host_kmod(kind: str, src: Path, dst_ko: Path) -> None:
         zstd_bin = shutil.which("zstd") or shutil.which("unzstd")
         if not zstd_bin:
             raise RuntimeError(f"zstd is required to decompress {src}")
-        subprocess.run([zstd_bin, "-d", "-q", "-f", str(src), "-o", str(dst_ko)], check=True)
+        subprocess.run([zstd_bin, "-d", "-q", "-f", str(src), "-o", str(dst_ko)], check=True, timeout=30)
     else:
         raise ValueError(f"unsupported kmod kind: {kind}")
 
@@ -764,10 +787,13 @@ def lock_pci(bdf: str, sys_root: Path = Path("/sys")) -> int:
 # Report/log lifecycle (one writer per state; a reader may conclude only what is in the last column):
 #   absent       nobody     -- no run reached "started" for this path; nothing is known
 #   started      runner     -- published (valid JSON, passed=false) before the first unbind; a run is
-#                              or was in progress; never a result
+#                              or was in progress; never a result. Republished with `qemu_pid` right after
+#                              QEMU is spawned: a `started` report that is still last means the runner died
+#                              and that QEMU may still be running
 #   refused      runner     -- failed before the guest was started (bind/launch); `error` says why; no result
-#   errored      runner     -- an exception after the guest started, or QEMU could not be reaped (`error`
-#                              then names its PID and the workspace is kept); log is partial; no result
+#   errored      runner     -- an exception after the guest started, or a child (QEMU, or a host step stuck
+#                              in the kernel: HostStepStuck, which keeps the PCI lock fd) could not be
+#                              reaped (`error` names its PID, the workspace is kept); partial log; no result
 #   interrupted  runner     -- SIGTERM/SIGINT/SIGHUP, published only after QEMU is confirmed gone; log is
 #                              partial; no result
 #   timed_out    runner     -- the guest hit --timeout and was stopped; log is partial; no result
@@ -778,7 +804,7 @@ def lock_pci(bdf: str, sys_root: Path = Path("/sys")) -> int:
 # Signal policy: handlers only record the first signal (SignalFlag); SignalFlag.check() is read at fixed
 # points (between host phases, right before Popen, per 0.25 s poll pass, right before the final publish),
 # never in the stop path. QEMU is reaped (TERM, bounded wait, KILL, bounded wait) whatever ends the run, and
-# the state comes from decide_state(): "not confirmed gone" (errored, with the PID) beats a signal
+# the state comes from decide_state(): "not confirmed gone" (errored, with the PID, whatever else happened) beats a signal
 # (interrupted) beats an exception (refused before the guest started, else errored) beats timed_out;
 # a run that ended before the guest boot marker is errored; only then passed/failed.
 FINAL_STATES = ("passed", "failed")
@@ -832,7 +858,7 @@ def decide_state(*, guest_started: bool, reaped: bool, signal_seen: bool, raised
     message); then a seen signal; then an exception (`refused` if the guest/child was never
     started, else `errored`); then a timeout; a run that ended before the guest boot marker is
     `errored` (never a verdict); only then passed/failed."""
-    if guest_started and not reaped:
+    if not reaped:
         return "errored"
     if signal_seen:
         return "interrupted"
@@ -852,6 +878,12 @@ class QemuStillRunning(Exception):
     def __init__(self, pid: int, message: Optional[str] = None) -> None:
         super().__init__(message or f"QEMU may still be running, PID {pid}")
         self.pid = pid
+
+class HostStepStuck(QemuStillRunning):
+    """A host step (unbind/bind write) survived its KILL: it is stuck in the kernel and, holding the
+    lock fds, keeps the PCI lock for as long as it lives."""
+    def __init__(self, pid: int, cmd: str) -> None:
+        super().__init__(pid, f"host step stuck in the kernel, PID {pid} ({cmd[:80]}); it still holds the PCI lock")
 
 class Workspace:
     """The private per-run directory; kept (never removed) while QEMU may still be using it."""
@@ -941,8 +973,11 @@ def run_lifecycle(
             workspace.keep = True
     except Exception as exc:
         raised, error, exc_to_raise = True, str(exc), exc
+    if signum is None and flag is not None:
+        signum = flag.signum  # a signal recorded while another error was in flight still decides the state
     state = decide_state(
-        guest_started=bool(phase.get("guest")), reaped=reaped, signal_seen=signum is not None, raised=raised,
+        guest_started=bool(phase.get("guest")), reaped=reaped,
+        signal_seen=signum is not None, raised=raised,
         timed_out=bool(fields.get("timed_out")), booted=bool(fields.get("booted", True)),
         passed=bool(fields.get("passed")))
     out: Dict[str, Any] = {**ident, **fields, "state": state}
@@ -954,8 +989,14 @@ def run_lifecycle(
         out["error"] = error
     elif state == "errored":
         out["error"] = "the guest run ended before the boot marker" if not fields.get("booted", True) else "run errored"
+    # The outcome reaches stderr first, so a failed publish (ENOSPC, EIO) cannot hide a live QEMU's PID.
+    print(f"{tool}: final state {state!r}" + (f": {out['error']}" if out.get("error") else ""), file=sys.stderr, flush=True)
     try:
         publish_json(report_out, out, tool)
+    except Exception as pub_exc:
+        if exc_to_raise is not None:
+            raise pub_exc from exc_to_raise
+        raise
     finally:
         if workspace is not None:
             workspace.remove()
@@ -1723,8 +1764,11 @@ def run_qemu_streaming(
                 _write_all(data)
                 wait_s = 0.0
 
+        stop_tried = [False]
+
         def _stop(p: subprocess.Popen, drain_output: bool) -> None:
-            """TERM, bounded wait, KILL, bounded wait. Never reads the signal flag."""
+            """TERM, bounded wait, KILL, bounded wait. Never reads the signal flag. Tried once only."""
+            stop_tried[0] = True
             assert p.stdout is not None
             if p.poll() is None:
                 try:
@@ -1773,7 +1817,7 @@ def run_qemu_streaming(
                 pass_fds=tuple(pass_fds),  # e.g. the PCI lock fds: held as long as QEMU lives
             )
             if on_start is not None:
-                on_start()
+                on_start(proc.pid)
             assert proc.stdout is not None
             fd = proc.stdout.fileno()
             while True:
@@ -1798,7 +1842,7 @@ def run_qemu_streaming(
                 rc = proc.wait(timeout=5)
         finally:
             if proc is not None:
-                if proc.poll() is None:
+                if proc.poll() is None and not stop_tried[0]:
                     _stop(proc, drain_output=False)
                 if proc.stdout is not None:
                     proc.stdout.close()
@@ -2256,6 +2300,7 @@ def _main(flag: SignalFlag) -> int:
     # Host-wide per-device lock, taken on a read-only fd of the sysfs directory and handed to QEMU.
     try:
         lock_fds = [lock_pci(b) for b in sorted(bdfs)]
+        HOST_STEP_FDS[:] = lock_fds
     except ValueError as exc:
         ap.error(str(exc))
     try:
@@ -2287,6 +2332,11 @@ def _main(flag: SignalFlag) -> int:
 
     phase: Dict[str, bool] = {}
 
+    def _guest_started(pid: int) -> None:
+        phase["guest"] = True
+        # One publish right after Popen: a runner that later dies leaves its QEMU PID in the report.
+        publish_json(report_out, {"run_id": run_id, **base, "state": "started", "passed": False, "qemu_pid": pid})
+
     def do_run() -> Dict[str, Any]:
         flag.check()
         ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
@@ -2294,7 +2344,7 @@ def _main(flag: SignalFlag) -> int:
         log_digest = hashlib.sha256()
         out, rc, timed_out = run_qemu_streaming(
             qemu_cmd, log_out, args.timeout, digest=log_digest, log_fd=log_fd, pass_fds=lock_fds,
-            flag=flag, on_start=lambda: phase.update(guest=True))
+            flag=flag, on_start=_guest_started)
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
         run_rc = None
         for line in out.splitlines():
