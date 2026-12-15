@@ -2089,6 +2089,24 @@ class RunDirectoryDesignTests(unittest.TestCase):
             with self.assertRaises(vfio.HostStepStuck):
                 vfio.check_no_active_gpu_clients("0000:01:00.0")
 
+    def test_stock_version_and_hash_describe_the_staged_copy_not_the_host_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            src.mkdir()
+            (src / "nvidia.ko").write_bytes(b"NV-ORIGINAL")
+            seen = []
+            def version(ko):  # the version is read from the staged file, so a later host swap cannot change what was described
+                seen.append(Path(ko))
+                (src / "nvidia.ko").write_bytes(b"NV-REPLACED")  # the host file changes after staging
+                return "580.178.04"
+            with mock.patch.object(vfio, "module_version", version):
+                rec = vfio.stage_stock_modules(src, "k", root / "dst")
+            self.assertEqual(seen, [root / "dst" / "nvidia.ko"])
+            self.assertEqual((root / "dst" / "nvidia.ko").read_bytes(), b"NV-ORIGINAL")
+            import hashlib
+            self.assertEqual(rec["modules"]["nvidia.ko"], hashlib.sha256(b"NV-ORIGINAL").hexdigest())
+
     def test_the_guest_loads_only_staged_stock_modules(self) -> None:
         import inspect
         src = inspect.getsource(vfio.build_initramfs)
