@@ -37,7 +37,7 @@ HWMON_START = "NV_PARITY_HWMON_START"
 HWMON_END = "NV_PARITY_HWMON_END"
 
 # ga10x_cuda_smoke.py output: `NAME: OK ...`, `GA10X_CUDA_SMOKE_PASS`, `GA10X_CUDA_SMOKE_FAIL: <why>`.
-SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK)\b|(GA10X_CUDA_SMOKE_PASS)\b|(GA10X_CUDA_SMOKE_FAIL)\b:?)\s*(.*)$")
+SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK)\b|(GA10X_CUDA_SMOKE_PASS)(?=\s|$)|(GA10X_CUDA_SMOKE_FAIL)\b:?)\s*(.*)$")
 BASELINE_STOCK_VERSION = "580.178.04"  # the only stock driver this parity baseline is defined against
 GSP_UP_RE = re.compile(r"ga10x:\s*GSP-RM up:.*?result\s+([0-9a-fA-F]+)\s+")
 DEVICE_LINE_RE = re.compile(r"^DEVICE:\s+(.+)$")  # name, compute capability, VRAM: must be the same device
@@ -140,7 +140,7 @@ def parse_nvidia_smi_xml(xml_text: str) -> dict[str, Any]:
         root = ET.fromstring(xml_text[start : end + len("</nvidia_smi_log>")])
     except ET.ParseError:
         return {}
-    gpus = [{"gpu_id": gpu.get("id"), **_xml_to_dict(gpu)} for gpu in root.findall("gpu") if len(gpu)]  # the attribute names the device
+    gpus = [{**_xml_to_dict(gpu), "gpu_id": gpu.get("id")} for gpu in root.findall("gpu") if len(gpu)]  # the attribute names the device
     if not gpus:
         return {}
     ts = root.findtext("timestamp")
@@ -182,17 +182,20 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
             name = sm.group(1) or sm.group(3) or sm.group(4)
             status, detail = ("FAIL" if sm.group(4) else "PASS"), sm.group(5).strip()
             m = None
+        unparsed = not (m or sm) and re.match(r"FAIL\b", s) is not None  # a FAIL line of any other shape is still a failure
         dm = DEVICE_LINE_RE.match(s)
         if dm and not (m or sm):
             m, sm = None, None
             checks["DEVICE" if "DEVICE" not in checks else f"DEVICE#{sum(k.startswith('DEVICE') for k in checks) + 1}"] = {
                 "status": "INFO", "detail": dm.group(1).strip()}
             continue
-        if m or sm:
+        if m or sm or unparsed:
             # Every occurrence is its own instance (per-GPU repeats of one check name must not
             # overwrite each other): name, name#2, name#3 ... in log order.
             if m:
                 name, status, detail = m.group(2), m.group(1), (m.group(3) or "").strip()
+            elif unparsed:
+                name, status, detail = "FAIL_UNPARSED", "FAIL", s
             key = name
             n = 1
             while key in checks:
@@ -334,6 +337,7 @@ def diff_nested(
     *,
     prefix: str = "",
     volatile_fields: set[str] | None = None,
+    leaf_only: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Diff two nested dicts/lists, separating strict mismatches from volatile telemetry deltas."""
     volatile = volatile_fields if volatile_fields is not None else VOLATILE_SMI_FIELDS
@@ -344,6 +348,8 @@ def diff_nested(
         # A volatile entry names a field or a whole subtree, matched on whole path segments.
         normalized = re.sub(r"\[\d+\]", "", path)  # list indices are not part of a field name
         dotted = f".{normalized}."
+        if leaf_only:  # a timing field itself, never a count below it (`elapsed_ms.iterations`)
+            return next((vf for vf in sorted(volatile) if normalized == vf or normalized.endswith(f".{vf}")), None)
         return next((vf for vf in sorted(volatile) if f".{vf}." in dotted), None)
 
     def text_allowed(entry: str, *values: Any) -> bool:
@@ -358,14 +364,14 @@ def diff_nested(
             elif k not in rust:
                 strict.append({"field": path, "stock": stock[k], "rust": None})
             else:
-                s_sub, v_sub = diff_nested(stock[k], rust[k], prefix=path, volatile_fields=volatile)
+                s_sub, v_sub = diff_nested(stock[k], rust[k], prefix=path, volatile_fields=volatile, leaf_only=leaf_only)
                 strict.extend(s_sub)
                 vol_deltas.extend(v_sub)
     elif isinstance(stock, list) and isinstance(rust, list):
         if len(stock) != len(rust):
             strict.append({"field": f"{prefix}.length", "stock": len(stock), "rust": len(rust)})
         for idx, (s_item, r_item) in enumerate(zip(stock, rust, strict=False)):  # length mismatch already recorded above
-            s_sub, v_sub = diff_nested(s_item, r_item, prefix=f"{prefix}[{idx}]", volatile_fields=volatile)
+            s_sub, v_sub = diff_nested(s_item, r_item, prefix=f"{prefix}[{idx}]", volatile_fields=volatile, leaf_only=leaf_only)
             strict.extend(s_sub)
             vol_deltas.extend(v_sub)
     elif stock != rust or isinstance(stock, bool) != isinstance(rust, bool):  # True == 1 in Python
@@ -504,8 +510,13 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
                 out.append({"field": f"config.{k}.{arm}", "problem": "missing or unknown in the recorded configuration"})
         if not isinstance(cfg.get("cmd"), str) and cfg.get("cmd") is not None:  # the runner writes the command as one string
             out.append({"field": f"config.cmd.{arm}", "problem": "not a string (the runner never writes this)"})
-        if cfg.get("romfile") and not cfg.get("romfile_sha256"):
+        rom, rom_hash = cfg.get("romfile"), cfg.get("romfile_sha256")
+        if type(rom) is not bool:  # the runner always writes it: absent means an older or foreign report
+            out.append({"field": f"config.romfile.{arm}", "problem": "the report does not say whether a ROM file was used"})
+        elif rom and not (isinstance(rom_hash, str) and re.fullmatch(r"[0-9a-f]{64}", rom_hash)):
             out.append({"field": f"config.romfile_sha256.{arm}", "problem": "a ROM file was used but its hash is unknown"})
+        elif not rom and rom_hash is not None:
+            out.append({"field": f"config.romfile_sha256.{arm}", "problem": "a hash is recorded although no ROM file was used"})
         if not isinstance(cfg.get("host_userspace"), dict) or not cfg.get("host_userspace") or _has_unknown(cfg.get("host_userspace")):
             out.append({"field": f"config.host_userspace.{arm}", "problem": "missing, or a host userspace file could not be hashed"})
         tree = cfg.get("tree")
@@ -578,10 +589,14 @@ def compare_artifacts(
     rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END, True))
     for arm, log in (("stock", stock_log), ("rust", rust_log)):
         h = next(iter(HWMON_TO_RE.findall(log)[-1:]), None)  # the probe runs after the workload: its record is the last
-        if h and int(h) != 0:  # a hung read is dropped from the block: name it, never read it as a missing channel
+        if h is None:  # the probe always prints it: a missing or garbled record is not "no timeouts"
+            block_strict.append({"field": f"hwmon.timeouts.{arm}", "problem": "the NV_PARITY_HWMON_TIMEOUTS record is missing or malformed"})
+        elif int(h) != 0:  # a hung read is dropped from the block: name it, never read it as a missing channel
             block_strict.append({"field": f"hwmon.timeouts.{arm}", "problem": f"{h} hwmon read(s) timed out in the guest"})
         m = next(iter(SMI_RC_RE.findall(log)[-1:]), None)
-        if m and int(m) != 0:  # nvidia-smi failed or timed out in the guest: say why the XML is empty
+        if m is None:
+            block_strict.append({"field": f"smi.rc.{arm}", "problem": "the NV_PARITY_SMI_RC record is missing or malformed"})
+        elif int(m) != 0:  # nvidia-smi failed or timed out in the guest: say why the XML is empty
             block_strict.append({"field": f"smi.rc.{arm}", "problem": f"nvidia-smi -q -x exited {m} in the guest"})
 
     stock_wl = parse_workload_summary(stock_log)
@@ -624,6 +639,7 @@ def compare_artifacts(
             (rust_wl["suite_jsons"] if multi else rust_wl["suite_json"]) or {},
             prefix="suite",
             volatile_fields={"elapsed_ms", "duration_ms"},
+            leaf_only=True,
         )
 
     # Strict: both arms ran the same checks with the same status. A check present in one arm only, or
@@ -682,6 +698,11 @@ def compare_artifacts(
     odd = sorted(c for c in set(s_vals) & set(r_vals) if _value_class(s_vals[c]) != _value_class(r_vals[c]))
     if odd:  # a numeric channel that reads as text or N/A in one arm is a difference, not telemetry
         hwmon_strict.append({"field": "hwmon.value_class", "channels": odd})
+
+    if len(stock_report.get("bdfs") or []) > 1:  # several GPUs: an untagged reading cannot be tied to one of them
+        for arm, gh in (("stock", stock_gpu_hw), ("rust", rust_gpu_hw)):
+            if any("@" not in k for k in gh):
+                hwmon_strict.append({"field": f"hwmon.identity.{arm}", "problem": "hwmon readings carry no GPU id with several GPUs selected"})
 
     same_first_gpu = stock_metrics["gpu_id"] == rust_metrics["gpu_id"]
     verdict_strict = [{"field": f"report.{arm}", "problem": why} for arm, rep in (("stock", stock_report), ("rust", rust_report))
@@ -941,8 +962,10 @@ def run_vfio_arm(
             raise
         raise _runner_error(outcome, driver, proc, runner, err_text) from None
     finally:
-        if proc is not None and not stopped and proc.poll() is None:  # any other way out: ask the runner to stop, never KILL it
-            _out, stop_err = _stop_runner(proc, signal.SIGTERM)
+        if proc is not None and not stopped and (proc.poll() is None or sys.exc_info()[0] is not None):
+            stop_err = ""  # any other way out: ask a running runner to stop, never KILL it; an exited one is read as it is
+            if proc.poll() is None:
+                _out, stop_err = _stop_runner(proc, signal.SIGTERM)
             runner = _read_report(report_out)  # what the runner says about its teardown outranks the error in flight
             outcome = runner_outcome(runner, proc.returncode, signal.SIGTERM)
             if outcome in ("live", "live_unknown"):
@@ -958,6 +981,9 @@ def run_vfio_arm(
                 f"run_vfio_guest.py ({driver}) produced no report in {arm_dir} "
                 f"(rc={proc.returncode}):\n{out_text}\n{err_text}")
         raise _runner_error(outcome, driver, proc, report, err_text)
+    if report.get("passed") is True and proc.returncode != 0:  # the runner exits 0 exactly when it published a pass
+        raise RuntimeError(f"{driver} runner exited {proc.returncode} although its report says passed: "
+                           "the verdict was not cleanly published")
     try:
         _, log_bytes = read_run_dir(arm_dir)
     except OSError:
