@@ -576,11 +576,6 @@ fn original_memory_record() {
     );
 }
 
-/// The kernel RM API path of `nvidia-modeset` (`rm_kernel_rmapi_op`): allocate the
-/// display notifier/push-buffer memory through `RM_ALLOC` with class `NV01_MEMORY_SYSTEM`
-/// (`_nv003171kms`'s `_nv003172kms` call: 0xdcba owner, `size` at +0x40, LOCATION system in
-/// `attr`), then `RM_MAP_MEMORY` it. A kernel client has no device-node file, so the map
-/// must produce a kernel mapping (and its address), never a user mapping plus mmap context.
 #[test]
 fn gpu_cacheable_release_frees_only_after_a_completed_l2_flush() {
     let object = |shared| super::memory::Object {
@@ -622,6 +617,11 @@ fn gpu_cacheable_release_frees_only_after_a_completed_l2_flush() {
     }
 }
 
+/// The kernel RM API path of `nvidia-modeset` (`rm_kernel_rmapi_op`): allocate the
+/// display notifier/push-buffer memory through `RM_ALLOC` with class `NV01_MEMORY_SYSTEM`
+/// (`_nv003171kms`'s `_nv003172kms` call: 0xdcba owner, `size` at +0x40, LOCATION system in
+/// `attr`), then `RM_MAP_MEMORY` it. A kernel client has no device-node file, so the map
+/// must produce a kernel mapping (and its address), never a user mapping plus mmap context.
 #[test]
 fn kernel_client_allocates_and_kernel_maps_system_memory() {
     fn run_kernel(

@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -58,6 +59,44 @@ static bool test_reg_busy(u64 reg)
 }
 u32 nv_rs_test_l2_evicts(void) { return test_l2_evicts; }
 u32 nv_rs_test_tlb_invalidates(void) { return test_tlb_invalidates; }
+
+// DMA maps of a test that calls nv_rs_test_dma(): page n is at (n + 1) << 12, and the allocation counts as bounced once
+// a batch with page `bounce_from` or a later one is mapped.
+static bool test_dma_on, test_dma_bounced;
+static u64 test_bounce_from, test_pte_flags[4];
+static u32 test_pte_writes;
+
+void nv_rs_test_dma(bool on, u64 bounce_from)
+{
+    test_dma_on = on;
+    test_dma_bounced = false;
+    test_bounce_from = bounce_from;
+    test_pte_writes = 0;
+}
+u32 nv_rs_test_pte_writes(u64 *flags)
+{
+    memcpy(flags, test_pte_flags, sizeof(test_pte_flags));
+    return test_pte_writes;
+}
+u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu, u64 pages, u64 start, u64 count, u64 *dmas)
+{
+    (void)gpu, (void)pages;
+    if (!test_dma_on)
+        abort();
+    test_dma_bounced |= start + count > test_bounce_from;
+    for (u64 i = 0; i < count; i++)
+        dmas[i] = (start + i + 1) << 12;
+    return 0;
+}
+bool nv_rs_rmapi_os_pages_cpu_uncached(u64 pages) { (void)pages; return test_dma_on && !test_dma_bounced; }
+int nv_rs_ga10x_bar0_write_sysmem_ptes(void *pci, u64 at, const u64 *dmas, u64 flags, u32 count)
+{
+    (void)pci, (void)at, (void)dmas, (void)count;
+    if (!test_dma_on || test_pte_writes == 4)
+        abort();
+    test_pte_flags[test_pte_writes++] = flags;
+    return 0;
+}
 
 u64 nv_rs_clock_monotonic_ns(void)
 {
@@ -375,7 +414,6 @@ bool nv_rs_rmapi_gp104_ce_config(u32, u32 *) { return false; }
 u64 nv_rs_rmapi_os_ctl_fd_owner(int) { return 0; }
 u32 nv_rs_rmapi_os_ns_pid(u32 pid) { return pid; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
-bool nv_rs_rmapi_os_pages_kernel_uc(u64) { return false; }
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
 void nv_rs_uvm_fault_poll_start(void) {}
 void nv_rs_uvm_schedule_deferred_drain(void) {}
@@ -405,7 +443,6 @@ int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *, u32 *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
@@ -516,7 +553,6 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_revoke_bar1_cookie, u32, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_dyn_bar1_ready, u32)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_batch, u32, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_match_offset, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_mem_check_atomic, u32, u64, u64, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_mem_pin_atomic, u32, u64, u64, u64)

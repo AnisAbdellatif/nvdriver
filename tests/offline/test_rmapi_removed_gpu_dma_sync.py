@@ -116,6 +116,10 @@ def run():
         ("@UNMAP@", "static void nv_rs_rmapi_dma_map_unmap_hw(struct nv_rs_rmapi_dma_map *dm,"),
     ):
         source = source.replace(mark, function(signature))
+    build_and_run(source)
+
+
+def build_and_run(source):
     with tempfile.TemporaryDirectory() as tmp:
         c, exe = Path(tmp) / "fixture.c", Path(tmp) / "fixture"
         c.write_text(source)
@@ -131,6 +135,36 @@ class RemovedGpuDmaSyncTest(unittest.TestCase):
         pci = (ROOT / "kernel-open/nvidia/pci_driver.c").read_text()
         self.assertRegex(pci, r"nv_rs_rmapi_unmap_pci_dma\(lease\);\n[^;]*;\n\s*\}\n\s*nv_rs_rmapi_stop_dev_dma_syncs\(&pdev->dev\);")
         self.assertRegex(SOURCE, r"nv_rs_rmapi_allocs_unmap_dev\(dev\);\n\s*nv_rs_rmapi_stop_dev_dma_syncs\(dev\);")
+
+
+UNCACHED = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+typedef uint64_t u64;
+struct nv_rs_rmapi_alloc { bool kernel_uc; } uc = { true }, cached;
+static bool nv_rs_rmapi_alloc_lock, bounced;
+static void mutex_lock(bool *lock) { assert(!*lock); *lock = true; }
+static void mutex_unlock(bool *lock) { assert(*lock); *lock = false; }
+static struct nv_rs_rmapi_alloc *nv_rs_rmapi_alloc_find(u64 token)
+{ assert(nv_rs_rmapi_alloc_lock); return token == 1 ? &uc : token == 2 ? &cached : NULL; }
+static bool nv_rs_dma_reg_has_any_needs_sync(void) { assert(nv_rs_rmapi_alloc_lock); return bounced; }
+@FUNCTION@
+int main(void)
+{
+    assert(nv_rs_rmapi_os_pages_cpu_uncached(1));
+    assert(!nv_rs_rmapi_os_pages_cpu_uncached(2) && !nv_rs_rmapi_os_pages_cpu_uncached(3));
+    bounced = true;
+    assert(!nv_rs_rmapi_os_pages_cpu_uncached(1) && !nv_rs_rmapi_alloc_lock);
+    return 0;
+}
+"""
+
+
+class CpuUncachedPagesTest(unittest.TestCase):
+    def test_bounced_pages_are_not_cpu_uncached(self):
+        build_and_run(UNCACHED.replace("@FUNCTION@", function("bool nv_rs_rmapi_os_pages_cpu_uncached(u64 token)")))
 
 
 if __name__ == "__main__":

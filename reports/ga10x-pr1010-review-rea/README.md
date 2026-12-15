@@ -68,16 +68,18 @@ only as a guide to name what the binary does.
   `cpuCacheSnoop` is `DEFER_TO_MAP` and the NVOS46 flag decides.
 - nvdriver (`resolve_sysmem_coherent` + `map_dma_ga10x`): flag set -> `SYS_COH` (match); flag clear on an
   uncached/WC allocation whose kernel mapping is UC -> `SYS_NONCOH` (match). Divergence, safe direction: flag clear
-  on a CPU-cached allocation, on pages whose kernel mapping is not UC (`nv_rs_rmapi_os_pages_kernel_uc`), and on
-  shared/RUSD pages -> `SYS_COH`, where stock picks `SYS_NONCOH`. Stock's no-snoop choice relies on the client
-  having asked for it; nvdriver keeps snooping where a no-snoop read could see stale CPU-cache data. SKED-reflected
+  on a CPU-cached allocation, on pages whose kernel mapping is not UC, on every mapping made while any DMA map is
+  bounced (`nv_rs_rmapi_os_pages_cpu_uncached`), and on shared/RUSD pages -> `SYS_COH`, where stock picks `SYS_NONCOH`.
+  Stock's no-snoop choice relies on the client having asked for it; nvdriver keeps snooping where a no-snoop read could
+  see stale CPU-cache data. A swiotlb bounce buffer is write-back memory, so the choice is made for each batch of pages
+  after its DMA map exists; a page keeps its DMA address, so batches already written stay right. SKED-reflected
   sysmem is refused before this point (`map_direct`). Pinned user pages (OS descriptors)
   are always mapped `SYS_COH`.
 - Against master: master writes `SYS_COH` for every client mapping. This PR adds `SYS_NONCOH` only in the case above
   where stock picks it too, so no value that is new here differs from stock; the remaining `SYS_COH` cases are master's
   value. `SYS_NONCOH` there would be unsafe with this driver's CPU mappings: the GPU then reads memory without
-  snooping, and a page whose CPU mapping is write-back (a CPU-cached allocation, or an uncached one whose kernel alias
-  `nv_rs_rmapi_os_pages_kernel_uc` reports as not UC) can have its newest data only in the CPU cache.
+  snooping, and memory whose CPU mapping is write-back (a CPU-cached allocation, an uncached one whose kernel alias is not
+  UC, or a bounce buffer) can have its newest data only in the CPU cache.
 
 ## F8: RC journal record layout in `rpc_rc_triggered` and log volume
 

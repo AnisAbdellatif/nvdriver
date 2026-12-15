@@ -37,7 +37,7 @@ unsafe extern "C" {
     fn nv_rs_os_capable_nice() -> bool;
     fn nv_rs_current_uid() -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
-    fn nv_rs_rmapi_os_pages_kernel_uc(token: u64) -> bool;
+    fn nv_rs_rmapi_os_pages_cpu_uncached(token: u64) -> bool;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rusd_schedule(ms: u32);
     fn nv_rs_rmapi_os_page_dma_batch(
@@ -4061,13 +4061,6 @@ fn map_dma_ga10x(
             // shared pages and a GPU's RUSD buffer (written by GSP-RM, read by every 0xde object) map read-only
             let is_rusd = node.classes.rusd.is_buffer(mem.gpu, pages);
             let eff_ro = read_only || shared || access_ro || is_rusd;
-            let eff_cache = if unsafe { nv_rs_rmapi_os_pages_kernel_uc(pages) } {
-                cache
-            } else {
-                0
-            };
-            let coherent =
-                nv_rs_core::rmapi::memory::resolve_sysmem_coherent(flags, eff_cache, shared, is_rusd);
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());
@@ -4086,6 +4079,12 @@ fn map_dma_ga10x(
                     break;
                 }
                 let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
+                // only now is it known whether this batch is bounced; earlier pages keep their DMA addresses
+                let eff_cache =
+                    if unsafe { nv_rs_rmapi_os_pages_cpu_uncached(pages) } { cache } else { 0 };
+                let coherent = nv_rs_core::rmapi::memory::resolve_sysmem_coherent(
+                    flags, eff_cache, shared, is_rusd,
+                );
                 if let Err((_, partial)) = g.mem.map4k_range_sysmem_flags_tracked(
                     root,
                     va + (mapped_pages << 12),
@@ -12700,6 +12699,73 @@ mod tests {
         unsafe { nv_rs_test_fast_nonstall_clear_posts() };
         // `gpu`'s records never reach the event on `other_gpu`; the one on `gpu` gets its own and the by-index one
         assert_eq!(posted, [0, 2]);
+    }
+
+    /// A bounce buffer is write-back memory: a batch that may hold one is mapped snooped, earlier ones are unaffected.
+    #[test]
+    fn a_bounced_batch_is_mapped_snooped() {
+        use nv_rs_core::rmapi::memory::Object;
+        unsafe extern "C" {
+            fn nv_rs_test_dma(on: bool, bounce_from: u64);
+            fn nv_rs_test_pte_writes(flags: *mut [u64; 4]) -> u32;
+        }
+        const GPU: u32 = 0x0007_0023;
+        const ROOT: u64 = 0x1000_0000;
+        const COH: u64 = 2;
+        const NONCOH: u64 = 3;
+        for (cache, flags, bounce_from, want) in [
+            (2, 0, u64::MAX, [NONCOH, NONCOH]),
+            (2, 0, 64, [NONCOH, COH]),
+            (2, 0, 0, [COH, COH]),
+            (2, 1 << 4, u64::MAX, [COH, COH]),
+            (0, 0, u64::MAX, [COH, COH]),
+        ] {
+            let mem = Object {
+                client: 1,
+                handle: 5,
+                gpu: GPU,
+                size: 128 << 12,
+                backing: Backing::System {
+                    pages: 7,
+                    contiguous: false,
+                    cache,
+                    gpu_cacheable: false,
+                    kernel_mapped: false,
+                    shared: false,
+                    pte_kind: 0,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            let map = Ga10xDmaMap {
+                binding: (ROOT, 0, None),
+                mem,
+                va: 0x2000_0000,
+                aligned_off: 0,
+                map_len: 128 << 12,
+                span: 128 << 12,
+                dma_pte_kind: 0,
+                dma_sparse: false,
+                space: 0,
+                access_ro: false,
+            };
+            let mut ptes = [0; 4];
+            crate::ga10x_mem::test_regs::with_regs(|| {
+                crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                    ga10x::with_test_control_gpu(GPU, gsp, || {
+                        let g = ga10x::get(GPU).unwrap();
+                        let mut used = [1; 1];
+                        g.mem.use_test_area(&mut used, ROOT);
+                        unsafe { nv_rs_test_dma(true, bounce_from) };
+                        assert!(map_dma_ga10x(&Node::new(), g, &map, 5, flags, 0).is_ok());
+                        assert_eq!(unsafe { nv_rs_test_pte_writes(&mut ptes) }, 2);
+                        unsafe { nv_rs_test_dma(false, 0) };
+                    })
+                })
+            });
+            assert_eq!([ptes[0], ptes[1]].map(|p| p >> 1 & 3), want, "{cache} {flags:#x} {bounce_from}");
+        }
     }
 
     #[test]

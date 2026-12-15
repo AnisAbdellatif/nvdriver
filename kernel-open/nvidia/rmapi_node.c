@@ -7331,14 +7331,16 @@ u32 nv_rs_rmapi_os_user_map(u64 token, u64 page_index, u32 page_offset, u64 *add
     return rc;
 }
 
-bool nv_rs_rmapi_os_pages_kernel_uc(u64 token)
+/* Whether the CPU keeps no cached copy of the memory behind the pages' DMA addresses: their kernel mapping is UC, and no
+ * registered DMA map is bounced or non-coherent (a bounce buffer is write-back memory). Ask after the pages' DMA map is made. */
+bool nv_rs_rmapi_os_pages_cpu_uncached(u64 token)
 {
     struct nv_rs_rmapi_alloc *alloc;
     bool uc;
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
-    uc = alloc && alloc->kernel_uc;
+    uc = alloc && alloc->kernel_uc && !nv_rs_dma_reg_has_any_needs_sync();
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return uc;
 }
