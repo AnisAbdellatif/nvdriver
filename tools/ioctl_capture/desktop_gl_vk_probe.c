@@ -9,7 +9,7 @@
  *
  * Usage:
  *   desktop-gl-vk-probe [drm_render_node] [--egl-device] [--only-gles|--only-vk|--with-vk]
- *                       [--expect-renderer <substring>] [--dry-run]
+ *                       [--expect-renderer "<substring>"] [--dry-run]
  * A bare invocation (or a render node alone) is GBM GLES only. Vulkan selects its own device, so it
  * runs only when asked: --only-vk, or --with-vk for GLES followed by Vulkan (neither takes a render node).
  * --dry-run validates the arguments, prints the plan and exits without opening any device.
@@ -1456,13 +1456,13 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--expect-renderer") == 0) {
             if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
-                fprintf(stderr, "usage: %s [drm_render_node (GBM GLES only)] [--egl-device] [--only-gles|--only-vk|--with-vk] [--expect-renderer <substring>] [--dry-run]\n", argv[0]);
+                fprintf(stderr, "usage: %s [drm_render_node (GBM GLES only)] [--egl-device] [--only-gles|--only-vk|--with-vk] [--expect-renderer \"<substring>\"] [--dry-run]\n", argv[0]);
                 return 2;
             }
             expect_renderer = argv[++i];
         } else if (strncmp(argv[i], "--expect-renderer=", 18) == 0) {
             if (argv[i][18] == '\0') {
-                fprintf(stderr, "usage: %s [drm_render_node (GBM GLES only)] [--egl-device] [--only-gles|--only-vk|--with-vk] [--expect-renderer <substring>] [--dry-run]\n", argv[0]);
+                fprintf(stderr, "usage: %s [drm_render_node (GBM GLES only)] [--egl-device] [--only-gles|--only-vk|--with-vk] [--expect-renderer \"<substring>\"] [--dry-run]\n", argv[0]);
                 return 2;
             }
             expect_renderer = argv[i] + 18;
