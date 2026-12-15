@@ -69,6 +69,13 @@ step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga1
 step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts
 step test_selected_device_aliases python3 tests/offline/test_dev_loop_and_fw_extractor.py TestSelectedDeviceAliases
 step test_ioctl_capture python3 tests/offline/test_ioctl_capture.py
+step desktop_output_route python3 tests/vm/test_desktop_output_route.py
+step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
+step gl_vk_probe_egl_device python3 tests/vm/test_gl_vk_probe_egl_device.py
+step desktop_smoke_args python3 tests/vm/test_desktop_smoke_args.py
+step desktop_crc python3 tests/vm/test_desktop_crc.py
+step desktop_gl_probe_gate python3 tests/offline/test_verify_desktop_gl_probe.py
+step desktop_acceptance_script python3 tests/offline/test_verify_desktop_acceptance.py
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_unit sh tools/test_kernel_unit.sh
@@ -108,13 +115,9 @@ else
     step guest_iommu python3 tools/vm/run_guest.py --iommu
 fi
 step result_gate python3 tests/vm/test_result_gate.py
-step desktop_output_route python3 tests/vm/test_desktop_output_route.py
-step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
-step gl_vk_probe_egl_device python3 tests/vm/test_gl_vk_probe_egl_device.py
-step desktop_smoke_args python3 tests/vm/test_desktop_smoke_args.py
-step desktop_crc python3 tests/vm/test_desktop_crc.py
-step desktop_gl_probe_gate python3 tests/offline/test_verify_desktop_gl_probe.py
-step desktop_acceptance_script python3 tests/offline/test_verify_desktop_acceptance.py
+step run_guest_report python3 tests/vm/test_run_guest_report.py
+step git_isolation python3 tests/offline/test_git_isolation.py
+step guest_poweroff_marker python3 tests/offline/test_guest_poweroff_marker.py
 # A fresh tree needs the compat32 probe before the live control test can run.
 if [ "$SKIP_LIVE" = "1" ]; then
     skip_step live "--offline / NV_RS_SKIP_LIVE=1"

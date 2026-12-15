@@ -316,6 +316,21 @@ void nv_rs_rmapi_node_unlock(void)
 {
     mutex_unlock(&nv_rs_rmapi_lock);
 }
+/* Dedicated leaf spinlock guarding the lock-decoupled 0x00da SemaphoreSurface
+ * fast table in gsp_route.rs. Using a real Linux spinlock disables preemption
+ * on SMP preempt (and inherits priority on PREEMPT_RT) so SCHED_FIFO
+ * ga10x_thread cannot stall behind a preempted SCHED_OTHER holder. */
+static DEFINE_SPINLOCK(nv_rs_fast_semsurf_lock);
+void nv_rs_fast_semsurf_lock_acquire(void);
+void nv_rs_fast_semsurf_lock_acquire(void)
+{
+    spin_lock(&nv_rs_fast_semsurf_lock);
+}
+void nv_rs_fast_semsurf_lock_release(void);
+void nv_rs_fast_semsurf_lock_release(void)
+{
+    spin_unlock(&nv_rs_fast_semsurf_lock);
+}
 /* Leaf mutex serializing GLOBAL_VERSION_STORE reads/writes so preemptible and PREEMPT_RT
  * kernels cannot livelock a same-CPU reader against a preempted writer. Zero inner locks. */
 static DEFINE_MUTEX(nv_rs_version_lock_mtx);
@@ -11116,8 +11131,8 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
             *retry_out = true;
         return 0;
     }
-    if (xid_code == 13u && deferred) {
-        /* Deferred recovery runs on system_unbound_wq; omit current->pid/comm so the
+    if (deferred) {
+        /* Deferred PGRAPH recovery runs on system_unbound_wq; omit current->pid/comm so the
          * worker thread is never misattributed as the faulting userspace client. */
         pr_err("NVRM: Xid (PCI:%s): %u, Channel %08x, TSG %u, ExDetail 0x%llx warp_esr=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
                bdf, xid_code, chid, tsg_id, (unsigned long long)fault_info, warp_esr,
@@ -11139,6 +11154,43 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code)
 {
     return nv_rs_rmapi_handle_rc_fault_ex(gpu_id, false, 0, inst_ptr, fault_va, xid_code, 0, NULL);
+}
+
+void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d)
+{
+    u32 dom = (gpu_id >> 16) & 0xffffu;
+    u32 bus = (gpu_id >> 8) & 0xffu;
+    u32 dev = gpu_id & 0xffu;
+
+    switch (kind) {
+    case 1u:
+        pr_err_ratelimited(
+            "nvidia_rs: GV100 IRQ storm quarantine (PCI:%04x:%02x:%02x.0): stuck_mask=0x%x active_mask=0x%x err=0x%x pmc0=0x%x\n",
+            dom, bus, dev, a, b, c, d);
+        break;
+    case 2u:
+        pr_err_ratelimited(
+            "NVRM: Xid (PCI:%04x:%02x:%02x.0): 32, PBDMA error pbdma_mask=0x%x intr0=0x%x intr1=0x%x pfifo=0x%x\n",
+            dom, bus, dev, a, b, c, d);
+        break;
+    case 3u:
+        pr_err_ratelimited(
+            "nvidia_rs: GV100 PFIFO error (PCI:%04x:%02x:%02x.0): fifo=0x%x sched=0x%x bind=0x%x chsw_lb=0x%x\n",
+            dom, bus, dev, a, b, c, d);
+        break;
+    case 4u:
+        pr_warn_ratelimited(
+            "nvidia_rs: GV100 PGRAPH event (PCI:%04x:%02x:%02x.0): gr_intr=0x%x ex=0x%x detail=0x%x sm_global_esr=0x%x\n",
+            dom, bus, dev, a, b, c, d);
+        break;
+    case 5u:
+        pr_err_ratelimited(
+            "nvidia_rs: GV100 replayable fault service error (PCI:%04x:%02x:%02x.0): status=0x%x get=0x%x put=0x%x max_entries=%u\n",
+            dom, bus, dev, a, b, c, d);
+        break;
+    default:
+        break;
+    }
 }
 
 #ifndef NV_RS_PCI_TEST_EDU
