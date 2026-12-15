@@ -41,7 +41,20 @@ AC=$(ls -d $PS/A* 2>/dev/null | head -1); BAT=$(ls -d $PS/BAT* 2>/dev/null | hea
 mkdir -p reports/ac-unplug-stock || exit 1
 OUT=$(mktemp -d "reports/ac-unplug-stock/$(date +%Y%m%d-%H%M%S).XXXXXX") || { echo "cannot create output dir"; exit 1; }
 # -k: escalate to KILL, a TERM-ignoring nvidia-smi must not stall the failure handlers
-B() { timeout -k 2 10 "$@"; }
+# bounded wait too: a child stuck in D state survives KILL and timeout would wait for it forever
+B() {
+  local o p n=0 rc
+  o=$(mktemp) || return 1
+  timeout -k 2 10 "$@" > "$o" 2>&1 &
+  p=$!
+  while kill -0 "$p" 2>/dev/null; do
+    if [ "$n" -ge 150 ]; then echo "$1 did not exit within 15 s (unkillable?)" >&2; rm -f "$o"; return 124; fi
+    sleep 0.1; n=$((n + 1))
+  done
+  wait "$p"; rc=$?
+  cat "$o"; rm -f "$o"
+  return "$rc"
+}
 GPU_IDX=${CUDA_VISIBLE_DEVICES:-0}
 GPU_IDX=${GPU_IDX%%,*}
 case $GPU_IDX in ''|*[!0-9]*) echo "CUDA_VISIBLE_DEVICES must start with a numeric index"; exit 2;; esac
