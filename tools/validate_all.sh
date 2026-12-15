@@ -78,6 +78,8 @@ step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvi
 step gsp_radix3_adapter python3 tests/offline/test_gsp_radix3_adapter.py
 step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/ga10x_gsp.rs
 step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts
+skip77_step ac_unplug_helpers bash tests/vm/test_ac_unplug_log_helpers.sh # exit 77 = parts skipped (no user systemd 254, noexec tmp); a syntax error (2) is a FAIL
+step gpu_load_gate python3 tests/vm/test_gpu_load_gate.py
 step test_selected_device_aliases python3 tests/offline/test_dev_loop_and_fw_extractor.py TestSelectedDeviceAliases
 step test_ioctl_capture python3 tests/offline/test_ioctl_capture.py
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
@@ -119,8 +121,9 @@ else
     step guest_iommu python3 tools/vm/run_guest.py --iommu
 fi
 step result_gate python3 tests/vm/test_result_gate.py
-skip77_step ac_unplug_helpers bash tests/vm/test_ac_unplug_log_helpers.sh # exit 77 = parts skipped (no user systemd 254, noexec tmp); a syntax error (2) is a FAIL
-step gpu_load_gate python3 tests/vm/test_gpu_load_gate.py
+step run_guest_report python3 tests/vm/test_run_guest_report.py
+step git_isolation python3 tests/offline/test_git_isolation.py
+step guest_poweroff_marker python3 tests/offline/test_guest_poweroff_marker.py
 # A fresh tree needs the compat32 probe before the live control test can run.
 if [ "$SKIP_LIVE" = "1" ]; then
     skip_step live "--offline / NV_RS_SKIP_LIVE=1"
