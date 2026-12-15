@@ -775,6 +775,31 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
                 vfio.stage_stock_kmods(src, p / "dst")
             self.assertFalse((p / "dst").exists())
 
+    def test_log_digest_binds_exact_log_bytes(self) -> None:
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "s.log"
+            d = hashlib.sha256()
+            vfio.run_qemu_streaming([sys.executable, "-c", "print('a'); print('b')"], log, 5.0, digest=d)
+            self.assertEqual(d.hexdigest(), hashlib.sha256(log.read_bytes()).hexdigest())
+
+    def test_lock_exclusive_refuses_second_holder(self) -> None:
+        name = f"test-{os.getpid()}"
+        fd = vfio.lock_exclusive(name)
+        try:
+            with self.assertRaises(SystemExit):
+                vfio.lock_exclusive(name)
+        finally:
+            os.close(fd)
+        os.close(vfio.lock_exclusive(name))  # free again once released
+        (Path(tempfile.gettempdir()) / f"nv-rs-vfio-{name}.lock").unlink(missing_ok=True)
+
+    def test_report_records_log_digest_and_config(self) -> None:
+        import inspect
+        src = inspect.getsource(vfio.main)
+        for key in ('"log_sha256"', '"config"', "lock_exclusive("):
+            self.assertIn(key, src)
+
     def test_streaming_log_refuses_swapped_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)

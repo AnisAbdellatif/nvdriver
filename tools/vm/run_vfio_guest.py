@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 import gzip
 import atexit
+import fcntl
+import hashlib
 import json
 import lzma
 import os
@@ -719,6 +721,22 @@ def open_output(path: Path) -> int:
     return fd
 
 
+def lock_exclusive(name: str) -> int:
+    """Hold an exclusive non-blocking flock named `name` for the life of the process; exit if taken.
+
+    Serialises invocations that would prepare the same devices or result paths. The lock file
+    is opened O_NOFOLLOW and is never read or written, so a planted link cannot redirect anything.
+    """
+    path = Path(tempfile.gettempdir()) / f"nv-rs-vfio-{name}.lock"
+    fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise SystemExit(f"another run holds {path}; wait for it to finish")
+    return fd
+
+
 def parse_suite_summaries(text: str) -> List[Dict[str, Any]]:
     """Every `{...}` line of `text` that parses as a JSON object with a `passed` key, in order."""
     found: List[Dict[str, Any]] = []
@@ -1334,15 +1352,20 @@ def run_qemu_streaming(
     cmd: Sequence[str],
     log_out: Path,
     timeout: float,
+    digest: Any = None,
 ) -> Tuple[str, Optional[int], bool]:
     """Run QEMU and stream stdout+stderr directly to `log_out` with fsync so guest dmesg
-    survives a mid-VM host panic or power loss."""
+    survives a mid-VM host panic or power loss. `digest` (a hashlib object) receives exactly the
+    bytes written to the log, so a report can bind the log content it was derived from."""
     log_out.parent.mkdir(parents=True, exist_ok=True)
     chunks: List[bytes] = []
     timed_out = False
     deadline = time.monotonic() + timeout
     with os.fdopen(open_output(log_out), "wb", buffering=0) as log_f:
-        log_f.write(f"# {OUTPUT_MARKER}\n".encode())
+        head = f"# {OUTPUT_MARKER}\n".encode()
+        log_f.write(head)
+        if digest is not None:
+            digest.update(head)
         proc = subprocess.Popen(
             list(cmd),
             stdout=subprocess.PIPE,
@@ -1352,6 +1375,8 @@ def run_qemu_streaming(
         fd = proc.stdout.fileno()
 
         def _write_all(buf: bytes) -> None:
+            if digest is not None:
+                digest.update(buf)
             view = memoryview(buf)
             while view:
                 written = log_f.write(view)
@@ -1767,6 +1792,7 @@ def main() -> int:
         return 1
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
+    lock_fds = [lock_exclusive(b.replace(":", "_").replace(".", "_")) for b in sorted(bdfs)]  # held until exit
     # Private per-run workspace (0700, outside the 9p-exported checkout): the initramfs, the
     # staged stock modules and the PR3 table live here only for this run, so nothing is
     # shared with a concurrent run or readable by a later guest, and no path in it can be
@@ -1861,7 +1887,8 @@ def main() -> int:
     # before the first unbind, so a refusal never leaves a GPU detached from its host driver.
     ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
     t0 = time.monotonic()
-    out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout))
+    log_digest = hashlib.sha256()
+    out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout), digest=log_digest)
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
     run_rc = None
     for line in out.splitlines():
@@ -1894,6 +1921,16 @@ def main() -> int:
         "clean_unload": clean_unload,
         "suite_result": suite_json,
         "log": str(log_out),
+        "log_sha256": log_digest.hexdigest(),
+        # What this arm ran, so an offline comparison can refuse arms that did not run the same thing.
+        "config": {
+            "cmd": args.cmd,
+            "modparams": args.modparams,
+            "acpi_pr3": bool(args.acpi_pr3),
+            "with_companions": bool(args.with_companions),
+            "rombar_off": bool(args.rombar_off),
+            "romfile": args.romfile,
+        },
     }
     with os.fdopen(report_fd, "w") as report_f:
         report_f.write(json.dumps(report, indent=2) + "\n")
