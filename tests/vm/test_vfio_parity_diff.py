@@ -753,6 +753,10 @@ class VfioParityDiffTests(unittest.TestCase):
                  rvg.Interrupted, ""),
                 ("final state with a live child: the field decides", {"state": "errored", "phase": "hardware", "live_children": qemu99},
                  False, 1, rvg.QemuStillRunning, "qemu PID 99"),
+                ("a stuck host step is a live child: errored with its PID, never relabelled interrupted",
+                 {"state": "errored", "phase": "hardware", "live_children": [{"role": "host_step", "pid": 55, "holds_lock": True}],
+                  "error": "host step stuck in the kernel, PIDs [55] (echo x > unbind)"},
+                 False, 1, rvg.QemuStillRunning, "host_step PID 55"),
                 ("text says QEMU is alive but no field does: not decided by text",
                  {"state": "errored", "phase": "hardware", "live_children": [], "error": "QEMU may still be running, PID 99"},
                  False, 1, RuntimeError, "PID 99"),
@@ -785,7 +789,7 @@ class VfioParityDiffTests(unittest.TestCase):
                     if not stuck and not isinstance(cm.exception, rvg.Interrupted):
                         self.assertIn("boom", str(cm.exception))  # the runner's stderr is carried over
                     if exc_type is rvg.QemuStillRunning and not stuck:
-                        self.assertEqual(cm.exception.pid, 99 if "99" in needle else 7)
+                        self.assertEqual(cm.exception.pid, 99 if "99" in needle else 55 if "55" in needle else 7)
                     self.assertTrue(ph["guest"])
                     self.assertIn(needle, str(cm.exception))
             # a signal already recorded before the runner exists: no runner is started at all
@@ -852,6 +856,17 @@ class VfioParityDiffTests(unittest.TestCase):
             res = _compare(ok, bad, ok, bad)
             self.assertFalse(res["passed"])
             self.assertTrue(any(d["field"].startswith("smi.gpu_id.") for d in res["strict_diffs"]))
+
+    def test_compare_only_refuses_a_report_that_is_not_an_object(self) -> None:
+        for junk in ("[]", "null", "7", '"x"', "[{}]"):
+            for side in ("stock", "rust"):
+                with tempfile.TemporaryDirectory() as td:
+                    p = Path(td)
+                    (s, _sl), (r, _rl) = self._pair(p)
+                    (s if side == "stock" else r).joinpath("report.json").write_text(junk)
+                    msg = self._cli(self._co(s, r, "--out-dir", str(p / "o")))
+                    self.assertNotIn("Traceback", msg)
+                    self.assertTrue(msg, (junk, side))  # argparse refusal (exit 2), not an AttributeError
 
     def test_a_verdict_must_be_final_boolean_and_agree_with_its_state(self) -> None:
         import hashlib
