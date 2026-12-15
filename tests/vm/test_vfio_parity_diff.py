@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import subprocess
 import tempfile
@@ -249,7 +250,13 @@ class VfioParityDiffTests(unittest.TestCase):
         for wl in ("true;", "true # note"):
             cmd = vdiff.build_guest_probe_command(wl)
             self.assertIn(f"\n{wl}\nWL_RC=$?\n", cmd)
-            r = subprocess.run(["sh", "-c", cmd.replace("nvidia-smi -q -x", "true")], capture_output=True, text=True, check=False)
+            with tempfile.TemporaryDirectory() as td:
+                # Stub dmesg so the guest snippet never changes the host console log level.
+                stub = Path(td) / "dmesg"
+                stub.write_text("#!/bin/sh\nexit 0\n")
+                stub.chmod(0o755)
+                env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}"}
+                r = subprocess.run(["sh", "-c", cmd.replace("nvidia-smi -q -x", "true")], capture_output=True, text=True, check=False, env=env)
             self.assertIn(vdiff.HWMON_END, r.stdout)
 
     def test_compare_only_refuses_different_gpu_reports(self) -> None:
@@ -266,7 +273,19 @@ class VfioParityDiffTests(unittest.TestCase):
 
     def test_failed_check_is_sticky(self) -> None:
         log = "PASS x\nFAIL x\nPASS x\n"
-        self.assertEqual(vdiff.parse_workload_summary(log)["checks"]["x"]["status"], "FAIL")
+        sts = sorted(c["status"] for c in vdiff.parse_workload_summary(log)["checks"].values())
+        self.assertEqual(sts, ["FAIL", "PASS", "PASS"])
+
+    def test_repeated_check_instances_are_compared_independently(self) -> None:
+        stock = vdiff.parse_workload_summary("PASS c gpu0\nPASS c gpu1\n")["checks"]
+        rust = vdiff.parse_workload_summary("SKIP c gpu0\nPASS c gpu1\n")["checks"]
+        self.assertEqual((stock["c"]["status"], rust["c"]["status"]), ("PASS", "SKIP"))
+        self.assertEqual(set(stock), {"c", "c#2"})
+
+    def test_default_workload_refuses_several_bdfs(self) -> None:
+        with mock.patch.object(vdiff, "run_vfio_arm") as arm, self.assertRaises(SystemExit):
+            vdiff.main(["--bdf", "0000:01:00.0", "--bdf", "0000:02:00.0"])
+        arm.assert_not_called()
 
     def test_run_vfio_arm_ignores_stale_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:

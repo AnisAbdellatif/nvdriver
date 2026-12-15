@@ -148,10 +148,15 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
                 pass
         m = PARITY_LINE_RE.match(s)
         if m:
-            prev = checks.get(m.group(2))
-            if prev and prev["status"] == "FAIL":
-                continue  # a FAIL is sticky: a later same-name PASS must not hide it
-            checks[m.group(2)] = {"status": m.group(1), "detail": (m.group(3) or "").strip()}
+            # Every occurrence is its own instance (per-GPU repeats of one check name must not
+            # overwrite each other): name, name#2, name#3 ... in log order.
+            name = m.group(2)
+            key = name
+            n = 1
+            while key in checks:
+                n += 1
+                key = f"{name}#{n}"
+            checks[key] = {"status": m.group(1), "detail": (m.group(3) or "").strip()}
     gsp_match = GSP_UP_RE.search(log_text)
     gsp_init_ms = int(gsp_match.group(1), 16) if gsp_match else None
     return {
@@ -518,6 +523,8 @@ def main(argv: list[str] | None = None) -> int:
         tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
         out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        if not args.cmd and len(bdfs) > 1:
+            ap.error("the default workload exercises only the first GPU; pass --cmd for several --bdf")
         workload_cmd = args.cmd or resolve_default_workload_cmd()
         probe_cmd = build_guest_probe_command(workload_cmd)
         s_rep_path = ROOT / f"reports/vfio-parity-run-{tag}-stock.json"
