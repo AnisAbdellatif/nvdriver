@@ -3447,23 +3447,9 @@ static void nv_rs_crtc_clear_inflight_locked(struct nv_rs_drm_crtc *nv_crtc)
  * reservation means nothing is submitted), so pinning a fb after a timed-out
  * update can never fail and never has to leak a reference. */
 #define NV_RS_INFLIGHT_RESERVE 2
-
-static int nv_rs_inflight_reserve(struct nv_rs_inflight_fb *spare[NV_RS_INFLIGHT_RESERVE])
-{
-	unsigned int i;
-
-	for (i = 0; i < NV_RS_INFLIGHT_RESERVE; i++) {
-		spare[i] = kzalloc(sizeof(*spare[i]), GFP_KERNEL);
-		if (!spare[i])
-			break;
-	}
-	if (i == NV_RS_INFLIGHT_RESERVE)
-		return 0;
-	while (i--)
-		kfree(spare[i]);
-	memset(spare, 0, NV_RS_INFLIGHT_RESERVE * sizeof(*spare));
-	return -ENOMEM;
-}
+/* A display that never confirms an update must not pin every fb userspace creates. Past
+ * this many, a new fb is submitted only after a confirmed disable released the old pins. */
+#define NV_RS_INFLIGHT_MAX 16
 
 static void nv_rs_inflight_unreserve(struct nv_rs_inflight_fb *spare[NV_RS_INFLIGHT_RESERVE])
 {
@@ -3519,6 +3505,47 @@ static void nv_rs_crtc_swap_active_fbs_locked(struct nv_rs_drm_crtc *nv_crtc,
 	nv_crtc->active_cursor_fb = new_cursor;
 }
 
+static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
+					 struct drm_framebuffer *primary,
+					 struct drm_framebuffer *cursor,
+					 struct nv_rs_inflight_fb *spare[NV_RS_INFLIGHT_RESERVE])
+{
+	struct nv_rs_inflight_fb *n;
+	bool new_primary = primary != NULL, new_cursor = cursor != NULL;
+	unsigned int i, held = 0;
+
+	list_for_each_entry(n, &nv_crtc->inflight_fbs, link) {
+		held++;
+		if (n->fb == primary)
+			new_primary = false;
+		if (n->fb == cursor)
+			new_cursor = false;
+	}
+	if (held >= NV_RS_INFLIGHT_MAX && (new_primary || new_cursor)) {
+		struct nv_rs_kms_head_commit off;
+
+		/* The next commit finds the head off and lights it again with a full modeset. */
+		memset(&off, 0, sizeof(off));
+		off.head = nv_crtc->head;
+		if (nv_kms.commit_head(to_nv_drm_dev(nv_crtc->base.dev)->kms_dev, &off) != 0)
+			return -EBUSY;
+		nv_rs_crtc_clear_inflight_locked(nv_crtc);
+		nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);
+	}
+
+	for (i = 0; i < NV_RS_INFLIGHT_RESERVE; i++) {
+		spare[i] = kzalloc(sizeof(*spare[i]), GFP_KERNEL);
+		if (!spare[i])
+			break;
+	}
+	if (i == NV_RS_INFLIGHT_RESERVE)
+		return 0;
+	while (i--)
+		kfree(spare[i]);
+	memset(spare, 0, NV_RS_INFLIGHT_RESERVE * sizeof(*spare));
+	return -ENOMEM;
+}
+
 static void nv_rs_crtc_clear_pending_locked(struct nv_rs_drm_crtc *nv_crtc,
 					    bool cancel_event)
 {
@@ -3568,7 +3595,8 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 		mutex_unlock(&nv_crtc->pending_lock);
 		return;
 	}
-	rc = nv_rs_inflight_reserve(spare);
+	rc = nv_rs_inflight_reserve_locked(nv_crtc, nv_crtc->pending_primary_fb,
+					   nv_crtc->pending_cursor_fb, spare);
 	reserved = rc == 0;
 	if (reserved)
 		rc = nv_kms.commit_head(nv_dev->kms_dev, &nv_crtc->pending_commit);
@@ -3754,7 +3782,11 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			bool reserved;
 			int rc, tries;
 
-			rc = nv_rs_inflight_reserve(spare);
+			mutex_lock(&nv_crtc->pending_lock);
+			rc = nv_rs_inflight_reserve_locked(nv_crtc, ps ? ps->fb : NULL,
+							   (cs && cs->visible) ? cs->fb : NULL,
+							   spare);
+			mutex_unlock(&nv_crtc->pending_lock);
 			reserved = rc == 0;
 			for (tries = 0; reserved && tries < 3; tries++) {
 				rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
@@ -4431,7 +4463,7 @@ static bool nv_rs_drm_quiesce_crtcs(struct nv_rs_drm_device *nv_dev)
 			need_force_quiesce = true;
 		}
 	}
-	if (need_force_quiesce && nv_dev->kms_dev && nv_kms.quiesce_scanout) {
+	if (need_force_quiesce && nv_dev->kms_dev) {
 		int tries;
 
 		for (tries = 0; tries < 20; tries++) {
@@ -4732,6 +4764,9 @@ static int __init nv_rs_drm_init(void)
 	ret = nv_rs_kms_get_ops(&nv_kms, sizeof(nv_kms));
 	if (ret)
 		return ret;
+	/* Without MODVERSIONS an older nvidia_rs_modeset can fill a shorter table. */
+	if (!nv_kms.quiesce_scanout)
+		return -EINVAL;
 
 	nv_rs_fence_wq = alloc_workqueue("nv_rs_drm_fence", WQ_UNBOUND, 0);
 	if (!nv_rs_fence_wq)

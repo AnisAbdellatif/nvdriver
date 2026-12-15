@@ -6159,6 +6159,23 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		kms_hw_push_dsc_core(dev, hbase, &hs->pending_dsc_plan);
 		kms_hw_push_cursor_core(dev, hbase, commit);
 
+		/* This head owns the display and its SOR once the UPDATE is submitted, confirmed or
+		 * not: a claim left on another head would make its next detach clear our SOR. */
+		{
+			u32 oh_idx;
+
+			for (oh_idx = 0; oh_idx < NV_RS_KMS_MAX_HEADS; oh_idx++) {
+				struct nv_rs_kms_head_state *oh = &dev->heads[oh_idx];
+
+				if (oh_idx != head) {
+					oh->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
+					if (!oh->hw_active && oh->hw_dpy_id == commit->dpy_id) {
+						oh->hw_disable_cleanup_pending = false;
+						oh->hw_dpy_id = 0;
+					}
+				}
+			}
+		}
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
@@ -6188,21 +6205,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_dpy_id = commit->dpy_id;
 		hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
 		dev->dsc_pending_power_off_mask &= ~commit->dpy_id;
-		{
-			u32 oh_idx;
-
-			for (oh_idx = 0; oh_idx < NV_RS_KMS_MAX_HEADS; oh_idx++) {
-				struct nv_rs_kms_head_state *oh = &dev->heads[oh_idx];
-
-				if (oh_idx != head) {
-					oh->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
-					if (!oh->hw_active && oh->hw_dpy_id == commit->dpy_id) {
-						oh->hw_disable_cleanup_pending = false;
-						oh->hw_dpy_id = 0;
-					}
-				}
-			}
-		}
 		hs->hw_sor = sor;
 		hs->hw_sor_proto = sor_proto;
 		hs->hw_dsc_enabled = (hs->pending_dsc_plan.dsc_enabled != 0U);

@@ -3705,6 +3705,8 @@ struct nv_rs_kms_head_commit {{
 
 static bool mock_make_room_ok = true;
 static bool mock_idle_ok = true;
+static int mock_idle_fail_at = 0; /* 1-based wait that times out, 0 = none */
+static u32 sor_off_writes = 0;
 static bool mock_link_train_ok = true;
 static bool mock_link_train_dsc = false;
 static bool mock_teardown_ok = true;
@@ -3737,10 +3739,17 @@ static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *
     (void)c; (void)pb; (void)put; (void)n; return mock_make_room_ok;
 }}
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{
-    (void)pb; (void)m; (void)d; *put += 8U;
+    (void)pb; *put += 8U;
+    if (m == 0x0300U + 1U * 0x20U && d == 0U)
+        sor_off_writes++;
 }}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{ (void)c; (void)put; detach_kickoff_calls++; }}
-static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; return mock_idle_ok; }}
+static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
+    (void)c; (void)put;
+    if (mock_idle_fail_at > 0 && --mock_idle_fail_at == 0)
+        return false;
+    return mock_idle_ok;
+}}
 static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *d) {{ (void)d; return true; }}
 static bool kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 head) {{ (void)d; (void)dpy; (void)head; return true; }}
 static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb) {{ (void)d; (void)dpy; return fb; }}
@@ -4088,6 +4097,24 @@ int main(void) {{
     assert(kms_hw_commit_head(&dev, &c) == 0);
     assert(pwr_off_log_n == 0U && dev.dsc_pending_power_off_mask == 0U);
     dev.dsc_disconnected_mask = 0U;
+
+    /* 10. Head 1 takes 0x2000 and SOR 1 from Head 0 but its Core UPDATE times out: the SOR is
+     * Head 1's, so disabling Head 0 must not clear it and disabling Head 1 must. */
+    memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+    memset(&dev.heads[1], 0, sizeof(dev.heads[1]));
+    dev.heads[0].hw_detach_pending = true;
+    dev.heads[0].hw_dpy_id = 0x2000U;
+    dev.heads[0].hw_sor = 1U;
+    c.head = 1U; c.enable = 1U; c.dpy_id = 0x2000U; c.sor_index = 1U;
+    mock_idle_fail_at = 2; /* Head 0's detach is confirmed, Head 1's UPDATE is not */
+    assert(kms_hw_commit_head(&dev, &c) == -EBUSY && mock_idle_fail_at == 0);
+    assert(dev.heads[1].hw_detach_pending && dev.heads[1].hw_dpy_id == 0x2000U && dev.heads[1].hw_sor == 1U);
+    assert(dev.heads[0].hw_dpy_id == 0U);
+    sor_off_writes = 0U;
+    c.head = 0U; c.enable = 0U;
+    assert(kms_hw_commit_head(&dev, &c) == 0 && sor_off_writes == 0U);
+    c.head = 1U;
+    assert(kms_hw_commit_head(&dev, &c) == 0 && sor_off_writes == 1U);
     return 0;
 }}
 """
