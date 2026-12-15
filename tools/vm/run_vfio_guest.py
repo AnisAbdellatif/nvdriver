@@ -13,7 +13,9 @@ Run `--self-check` for the offline unit test suite (touches no GPU or sysfs).
 
 Trust model: the checkout and its owner are trusted, as for any `sudo python3` run from a checkout.
 The guest and other local users are not: the checkout is exported read-only, every run writes only
-into its own fresh 0700 directory, and the guest loads only modules this tool staged and hashed.
+into its own fresh 0700 directory, and the generated init loads only the module copies this tool staged and hashed
+(a guest script may still name the live kernel-open/nvidia_rs.ko, which is digested before and after the run; the
+stock arm's drm.ko is read from the host /usr export and the helper modules are not hashed).
 Anything only a hostile owner of the checkout can do is out of scope.
 """
 from __future__ import annotations
@@ -230,8 +232,8 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
     raise ValueError("no stock nvidia.ko the guest can load (--stock-kmods-dir, dkms, target/stock-580-kmods)")
 
 def stage_rust_module(dst_dir: Path, src_dir: Optional[Path] = None) -> Dict[str, str]:
-    """Copy kernel-open/nvidia_rs.ko (opened O_NOFOLLOW, regular file) into `dst_dir`; the guest loads only
-    that copy. A missing module is refused here, before the lock and any unbind. Returns {path, sha256}."""
+    """Copy kernel-open/nvidia_rs.ko (opened O_NOFOLLOW, regular file) into `dst_dir`; the generated init
+    loads only that copy (a guest script may name the live file: it is digested in `ignored_inputs`). A missing module is refused here, before the lock and any unbind. Returns {path, sha256}."""
     src_dir = src_dir or ROOT / "kernel-open"
     try:
         dfd = os.open(src_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -876,9 +878,11 @@ def lock_pci(bdf: str, sys_root: Path = Path("/sys")) -> int:
 #   started      runner     -- published (valid JSON, passed=false) before the first unbind; a run is
 #                              or was in progress; never a result. Every report carries `phase` ("prepare":
 #                              nothing has touched the lock, an unbind or QEMU yet; "hardware": it may have)
-#                              and `live_children` ([{role: qemu|host_step, pid, holds_lock}], republished
-#                              right after QEMU is spawned). A `started` report that is still last with phase
-#                              "hardware" means the runner died and something may still be running; readers
+#                              and `live_children` ([{role: qemu|host_step, pid, holds_lock}]; NOT republished
+#                              when QEMU is spawned: the PID is in `qemu_pidfile`, and a stuck host step is
+#                              published when the run ends). A `started` report that is still last with phase
+#                              "hardware" means the runner died and something may still be running, even with
+#                              an empty `live_children`; readers
 #                              decide from state/phase/live_children and the exit status, never from `error`
 #   refused      runner     -- failed before the guest was started (bind/launch); `error` says why; no result
 #   errored      runner     -- an exception after the guest started, or a child (QEMU, or a host step stuck
@@ -910,8 +914,10 @@ def lock_all(bdfs: Iterable[str], sys_root: Path = Path("/sys")) -> List[int]:
     return fds
 
 FINAL_STATES = ("passed", "failed")
-# Worst case for the runner to stop QEMU (TERM wait + KILL wait) plus slack to publish and clean up.
-# A parent that forwards a signal waits this long for the runner; it never KILLs it (the runner owns QEMU and the lock).
+# Worst case for the runner to stop QEMU once the guest runs (TERM wait + KILL wait) plus slack to publish and clean
+# up. NOT a bound for the whole run: a signal is not read during the bind steps of one device (up to four host steps
+# of 60 s each) or during the post-exit digests (four git calls of up to 120 s each, plus unbounded hashing), and the
+# PCI locks are held meanwhile. A parent must not KILL the runner (it owns QEMU and the lock) on this timer alone.
 QEMU_TERM_WAIT_S = 5.0
 QEMU_KILL_WAIT_S = 5.0
 RUNNER_STOP_MAX_S = QEMU_TERM_WAIT_S + QEMU_KILL_WAIT_S + 10.0
@@ -1077,7 +1083,9 @@ def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -
     for name in sorted(names):
         p = root / name
         d.update(os.fsencode(name) + b"\0")
-        if p.is_symlink():
+        if not os.path.lexists(p):  # a tracked file deleted from the checkout is a defined state, not an unknown
+            d.update(b"absent")
+        elif p.is_symlink():
             d.update(b"L" + os.fsencode(os.readlink(p)))
             real = os.path.realpath(p)
             if os.path.isdir(real):
@@ -1142,11 +1150,14 @@ def tree_identity(repo: Optional[Path] = None) -> Any:
         diff = hashlib.sha256(git("diff", "--binary", "--no-ext-diff", "HEAD")).hexdigest()
         tracked = names("ls-files", "-z")
         untracked = names("ls-files", "-z", "--others", "--exclude-standard")
-        if any(not (repo / n).is_symlink() and file_sha256(str(repo / n)) is None for n in untracked):
+        bad = next((n for n in untracked if not (repo / n).is_symlink() and file_sha256(str(repo / n)) is None), None)
+        if bad is not None:  # e.g. an untracked nested repository (a directory): refused, and the path is named
+            print(f"tree identity unknown: untracked {repo / bad} is not a readable regular file", file=sys.stderr)
             return "unknown"
         return {"head": head, "diff_sha256": diff, "tracked_sha256": _hash_files(repo, tracked),
                 "untracked_sha256": _hash_files(repo, untracked)}
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"tree identity unknown: {exc}", file=sys.stderr)
         return "unknown"
 
 USERSPACE_DIR = "target/stock-580.178.04/userspace"
@@ -1165,13 +1176,18 @@ def dir_digest(rel: str, repo: Optional[Path] = None) -> str:
     except ValueError:
         return None
 
+LIVE_RUST_MODULE = "kernel-open/nvidia_rs.ko"  # git-ignored; a guest script (gb202_reload.sh) may insmod it from /repo
+
 def ignored_inputs(repo: Optional[Path] = None) -> Dict[str, Optional[str]]:
-    return {rel: dir_digest(rel, repo) for rel in IGNORED_INPUT_DIRS}
+    r = repo or ROOT
+    mod = r / LIVE_RUST_MODULE
+    return {**{rel: dir_digest(rel, repo) for rel in IGNORED_INPUT_DIRS},
+            LIVE_RUST_MODULE: file_sha256(str(mod)) if os.path.lexists(mod) else "absent"}
 
 # Accepted limits (named in the report as `provenance_note`): an edit made and reverted between the two digests
 # is not seen; other git-ignored files a custom --cmd uses are not fingerprinted, so a pass is not proof that
 # two runs executed identical workloads unless the command only uses the digested directories.
-PROVENANCE_NOTE = ("tree, the two ignored workload directories, the host nvidia userspace and the host GPU firmware "
+PROVENANCE_NOTE = ("tree, the two ignored workload directories, the live kernel-open/nvidia_rs.ko, the host nvidia userspace and the host GPU firmware "
                    "are digested before the guest starts and after it exits; a change reverted in between is not seen, "
                    "and other git-ignored files and other host /usr files (python, libc, /usr/local/cuda) used by a "
                    "custom --cmd are not fingerprinted")
@@ -1200,7 +1216,10 @@ def host_userspace_digests(globs: Sequence[str] = HOST_USERSPACE_GLOBS) -> Dict[
     out: Dict[str, Optional[str]] = {}
     seen: Dict[str, Optional[str]] = {}
     for g in globs:
-        for path in sorted(glob.glob(g)):
+        matches = sorted(glob.glob(g))
+        if not matches:
+            out[g] = "absent"  # the report says nothing matched: a host with its libraries elsewhere is not digested
+        for path in matches:
             real = os.path.realpath(path)
             if real not in seen:
                 seen[real] = file_sha256(real)
@@ -2551,14 +2570,18 @@ def main() -> int:
         _finish_prepare("interrupted", f"signal {exc.signum}")
         print(f"interrupted by signal {exc.signum} before the run started", file=sys.stderr)
         return 128 + exc.signum
-    except SystemExit as exc:
+    except (SystemExit, Exception) as exc:
+        if isinstance(exc, QemuStillRunning):  # HostStepStuck in the initramfs build: PIDs, not text, say what lives
+            _finish_prepare("errored", str(exc), exc.children)
+            raise
+        if flag.signum and _PREPARE:  # a signal beats an exception (a host tool may have died of the same Ctrl-C)
+            _finish_prepare("interrupted", f"signal {flag.signum}")
+            print(f"interrupted by signal {flag.signum} before the run started", file=sys.stderr)
+            return 128 + flag.signum
+        if not isinstance(exc, SystemExit):
+            _finish_prepare("refused", f"{type(exc).__name__}: {exc}")
+            raise
         _finish_prepare("refused", _REFUSAL or (str(exc.code) if exc.code not in (None, 0) else "exited"))
-        raise
-    except QemuStillRunning as exc:  # HostStepStuck in the initramfs build: PIDs, not text, say what lives
-        _finish_prepare("errored", str(exc), exc.children)
-        raise
-    except Exception as exc:
-        _finish_prepare("refused", f"{type(exc).__name__}: {exc}")
         raise
     finally:
         flag.restore()
@@ -2627,6 +2650,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     args = ap.parse_args()
     if args.timeout <= 0:
         ap.error("--timeout must be a positive number of seconds")
+    for opt in ("cmd", "expect_stock_version", "romfile", "home_mount", "stock_kmods_dir", "out_dir"):
+        if getattr(args, opt, None) == "":  # an unset shell variable must not read as "option not given"
+            ap.error(f"--{opt.replace('_', '-')} must not be empty")
+    if any(not e.partition(":")[0] for e in args.extra_blk):
+        ap.error("--extra-blk must name a source")
     if args.stock_kmods_dir and args.driver != "stock":
         ap.error("--stock-kmods-dir requires --driver stock")
     if args.self_check:
@@ -2832,6 +2860,10 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
 
     def do_run() -> Dict[str, Any]:
         flag.check()
+        # Staging, builds and digests ran since the first taint check; AGENTS.md section 2: no GPU work after an oops.
+        late_taint = int(taint_file.read_text().strip())
+        if late_taint & 128:
+            raise RuntimeError(f"host kernel has oops taint bit set ({late_taint}); nothing was unbound")
         ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, flag=flag,
                               record=phase["bindings"], expect_plans=plans)
         t0 = time.monotonic()
@@ -2844,9 +2876,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         for line in out.splitlines():
             s_ = line.strip()
             if "NV_RS_VFIO_RUN_END rc=" in s_:
-                tail = s_.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()[0]
+                tail = s_.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()  # empty when the stream was cut at "rc="
                 try:
-                    run_rc = int(tail)
+                    run_rc = int(tail[0]) if tail else None
                 except ValueError:
                     pass
         summaries = parse_suite_summaries(out)
