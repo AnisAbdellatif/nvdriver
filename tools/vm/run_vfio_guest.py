@@ -1313,6 +1313,7 @@ def run_lifecycle(
     tool: str = "run_vfio_guest",
     phase: Optional[Dict[str, Any]] = None,
     workspace: Optional[Workspace] = None,
+    phase_name: str = "hardware",
 ) -> Dict[str, Any]:
     """The caller published `started`; this publishes the one final state atomically, chosen by `decide_state`.
 
@@ -1322,7 +1323,7 @@ def run_lifecycle(
     installed by the caller) is None for a run with no signal handling. Raises only when nothing
     was published as started."""
     phase = phase if phase is not None else {}
-    ident = {"run_id": run_id, **base, "phase": "hardware"}
+    ident = {"run_id": run_id, **base, "phase": phase_name}  # a tool that touches no hardware says so
     fields: Dict[str, Any] = {}
     error: Optional[str] = None
     exc_to_raise: Optional[BaseException] = None

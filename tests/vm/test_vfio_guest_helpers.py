@@ -2021,6 +2021,15 @@ class SignalPolicyTests(unittest.TestCase):
             exc = e
         return json.loads((td / "r.json").read_text()), exc, ws
 
+    def test_a_tool_without_hardware_can_name_its_phase_in_the_final_report(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            vfio.publish_json(p / "r.json", {"run_id": "i", "state": "started"})
+            vfio.run_lifecycle(p / "r.json", "i", {}, lambda: {"passed": True}, phase={}, phase_name="compare_only")
+            self.assertEqual(json.loads((p / "r.json").read_text())["phase"], "compare_only")
+            vfio.run_lifecycle(p / "r2.json", "i", {}, lambda: {"passed": True}, phase={})
+            self.assertEqual(json.loads((p / "r2.json").read_text())["phase"], "hardware")
+
     def test_lifecycle_states_for_each_injection_point(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
