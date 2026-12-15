@@ -3213,7 +3213,8 @@ static bool nv_rs_fb_has_scanout_source(const struct nv_rs_drm_device *nv_dev,
 		return false;
 	if (g->kind == NV_RS_GEM_DMABUF)
 		return (by_address || virtual_only) && g->import_sgt && g->import_sgt->nents == 1 &&
-		       g->import_sgt->sgl;
+		       g->import_sgt->sgl &&
+		       (virtual_only || sg_dma_address(g->import_sgt->sgl) != 0);
 	if (!g->kms_mem)
 		return false;
 	if (virtual_only)

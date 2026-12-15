@@ -1056,7 +1056,7 @@ static void list_del(struct list_head *n) { n->prev->next = n->next; n->next->pr
 struct work_struct { int unused; };
 struct delayed_work { struct work_struct work; };
 struct dma_fence { int e; };
-struct drm_pending_vblank_event { struct { struct dma_fence *fence; } base; };
+struct drm_pending_vblank_event { struct { struct dma_fence *fence; } base; int done; };
 struct drm_format_info { u32 format; };
 struct drm_framebuffer { struct { u32 id; } base; int refs; u32 width, height, pitches[1], offsets[1]; u64 modifier;
                          struct drm_format_info *format; };
@@ -1124,9 +1124,10 @@ static void dma_fence_set_error(struct dma_fence *f, int e) { f->e = e; }
 static int vblank_refused, vblank_offs; /* armed events wait for a vblank that never comes */
 static int drm_crtc_vblank_get(struct drm_crtc *c) { (void)c; return vblank_refused; }
 static void drm_crtc_send_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e)
-{ assert(e && c->dev->event_lock == 1); sent++; }
+{ assert(e && c->dev->event_lock == 1); sent++; e->done++; }
+static struct drm_pending_vblank_event *armed_ev[4];
 static void drm_crtc_arm_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e)
-{ assert(e && c->dev->event_lock == 1); armed++; }
+{ assert(e && c->dev->event_lock == 1 && armed < 4); armed_ev[armed++] = e; }
 /* The worker takes both mutexes, so waiting for it under either one deadlocks. */
 #define cancel_delayed_work_sync(w) \
     assert(container_of(w, struct nv_rs_drm_crtc, flip_retry_work)->cursor_lock == 0 && pending_held == 0)
@@ -1218,7 +1219,8 @@ static struct list_head nv_rs_drm_devices;
 static void drm_crtc_vblank_on(struct drm_crtc *c) { (void)c; vblank_refused = 0; }
 /* Takes event_lock itself, and sends what is armed. */
 static void drm_crtc_vblank_off(struct drm_crtc *c)
-{ assert(c->dev->event_lock == 0); vblank_offs++; vblank_refused = -EINVAL; sent += armed; armed = 0; }
+{ assert(c->dev->event_lock == 0); vblank_offs++; vblank_refused = -EINVAL; sent += armed;
+  while (armed) armed_ev[--armed]->done++; }
 %s
 static struct nv_rs_drm_device nd;
 static struct drm_device dev;
@@ -1758,10 +1760,12 @@ int main(int argc, char **argv)
         break;
     }
     case 16: { /* every event completes once: at once for a tearing flip, at vblank when deferred */
+        struct drm_pending_vblank_event off_ev;
         int deferred;
 
         for (deferred = 0; deferred < 2; deferred++) {
             reset(true, deferred ? -EBUSY : 0);
+            ev.done = 0; off_ev = (struct drm_pending_vblank_event){ .done = 0 };
             crtc_state.async_flip = true;
             nv_rs_crtc_atomic_flush(&c.base, &state);
             assert(!crtc_state.event && sent == !deferred && armed == 0);
@@ -1771,12 +1775,13 @@ int main(int argc, char **argv)
             assert(sent == !deferred && armed == deferred && !c.pending_event);
             teardown = true; /* the CRTC goes off with its own event, then a late flush and a teardown */
             c.vblank_on = true; c.base.state = &crtc_state;
-            crtc_state.active = crtc_state.async_flip = false; crtc_state.event = &ev;
+            crtc_state.active = crtc_state.async_flip = false; crtc_state.event = &off_ev;
             nv_rs_crtc_atomic_disable(&c.base, &state);
             assert(!crtc_state.event && sent == 2 && armed == 0 && c.hw_cursor_fb_id == 0);
             nv_rs_crtc_atomic_flush(&c.base, &state);
             nd.num_heads = 1; nd.crtcs = &c;
             assert(nv_rs_drm_quiesce_crtcs(&nd) && sent == 2 && armed == 0 && dev.event_lock == 0);
+            assert(ev.done == 1 && off_ev.done == 1);
             teardown = false;
         }
         break;
