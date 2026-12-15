@@ -119,7 +119,8 @@ class ConnectorEdidTest(unittest.TestCase):
             probe = Path(tmp) / "probe"
             for flags in ([], ["-DNV_RS_HAVE_DRM_EDID_READ_CUSTOM"]):
                 with self.subTest(flags=flags):
-                    subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", *flags,
+                    subprocess.run(["cc", "-std=c11", "-Wall", "-Werror",
+                                    "-DNV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO", *flags,
                                     "-x", "c", "-", "-o", str(probe)],
                                    input=MOCK + source[start:end] + CASES, text=True, check=True)
                     subprocess.run([probe], cwd=tmp, check=True)
