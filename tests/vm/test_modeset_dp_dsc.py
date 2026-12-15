@@ -1,6 +1,7 @@
 """Compiled-C end-to-end tests for DP 1.4a DSC link training, teardown, rollback, Core EVO3/EVO4 pushbuffer emission, and DRM 31-bit clock validation."""
 
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -1898,13 +1899,21 @@ def extract_function(source: str, signature: str) -> str:
     return source[start:source.index("\n}", start) + 2]
 
 
+DETACH_WINDOW_METHODS = ("NV_UDISP_CHANNEL_STRIDE", "NVDISP_WIN_SET_SURF_HI_ISO0", "NVDISP_WIN_SET_SURF_LO_ISO0",
+                         "NVDISP_WIN_SET_CTX_DMA_ISO0", "NVDISP_WIN_UPDATE")
+
+
+def production_define(source, name):
+    return re.search(rf"^#define {name}\s+(\S+)", source, re.M).group(1)
+
+
 def detach_head_window(source):
+    """The production function with the production method offsets, whatever the harness defines."""
     signature = "static bool kms_hw_detach_head_window(struct nv_rs_kms_device *dev, u32 head)\n{"
-    defines = "\n".join(f"#ifndef {n}\n#define {n} {v}\n#endif" for n, v in (
-        ("NV_UDISP_CHANNEL_STRIDE", "0x1000U"), ("NVDISP_WIN_SET_SURF_HI_ISO0", "0x0244U"),
-        ("NVDISP_WIN_SET_SURF_LO_ISO0", "0x0248U"), ("NVDISP_WIN_SET_CTX_DMA_ISO0", "0x0240U"),
-        ("NVDISP_WIN_UPDATE", "0x0200U")))
-    return defines + "\nstatic inline" + extract_function(source, signature)[len("static"):]
+    push = "\n".join(f'#pragma push_macro("{n}")\n#undef {n}\n#define {n} {production_define(source, n)}'
+                     for n in DETACH_WINDOW_METHODS)
+    pop = "\n".join(f'#pragma pop_macro("{n}")' for n in DETACH_WINDOW_METHODS)
+    return f"{push}\nstatic inline{extract_function(source, signature)[len('static'):]}\n{pop}"
 
 
 def detach_head_core(source):
@@ -4879,6 +4888,72 @@ int main(void) {{
                 check=True,
             )
             subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+
+
+
+DETACH_WINDOW_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint32_t u32;
+#define __iomem
+#define NV_RS_KMS_MAX_HEADS 4
+struct nv_rs_modeset_dma_buf { void *cpu_va; };
+struct nv_rs_kms_device {
+    char *disp_bar0;
+    struct { u32 window_channel_class; } caps;
+    bool win_ready[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
+    u32 win_put[NV_RS_KMS_MAX_HEADS];
+};
+static u32 pushed[8][2], n_pushed, kicked;
+static void *kick_ctrl;
+static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {
+    (void)c; (void)pb; (void)put; return n >= 16U;
+}
+static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {
+    (void)pb; pushed[n_pushed][0] = m; pushed[n_pushed++][1] = d; *put += 8U;
+}
+static void nvdisp_pb_kickoff(void *c, u32 put) { kick_ctrl = c; kicked = put; }
+static bool nvdisp_pb_wait_idle(void *c, u32 put) { return c == kick_ctrl && put == kicked; }
+%s
+static void run(u32 cls, const u32 (*want)[2], u32 n) {
+    static char bar0[0x20000];
+    struct nv_rs_kms_device dev = { .disp_bar0 = bar0, .caps = { cls } };
+    dev.win_ready[1] = true;
+    dev.win_pb[1].cpu_va = bar0;
+    n_pushed = 0;
+    assert(kms_hw_detach_head_window(&dev, 1));
+    assert(n_pushed == n && dev.win_put[1] == 8U * n && kicked == 8U * n);
+    assert(kick_ctrl == bar0 + 0x10000U + 1U * NV_UDISP_CHANNEL_STRIDE);
+    for (u32 i = 0; i < n; i++)
+        assert(pushed[i][0] == want[i][0] && pushed[i][1] == want[i][1]);
+}
+int main(void) {
+    const u32 c9[][2] = {{NVDISP_WIN_SET_SURF_HI_ISO0, 0}, {NVDISP_WIN_SET_SURF_LO_ISO0, 0}, {NVDISP_WIN_UPDATE, 1}};
+    const u32 c6[][2] = {{NVDISP_WIN_SET_CTX_DMA_ISO0, 0}, {NVDISP_WIN_UPDATE, 1}};
+    run(0xc97eU, c9, 3);
+    run(0xca7eU, c9, 3);
+    run(0xc67eU, c6, 2);
+    return 0;
+}
+"""
+
+
+class DetachHeadWindowMethods(unittest.TestCase):
+    def test_detach_clears_the_surface_and_updates_at_production_offsets(self):
+        source = MODESET_SOURCE.read_text()
+        # Pin the class-C97E method offsets the harness checks against (clc97e.h).
+        self.assertEqual([production_define(source, n) for n in DETACH_WINDOW_METHODS[1:]],
+                         ["0x0658U", "0x0670U", "0x0240U", "0x0200U"])
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "detach"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                           input=DETACH_WINDOW_HARNESS.replace("%s", "\n".join(
+                               [f"#define {n} {production_define(source, n)}" for n in DETACH_WINDOW_METHODS] +
+                               [detach_head_window(source)])), text=True,
+                           check=True)
+            subprocess.run([str(exe)], check=True)
 
 
 if __name__ == "__main__":

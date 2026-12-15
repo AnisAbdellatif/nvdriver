@@ -1520,9 +1520,9 @@ static int kms_upload_identity_lut(u32 gpu_id, u64 vram_offset)
 /* Allocates the default LUT surface in VRAM, 4 KiB aligned, with stock's size and layout
  * (AllocLutSurfaceEvoInVidmem; this driver's allocator does not pass stock's ISO/IMAGE
  * attributes and has no sysmem fallback), fills it, and binds its ContextDMA to the Core and
- * every Window channel.  From the RM registration on, the VRAM stays owned by the device and is
- * freed with the client (kms_close_device), so no failure arm frees memory an RM object may
- * still describe. */
+ * every Window channel.  From the RM registration attempt on, the VRAM stays owned by the device
+ * and is freed with the client (kms_close_device): a failed or timed-out registration may still
+ * have left firmware describing it, so no arm from there frees memory an RM object may describe. */
 static void kms_alloc_identity_lut(struct nv_rs_kms_device *dev, u32 h_client, u32 head_count)
 {
 	struct nv_rs_modeset_vram_alloc va;
@@ -1535,13 +1535,12 @@ static void kms_alloc_identity_lut(struct nv_rs_kms_device *dev, u32 h_client, u
 		return;
 	if (va.size < NVDISP_LUT_BYTES || kms_upload_identity_lut(dev->gpu_id, va.vram_offset) != 0)
 		goto free_vram;
-	if (nv_rs_modeset_gsp_register_mem(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
-					   NV_KMS_H_LUT_MEM, 0x0040U, va.vram_offset,
-					   va.size, 0, 0) != 0)
-		goto free_vram;
 	dev->identity_lut_vram_token = va.token;
 	dev->identity_lut_vram_offset = va.vram_offset;
-	if (nv_rs_modeset_gsp_alloc_ctxdma(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
+	if (nv_rs_modeset_gsp_register_mem(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
+					   NV_KMS_H_LUT_MEM, 0x0040U, va.vram_offset,
+					   va.size, 0, 0) != 0 ||
+	    nv_rs_modeset_gsp_alloc_ctxdma(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
 					   NV_KMS_H_SUBDEVICE, NV_KMS_H_LUT_CTX,
 					   NV_KMS_H_LUT_MEM, 0, 0, va.size - 1) != 0 ||
 	    nv_rs_modeset_gsp_bind_ctxdma(dev->gpu_id, h_client, NV_KMS_H_CORE_CH,

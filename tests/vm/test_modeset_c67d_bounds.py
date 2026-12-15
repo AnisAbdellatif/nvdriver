@@ -349,10 +349,10 @@ u32 dither(u32 t, u32 a, u32 dp, u32 bpc) { return nvdisp_dither_control(t, a, d
         self.assertIn("nvdisp_dither_control(dither_type, dither_algo,", c)
         alloc = function(self.src, "static void kms_alloc_identity_lut(")
         self.assertIn("nvdisp_core_is_c9_plus(dev)", alloc)
-        # The VRAM token is owned by the device from the RM registration on: no free after it.
+        # The VRAM token is owned by the device before the RM registration is attempted: no free after it.
         reg = alloc.index("dev->identity_lut_vram_token = va.token;")
         self.assertNotIn("nv_rs_modeset_vram_free", alloc[reg:alloc.index("free_vram:")])
-        self.assertLess(alloc.index("nv_rs_modeset_gsp_register_mem("), reg)
+        self.assertLess(reg, alloc.index("nv_rs_modeset_gsp_register_mem("))
 
 
 LIFECYCLE = r"""
@@ -494,7 +494,8 @@ int needs_modeset(bool olut) {
         self.assertEqual(self.lib.word((4 + 1) * 4), 0x1400)
 
     def test_failure_arms_free_vram_only_before_registration(self):
-        # Steps 1-5 fail before RM describes the memory; 6-9 fail after registration.
+        # Steps 1-4 fail before the memory is handed to RM; 5 (registration) to 9 may leave RM
+        # describing it, so the device keeps the token for kms_close_device.
         for fail in range(1, 10):
             with self.subTest(fail_at=fail):
                 self.lib.reset(fail, 0xc67d)
@@ -502,7 +503,7 @@ int needs_modeset(bool olut) {
                 self.assertFalse(self.lib.ready())
                 if fail == 1:
                     self.assertEqual((self.var("freed"), self.lib.token()), (0, 0))
-                elif fail <= 5:
+                elif fail <= 4:
                     self.assertEqual(self.var("freed"), 1)
                     self.assertEqual(self.var("freed_token", ctypes.c_uint64), 0x77)
                     self.assertEqual(self.lib.token(), 0)
