@@ -13,9 +13,10 @@
 #    CUDA selection is forwarded to the load: CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_VISIBLE_DEVICES=<first index>): the load gets RuntimeMaxSec = capture window + 60 s, stopping a unit
 #    takes down all its descendants, and the result is read with `systemctl --user show`. The load's GPU identity is
 #    verified only if it prints "pci_bus_id=<bdf>" (tools/gpu_load.py does); otherwise the report says
-#    "identity not verified". The logger also waits (up to 30 s) for the line "load_ready=1", which gpu_load.py prints
+#    "identity not verified". The logger also waits (30 s, plus at most one status query and one sleep; not a strict bound) for the line "load_ready=1", which gpu_load.py prints
 #    flushed after its first kernel has completed, before it prints UNPLUG NOW. The evidence of "process overlap" is
-#    that the load process had done GPU work (that line) and was still running at the unplug; it is NOT a measurement
+#    that the load process had done GPU work (that line, seen BEFORE the first recorded AC transition) and was still
+#    running after it; a ready line first seen after the unplug does not count. It is NOT a measurement
 #    that the GPU was busy at that moment. Without the line (a custom load) the load still runs, but the process
 #    overlap is always reported as unverified.
 # Output: reports/ac-unplug-stock/<timestamp>.XXXXXX/. samples.csv is synced after every sample; the event logs
@@ -235,7 +236,7 @@ if [ $# -gt 0 ]; then
   # RuntimeMaxSec gives every load a deadline: capture window plus margin, then TERM/KILL of the whole unit
   run_unit load "$OUT/load.log" -p RemainAfterExit=yes -p "RuntimeMaxSec=$((DUR + 60))" -- "$@" || { echo "cannot start the load unit" >&2; sync; exit 1; }
   echo "load unit $LOAD_UNIT.service: $*"
-  # the load must report which GPU it really uses (gpu_load.py prints pci_bus_id=<bdf>); wait up to 30 s
+  # the load must report which GPU it really uses (gpu_load.py prints pci_bus_id=<bdf>); wait 30 s (plus at most one status query and one sleep)
   LOAD_BUS=""
   for i in $(seq 150); do
     LOAD_BUS=$(grep -o 'pci_bus_id=[0-9a-fA-F:.]*' "$OUT/load.log" 2>/dev/null | head -1)
@@ -259,7 +260,7 @@ if [ $# -gt 0 ]; then
   RV=1; RDL=$((SECONDS + RW)) # elapsed-time deadline: every query (grep, load_verdict) counts against it
   while [ "$SECONDS" -lt "$RDL" ]; do
     latch_ready; [ "$LOAD_READY" != 1 ] || break
-    load_verdict; RV=$?; [ "$RV" -eq 1 ] || break # an exited load stays "active" (RemainAfterExit): ask for its verdict
+    load_verdict; RV=$?; [ "$RV" -eq 1 ] || { latch_ready; break; } # an exited load stays "active" (RemainAfterExit): ask for its verdict
     sleep 0.2
   done
   # a load that failed before it was ready ends the run: no prompt for a dead load
@@ -277,11 +278,14 @@ check_load() { # mid-run: an already failed load ends the run; the result that c
   load_verdict; v=$?
   [ "$v" -le 1 ] || { sync; exit 1; }
   [ "$v" -ne 1 ] || note_load_running
+  [ "$v" -ne 0 ] || latch_ready # finished between two checks: read the log once more
 }
 # the unplug overlapped the load process only if the load was still seen RUNNING after the first AC transition had been
 # recorded; a later transition or a load seen finished never changes this (set once, never cleared)
-AC_SEEN=0 LOADED_AFTER_AC=0
-note_load_running() { latch_ready; [ "$AC_SEEN" != 1 ] || [ "$LOAD_READY" != 1 ] || LOADED_AFTER_AC=1; }
+# READY_BEFORE_AC is frozen at the FIRST recorded transition from the readiness read just BEFORE the AC sample that
+# detected it: a marker that appears later (or in between) never verifies the overlap
+AC_SEEN=0 LOADED_AFTER_AC=0 READY_BEFORE_AC=0
+note_load_running() { latch_ready; [ "$AC_SEEN" != 1 ] || [ "$READY_BEFORE_AC" != 1 ] || LOADED_AFTER_AC=1; }
 END=$(( $(date +%s) + DUR )); prev=1
 while [ "$(date +%s)" -lt "$END" ]; do
   check_load
@@ -289,6 +293,7 @@ while [ "$(date +%s)" -lt "$END" ]; do
   health_gate || { sync; exit 1; }
   helpers_alive || { echo "a logger helper exited mid-run; capture incomplete" >&2; sync; exit 1; }
   ts=$(date +%s.%N)
+  latch_ready; READY_PRE=$LOAD_READY # read BEFORE the AC sample
   ac=$(cat "$AC/online") && st=$(cat "$BAT/status") || { echo "cannot read the AC/battery state" >&2; sync; exit 1; }
   # watts with 3 decimals; NA when the battery exposes neither power_now nor current_now*voltage_now
   uw=$(awk -v d="$BAT" 'function rd(f,  v){ if ((getline v < (d "/" f)) <= 0) return ""; return v }
@@ -302,7 +307,7 @@ while [ "$(date +%s)" -lt "$END" ]; do
   echo "$ts,$ac,$st,$uw,$g" >> "$OUT/samples.csv" || { echo "cannot append to samples.csv" >&2; exit 1; }
   if [ "$ac" != "$prev" ]; then
     echo "AC $prev -> $ac at $(date +%T.%N)" | tee -a "$OUT/events.txt" || { echo "cannot write events.txt" >&2; exit 1; }
-    prev=$ac; AC_SEEN=1
+    prev=$ac; [ "$AC_SEEN" = 1 ] || { AC_SEEN=1; READY_BEFORE_AC=$READY_PRE; }
   fi
   sync "$OUT/samples.csv" || { echo "cannot flush $OUT/samples.csv to disk" >&2; exit 1; }
   # never sleep past the end of the capture (the load keeps running meanwhile)
@@ -326,10 +331,12 @@ fi
 helpers_alive || { echo "a logger helper exited during the final wait; capture incomplete" >&2; sync; exit 1; }
 health_gate || { sync; exit 1; }
 # stop and reap the helpers first so their logs are complete, then flush everything
+latch_ready # a load that printed ready and ended before the last sample is still ready (but not before the unplug)
 if [ -n "$LOAD_UNIT" ] && [ "$LOADED_AFTER_AC" != 1 ]; then
   if [ "$LOAD_READY" != 1 ]; then w="the load never printed load_ready=1 (custom load, or it ended or timed out before its first kernel completed)"
-  elif [ "$AC_SEEN" = 1 ]; then w="the load was not seen running after the first AC transition (it ended before it or in the same sample interval)"
-  else w="no AC transition was observed during the capture"; fi
+  elif [ "$AC_SEEN" != 1 ]; then w="no AC transition was observed during the capture"
+  elif [ "$READY_BEFORE_AC" != 1 ]; then w="the load became ready only after the first recorded unplug, or its marker was first seen after the load ended (not seen before the unplug, so it cannot be dated)"
+  else w="the load was not seen running after the first AC transition (it ended before it or in the same sample interval)"; fi
   echo "WARNING: process overlap of load and unplug is unverified: $w" | tee -a "$OUT/events.txt" >&2 \
     || { echo "cannot record the process overlap warning" >&2; exit 1; }
 fi
