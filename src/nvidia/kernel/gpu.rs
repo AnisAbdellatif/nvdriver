@@ -449,18 +449,6 @@ impl PmState {
             self.transitions.fetch_add(1, Ordering::AcqRel);
         }
     }
-
-    /// Mirrors 580.178.04 `rm_transition_dynamic_power(enter=false)` (`0x6ee4ee0`).
-    /// Commits the transition immediately; callers that can fail and leave the device
-    /// in D3hot (such as retained-DMA recovery in `nv_rs_pmops_runtime_resume`) must
-    /// use [`Self::begin_runtime_resume`] + [`Self::finish_runtime_resume`].
-    pub fn runtime_resume(&self) -> RuntimeResumeDecision {
-        let decision = self.begin_runtime_resume();
-        if matches!(decision, RuntimeResumeDecision::Perform { .. }) {
-            self.finish_runtime_resume();
-        }
-        decision
-    }
 }
 /// Linear private per-device CPU graph. Finish releases the instance only AFTER
 /// graph children and DMA have closed; failed phases retain the exact owner.
@@ -3041,8 +3029,7 @@ mod pm_tests {
         assert!(!pm.is_runtime_suspended());
         assert_eq!(pm.transitions(), 1);
         assert_eq!(pm.begin_runtime_resume(), RuntimeResumeDecision::Noop);
-        assert_eq!(pm.runtime_resume(), RuntimeResumeDecision::Noop);
-
+        
         // Extra finish call is a no-op and does not double-count transitions.
         pm.finish_runtime_resume();
         assert_eq!(pm.transitions(), 1);

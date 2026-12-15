@@ -36,7 +36,8 @@ FIXTURE = r"""
 #define ENOENT 2
 #define NV_RS_RMAPI_MAX_GPUS 4
 #define mutex_lock(l) ((void)(l))
-#define mutex_unlock(l) ((void)(l))
+#define mutex_unlock(l) test_unlock(l)
+static void test_unlock(void *lock);
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 #define atomic_read(a) (*(a))
@@ -80,6 +81,19 @@ static void nv_rs_rmapi_read_attach_registers(struct nv_rs_rmapi_gpu_node *n, u3
 
 @FUNCTIONS@
 
+/* the owner attach that a probe on another CPU does as soon as the first lookup drops the lock */
+static struct pci_dev *attach_gpu;
+static struct nv_rs_gpu_owner *attach_owner;
+static void test_unlock(void *lock)
+{
+    struct pci_dev *gpu = attach_gpu;
+
+    (void)lock;
+    attach_gpu = NULL;
+    if (gpu)
+        assert(!nv_rs_rmapi_node_gpu_runtime(gpu, attach_owner));
+}
+
 static void run(u32 mode)
 {
     struct pci_bus bus = { 1 };
@@ -113,6 +127,18 @@ static void run(u32 mode)
     assert(nv_rs_rmapi_kernel_open_gpu(0x100) == (mode ? -ENODEV : 0));
     if (!mode)
         nv_rs_rmapi_kernel_close_gpu(0x100);
+    assert(gpu.dev.usage == 0 && gpu.dev.refs == 0 && pci.refs == 0);
+    assert(node->pm_kernel_refs == 0 && node->runtime_start_users == 0);
+
+    /* the owner is attached between the two lookups of one open: it succeeds and holds D0 */
+    owner.pci = &pci;
+    pci.fail = 0;
+    *node = (struct nv_rs_rmapi_gpu_node){ .live = true, .pdev = &gpu };
+    attach_gpu = &gpu;
+    attach_owner = &owner;
+    assert(!nv_rs_rmapi_kernel_open_gpu(0x100));
+    assert(node->owner == &owner && gpu.dev.usage == held);
+    nv_rs_rmapi_kernel_close_gpu(0x100);
     assert(gpu.dev.usage == 0 && gpu.dev.refs == 0 && pci.refs == 0);
     assert(node->pm_kernel_refs == 0 && node->runtime_start_users == 0);
 }

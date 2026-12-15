@@ -66,12 +66,13 @@ extern void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
  * Default enables fine-grained RTD3 only for GA102+ notebooks with ACPI _PR3, exactly as
  * rm_init_dynamic_power_management; servers (GV100) and VFIO guests without _PR3 stay off.
  * Limit, unlike stock: a GPU suspends only until its first open. The runtime worker that the open
- * starts keeps a runtime-PM reference until remove, system suspend or shutdown. */
+ * starts keeps a runtime-PM reference until it stops: remove, system suspend, shutdown, a PCI
+ * error, or a failed boot. The GPU may suspend after those, until the next open. */
 static unsigned int dynamic_power_management = 3;
 module_param(dynamic_power_management, uint, 0400);
 module_param_named(NVreg_DynamicPowerManagement, dynamic_power_management, uint, 0400);
 MODULE_PARM_DESC(dynamic_power_management,
-                 "RTD3 runtime power management: 0 never, 1 coarse-grained, 2 fine-grained, 3 default (GA102+ notebooks with _PR3). A GPU that was opened once stays in D0");
+                 "RTD3 runtime power management: 0 never, 1 coarse-grained, 2 fine-grained, 3 default (GA102+ notebooks with _PR3). A GPU that was opened stays in D0 while its runtime worker is parked, also when idle");
 static unsigned int dynamic_power_management_vram_threshold = 200;
 module_param_named(NVreg_DynamicPowerManagementVideoMemoryThreshold,
                    dynamic_power_management_vram_threshold, uint, 0400);
@@ -291,7 +292,7 @@ static void nv_rs_rtd3_enable(struct pci_dev *pdev, struct nv_rs_gpu_owner *owne
         flags |= NV_RS_RTD3_AUDIO_LINK;
     /* Debounce, not a stock value: stock indicates idle at once after the last close and after
      * 5.2 s with idle clients (reports/ga10x-pr1023-review-rea). Only delays entering D3, and
-     * only before the first open: after it the parked runtime worker keeps the GPU in D0. */
+     * only while no runtime worker runs: a running or parked one keeps the GPU in D0. */
     pm_runtime_set_autosuspend_delay(dev, 1000);
     pm_runtime_use_autosuspend(dev);
     pm_runtime_mark_last_busy(dev);
@@ -302,7 +303,7 @@ static void nv_rs_rtd3_enable(struct pci_dev *pdev, struct nv_rs_gpu_owner *owne
         flags |= NV_RS_RTD3_ALLOWED;
     }
     nv_rs_gpu_owner_set_rtd3_flags(owner, flags);
-    dev_info(dev, "RTD3 dynamic power management enabled until the first open (%s-grained)\n",
+    dev_info(dev, "RTD3 dynamic power management enabled while no runtime worker runs (%s-grained)\n",
              (config & 0xff) == 2 ? "fine" : "coarse");
     pm_runtime_put_noidle(dev);
 }
@@ -1009,8 +1010,8 @@ static int nv_rs_pmops_prepare(struct device *dev)
         return 1;
     gpu = nv_rs_gpu_owner_state(owner);
     /* DPM_FLAG_NO_DIRECT_COMPLETE (set at probe, as stock nv_pci_probe does) already
-     * disables direct_complete, so suspend/resume callbacks always run; the value is kept
-     * for a kernel without that flag, where 0 still forces the callbacks. */
+     * disables direct_complete, as DPM_FLAG_NEVER_SKIP does on a kernel without that flag, so
+     * the suspend/resume callbacks run whatever this returns. */
     if (nv_rs_gpu_pm_has_resume_failed(gpu) || nv_rs_gpu_pm_is_suspended(gpu))
         return 0;
     return 1;

@@ -7,8 +7,9 @@ observed on hardware. `nvp` is the RM private state; offsets are into it.
 
 ## Scope: only a GPU that was never opened suspends
 The first open starts the runtime worker (`runtime_engines=1`, the default), which parks inside `GpuLease::with_open_power`
-(`adapter_start.rs`, `gpu.rs`) and so holds a runtime-PM usage reference and a lease until remove, system suspend or
-shutdown. From then on the GPU stays in D0, with or without clients. Stock 580 drops its reference on the last close
+(`adapter_start.rs`, `gpu.rs`) and so holds a runtime-PM usage reference and a lease until the worker stops: remove, system
+suspend, shutdown, a PCI error (AER), or a boot that fails. Until then the GPU stays in D0, with or without clients.
+After one of those the session is gone, so an idle GPU may suspend again until the next open boots it. Stock 580 drops its reference on the last close
 and powers the GPU down again. Everything below, and every test of it, concerns a GPU before its first open, unless it
 says otherwise. Suspending after use needs: the reference dropped while the worker is parked, GSP-RM unloaded and
 booted again around each suspend (which also zeroes the client heap again), and validation on hardware.

@@ -7483,9 +7483,9 @@ mod tests {
 
     /// A runtime suspend also forgets the heap zero, so each runtime resume would zero the
     /// whole client heap again (~95 GiB on GB202). RTD3 (`nv_rs_rtd3_enable`) drops probe's
-    /// usage count, so that stays free only because a booted GPU never runtime-suspends: the
+    /// usage count, so that stays free only because a GPU with a parked worker never runtime-suspends: the
     /// runtime worker boots GSP-RM and parks inside `with_open_power`, which holds a usage
-    /// count until remove, system suspend or shutdown (those forget the zero anyway). Dropping
+    /// count until it stops, and that ends the GSP-RM session the zero belongs to. Dropping
     /// that count while parked must first make the runtime path keep the zero when VRAM stays
     /// powered (D3hot), or measure the re-zero per resume.
     ///

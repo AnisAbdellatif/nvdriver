@@ -11142,6 +11142,7 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
 
     if (!nv_rs_rmapi_state)
         return -ENODEV;
+retry:
     mutex_lock(&nv_rs_rmapi_lock);
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
@@ -11175,6 +11176,11 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     }
     mutex_lock(&nv_rs_rmapi_lock);
     node = &nv_rs_rmapi_gpu_nodes[minor];
+    /* Probe attached the owner since the first lookup: take its references too. At most once. */
+    if (!owner && node->live && node->owner) {
+        mutex_unlock(&nv_rs_rmapi_lock);
+        goto retry;
+    }
     if (node->live && node->owner == owner &&
         (!pm_dev || (node->pdev && &node->pdev->dev == pm_dev))) {
         result = nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor);
