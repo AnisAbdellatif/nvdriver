@@ -666,6 +666,17 @@ def stage_host_kmod(kind: str, src: Path, dst_ko: Path) -> None:
         raise ValueError(f"unsupported kmod kind: {kind}")
 
 
+def paths_alias(a: Path, b: Path) -> bool:
+    """True when `a` and `b` name the same file: same resolved path, or (when both exist)
+    the same inode through a hard link."""
+    if a.resolve() == b.resolve():
+        return True
+    try:
+        return a.exists() and b.exists() and a.samefile(b)
+    except OSError:
+        return False
+
+
 def build_vfio_device_arg(
     bdf: str,
     bus: str,
@@ -1694,10 +1705,15 @@ def main() -> int:
     report_out = Path(args.report_out) if args.report_out else ROOT / f"reports/vfio-guest-{tag}.json"
     if log_out.resolve() == report_out.resolve():
         ap.error("--log-out and --report-out must name different files")
-    boot_inputs = {VMLINUZ.resolve(), initramfs_path.resolve(), (out_dir / "pr3-ssdt.aml").resolve()}
+    protected = [VMLINUZ, initramfs_path, out_dir / "pr3-ssdt.aml"]
+    if args.romfile:
+        protected.append(Path(args.romfile))
     for opt, out in (("--log-out", log_out), ("--report-out", report_out)):
-        if out.resolve() in boot_inputs:
-            ap.error(f"{opt} {out} would overwrite a generated boot input")
+        hit = next((q for q in protected if paths_alias(out, q)), None)
+        if hit is not None:
+            ap.error(f"{opt} {out} would overwrite {hit} (boot input / ROM)")
+        if out.resolve().is_relative_to((out_dir / "root").resolve()):
+            ap.error(f"{opt} {out} lies inside the guest root {out_dir / 'root'}, which is rebuilt on every run")
     log_out.parent.mkdir(parents=True, exist_ok=True)
     report_out.parent.mkdir(parents=True, exist_ok=True)
 

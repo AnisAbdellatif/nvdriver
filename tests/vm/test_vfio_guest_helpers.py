@@ -717,6 +717,18 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             vfio.vfio_slot_device_args("0000:01:00.1", ["0000:01:00.2"], "rp0")
 
+    def test_paths_alias_detects_hard_links_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "a").write_text("x")
+            os.link(p / "a", p / "hard")
+            (p / "sym").symlink_to(p / "a")
+            (p / "other").write_text("x")
+            self.assertTrue(vfio.paths_alias(p / "hard", p / "a"))
+            self.assertTrue(vfio.paths_alias(p / "sym", p / "a"))
+            self.assertFalse(vfio.paths_alias(p / "other", p / "a"))
+            self.assertFalse(vfio.paths_alias(p / "new", p / "a"))
+
 
 class StockLoadBlockTests(unittest.TestCase):
     def test_drm_insmod_is_best_effort(self) -> None:
