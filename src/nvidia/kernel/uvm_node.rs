@@ -2493,6 +2493,11 @@ impl Backend for KernelUvmBackend {
             resource.descriptor & !(1u64 << 63),
             resource.descriptor >> 63 == 0,
         );
+        // `channel_resource_pte` maps system memory GPU-cached (VOL=0).
+        #[cfg(not(nv_rs_edu_guest))]
+        if !video && !crate::ga10x::prepare_cached_sysmem_map(tree.gpu_id) {
+            return Ok(nv_rs_core::rmapi::status::TIMEOUT);
+        }
         let pages = resource.size / PAGE_4K;
         for i in 0..pages {
             if !tree.write_pte_4k(

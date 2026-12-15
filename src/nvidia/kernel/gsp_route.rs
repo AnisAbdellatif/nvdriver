@@ -4661,18 +4661,12 @@ fn post_alloc_mem_mapper(
 
 #[inline(never)]
 fn sync_dma_vas(g: &Ga10xGpu, root: u64) -> Result<(), u32> {
-    g.mem
-        .fb_flush()
-        .and_then(|()| g.mem.tlb_invalidate(root))
-        .map_err(|_| ST_TIMEOUT)
+    g.mem.flush_and_invalidate(root, false).map_err(|_| ST_TIMEOUT)
 }
 
 #[inline(never)]
 fn sync_dma_vas_downgrade(g: &Ga10xGpu, root: u64) -> Result<(), u32> {
-    g.mem
-        .fb_flush()
-        .and_then(|()| g.mem.tlb_invalidate_downgrade(root))
-        .map_err(|_| ST_TIMEOUT)
+    g.mem.flush_and_invalidate(root, true).map_err(|_| ST_TIMEOUT)
 }
 
 /// Resolves the `NV_SEMAPHORE_SURFACE` backing record and slot count for a `MemMapper`.
@@ -10620,11 +10614,7 @@ pub(crate) fn scrub_retire(gpu: u32) {
 /// GV100 arm of the same entry point issues `0x800000c3` (`_nv040663rm`); see reports/ga10x-pr1010-review-rea (F2).
 pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
     let g = ga10x::get(gpu)?;
-    let ok = g
-        .mem
-        .fb_flush()
-        .and_then(|()| g.mem.tlb_invalidate_downgrade(0))
-        .is_ok();
+    let ok = g.mem.flush_and_invalidate(0, true).is_ok();
     if !ok {
         crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
     }
@@ -10639,11 +10629,7 @@ pub(crate) fn ga10x_flush_all() -> (bool, bool) {
     let mut completed = true;
     ga10x::each_active(|g| {
         issued = true;
-        if g.mem
-            .fb_flush()
-            .and_then(|()| g.mem.tlb_invalidate_downgrade(0))
-            .is_err()
-        {
+        if g.mem.flush_and_invalidate(0, true).is_err() {
             completed = false;
             crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
         }

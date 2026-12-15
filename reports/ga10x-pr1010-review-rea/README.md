@@ -73,6 +73,11 @@ only as a guide to name what the binary does.
   having asked for it; nvdriver keeps snooping where a no-snoop read could see stale CPU-cache data. SKED-reflected
   sysmem is refused before this point (`map_direct`). Pinned user pages (OS descriptors)
   are always mapped `SYS_COH`.
+- Against master: master writes `SYS_COH` for every client mapping. This PR adds `SYS_NONCOH` only in the case above
+  where stock picks it too, so no value that is new here differs from stock; the remaining `SYS_COH` cases are master's
+  value. `SYS_NONCOH` there would be unsafe with this driver's CPU mappings: the GPU then reads memory without
+  snooping, and a page whose CPU mapping is write-back (a CPU-cached allocation, or an uncached one whose kernel alias
+  `nv_rs_rmapi_os_pages_kernel_uc` reports as not UC) can have its newest data only in the CPU cache.
 
 ## F8: RC journal record layout in `rpc_rc_triggered` and log volume
 
@@ -112,5 +117,24 @@ Tags: [A] objdump of `nv-kernel.o_binary` 580.178.04, [S] open source of the sam
 - Differences from stock, all on the safe side: the map-side evict also runs on GA100 and later; the unmap-side evict
   is decided per GPU (any such PTE since boot), not per mapping, and also runs on Turing; after an L2 operation
   timed out, the next ones wait 10 ms instead of 4 s until one succeeds.
+- Round 3 added the fourth UVM site: the FECS event buffer, which `mmu_v2::channel_resource_pte` maps `VOL = 0`. Which
+  `VOL` stock UVM picks for that buffer was not derived. The `VOL = 0` itself is master's (`channel_resource_pte` is not
+  changed by this PR); the evict is what that PTE needs.
+- Round 3, not stock-derived: a failed FB flush no longer skips the TLB invalidate (`Ga10xMem::flush_and_invalidate`).
 - Not covered here: the native (pre-GSP) GV100 RM path does not evict at map, although stock's mask includes GV100.
 - Not run on hardware. Exercised by the kernel-unit register fixture (`ga10x_mem::tests`, `ga10x_objects::tests`).
+
+## UVM managed ranges: what this PR changes for them
+
+Managed ranges themselves are as on master: their pages are freed after the TLB flush whether or not it succeeded, so a
+GPU that did not drop the translation can reach freed memory. Found in this review, not fixed here. The PTEs of managed
+ranges are `VOL = 1`, so no L2 line can hold their data.
+
+Every call in `uvm_node.rs` that reaches changed code for a managed range, on a GSP GPU (native GPUs: nothing changed):
+
+| call | before (master) | after (this PR) | on failure before / after |
+|---|---|---|---|
+| `flush_gpu_tlb`, `flush_gpu_tlb_trylock` in `free_managed_range_slot`, the drain, the mmap flush, the failed-mmap flush, `managed_unmap_gpu`, prefetch | invalidate, upgrade form | FB flush, invalidate in downgrade form (also when the FB flush failed), L2 evict if GPU-cached sysmem was ever mapped | result dropped, pages freed / the same. The invalidate is issued in the same cases, and the downgrade form also waits for the GPU's outstanding writes. Not worse |
+| the same calls, time under the locks on a stuck GPU | up to 200 ms | plus up to 100 ms (FB flush), and 4 s for the first stuck L2 evict, then 10 ms each | longer wait, **worse** for latency only |
+| `flush_gpu_tlb_completed` in a 2 MiB split during an eager mmap | fails if the invalidate timed out | also fails if the FB flush or the L2 evict timed out | mmap fails with `NO_MEMORY`, its pages are freed before the flush / the same. Fails **more often**; the pages were mapped only inside that mmap |
+| `flush_tlb_checked`, `ensure_tlb_clean` of external maps and unmaps (they mark the tree) | fails if the invalidate timed out | also fails if the FB flush or the L2 evict timed out | eager mmap refused (`BUSY_RETRY`) and faults of that tree cancelled until a checked flush completes / the same. Happens **more often**; no page is freed |

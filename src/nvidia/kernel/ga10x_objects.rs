@@ -2234,8 +2234,11 @@ pub(crate) fn gr_object_alloc(
                 fw::wr8(p, o + 0x1f, u8::from(!mapped)).map_err(e)?; // bNonmapped
                 n += 1;
             }
-            let _ = g.mem.fb_flush();
-            let _ = g.mem.tlb_invalidate(root);
+            if let Err(err) = g.mem.flush_and_invalidate(root, false) {
+                let retired = unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
+                free_ctx_bufs(g, retired, &pa, &ctx);
+                return Err(err);
+            }
         } else {
             // Externally owned UVM VA space (CUDA): initialize per-TSG buffers as bNonmapped.
             for k in 0..3 {

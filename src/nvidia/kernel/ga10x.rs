@@ -2452,7 +2452,7 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
 /// (Hopper and later) the L2 clean and sysmem-invalidate tickets are awaited (static evidence
 /// only; see `Ga10xMem::flush_l2_sysmem`).
 pub(crate) fn flush_l2_sysmem(gpu_id: u32) -> bool {
-    if dma_quarantined(gpu_id) {
+    if dma_quarantined(gpu_id) || crate::gsp_bringup::native_dma_quarantined(gpu_id) {
         return false;
     }
     active_mem(gpu_id).is_none_or(|m| m.flush_l2_sysmem().is_ok())
@@ -3470,6 +3470,10 @@ mod tests {
         assert!(flush_l2_sysmem(gpu_b));
         assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_b), PM_QUARANTINE_NONE);
         assert_eq!(end(gpu_b, false), Ok(()));
+
+        // A native GSP-RM that never confirmed its stop can still reach the pages too.
+        crate::gsp_bringup::mark_native_quarantine_for_test(gpu_b);
+        assert!(!flush_l2_sysmem(gpu_b));
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();

@@ -764,6 +764,19 @@ impl Ga10xMem {
         Ok(())
     }
 
+    /// FB flush, then [`Self::tlb_invalidate`] or its downgrade form. A failed flush does not skip
+    /// the invalidate: callers that cannot act on the error still need the stale entries gone.
+    #[inline(never)]
+    pub fn flush_and_invalidate(&self, pdb: u64, downgrade: bool) -> Result<(), i32> {
+        let flushed = self.fb_flush();
+        let invalidated = if downgrade {
+            self.tlb_invalidate_downgrade(pdb)
+        } else {
+            self.tlb_invalidate(pdb)
+        };
+        flushed.and(invalidated)
+    }
+
     fn tlb_invalidate_inner(&self, pdb: u64, downgrade: bool) -> Result<(), i32> {
         let command = match (pdb == 0, downgrade) {
             (true, false) => fw::VfTlbInvalidate::AllPdbs,
@@ -1972,6 +1985,7 @@ pub(crate) mod test_regs {
     unsafe extern "C" {
         fn nv_rs_test_regs(on: bool, stuck: u32);
         fn nv_rs_test_l2_evicts() -> u32;
+        fn nv_rs_test_tlb_invalidates() -> u32;
     }
 
     /// Runs `f` with every BAR0 register idle.
@@ -1995,6 +2009,11 @@ pub(crate) mod test_regs {
     /// L2 evicts issued since the last [`set_stuck`].
     pub(crate) fn evicts() -> u32 {
         unsafe { nv_rs_test_l2_evicts() }
+    }
+
+    /// TLB invalidates written since the last [`set_stuck`].
+    pub(crate) fn invalidates() -> u32 {
+        unsafe { nv_rs_test_tlb_invalidates() }
     }
 
     impl Ga10xMem {
@@ -2023,6 +2042,22 @@ mod tests {
         let start = crate::ga10x_gsp::now_ns();
         f();
         (crate::ga10x_gsp::now_ns() - start) / 1000
+    }
+
+    #[test]
+    fn a_failed_fb_flush_does_not_skip_the_invalidate() {
+        with_regs(|| {
+            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
+            let mem = mem.get();
+            for downgrade in [false, true] {
+                set_stuck(fw::UFLUSH_FB_FLUSH);
+                assert!(mem.flush_and_invalidate(0, downgrade).is_err());
+                assert_eq!(invalidates(), 1);
+                set_stuck(0);
+                assert_eq!(mem.flush_and_invalidate(0, downgrade), Ok(()));
+                assert_eq!(invalidates(), 1);
+            }
+        });
     }
 
     #[test]

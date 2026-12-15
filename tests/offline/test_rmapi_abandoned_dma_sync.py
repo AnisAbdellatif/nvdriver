@@ -49,6 +49,7 @@ static DEFINE_SPINLOCK(nv_rs_rmapi_gpu_dev_lock);
 struct nv_rs_rmapi_dma_map {
     struct device *dev; u32 gpu_id; bool contiguous; u64 count; struct sg_table sgt; bool sg_mapped;
     u64 map_bytes; bool coherent; bool abandoned; u64 *encoded;
+    enum dma_data_direction dir;
 };
 struct nv_rs_dma_sync_ctx { u64 offset; u64 length; u32 gpu_id; bool filter_gpu; enum dma_data_direction dir; };
 

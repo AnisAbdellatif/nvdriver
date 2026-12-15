@@ -29,7 +29,7 @@ void nv_rs_gpu_registry_unlock(size_t flags)
 // BAR0 of a test that calls nv_rs_test_regs(): every register reads 0 (idle) except `stuck`, which
 // reads all ones, and each clock read advances the clock by 1 ms. The tests run on one thread.
 static bool test_regs_on;
-static u32 test_regs_stuck, test_l2_evicts;
+static u32 test_regs_stuck, test_l2_evicts, test_tlb_invalidates;
 static u64 test_clock_skew_ns;
 
 void nv_rs_test_regs(bool on, u32 stuck)
@@ -37,8 +37,10 @@ void nv_rs_test_regs(bool on, u32 stuck)
     test_regs_on = on;
     test_regs_stuck = stuck;
     test_l2_evicts = 0;
+    test_tlb_invalidates = 0;
 }
 u32 nv_rs_test_l2_evicts(void) { return test_l2_evicts; }
+u32 nv_rs_test_tlb_invalidates(void) { return test_tlb_invalidates; }
 
 u64 nv_rs_clock_monotonic_ns(void)
 {
@@ -444,6 +446,7 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
         abort();
     if (test_regs_on) {
         test_l2_evicts += offset == 0xb80f00 && value == 1;
+        test_tlb_invalidates += offset == 0xb830b0 && (value >> 31);
         return 0;
     }
     if (gsp_regs_on) {
