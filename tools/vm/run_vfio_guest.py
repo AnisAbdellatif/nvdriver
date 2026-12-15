@@ -1840,7 +1840,7 @@ def main() -> int:
         suites_passed(summaries)
     )
     report = {
-        "_nv_rs_output": "run_vfio_guest",
+        "_nv_rs_output": f"run_vfio_guest {OUTPUT_MARKER}",
         "passed": passed,
         "bdf": bdfs[0] if len(bdfs) == 1 else ",".join(bdfs),
         "bdfs": bdfs,

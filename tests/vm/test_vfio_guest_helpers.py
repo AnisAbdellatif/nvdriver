@@ -733,6 +733,11 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             self.assertIn("not a regular", vfio.output_refusal(p / "sym.log") or "")
             self.assertIn("not a regular", vfio.output_refusal(p) or "")
 
+    def test_report_marker_matches_output_rule(self) -> None:
+        import inspect
+        src = inspect.getsource(vfio.main)
+        self.assertIn('"_nv_rs_output": f"run_vfio_guest {OUTPUT_MARKER}"', src)
+
     def test_path_inside_is_lexical_and_resolved(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
