@@ -3145,7 +3145,7 @@ struct nv_rs_kms_device {{
     struct list_head link;
     struct list_head closing_link;
     u32 refcount, gpu_id, h_client, num_heads;
-    bool rm_open, hw_channels_ready;
+    bool gpu_gone; bool rm_open, hw_channels_ready;
     struct nv_rs_kms_gpu_caps caps;
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
@@ -3180,16 +3180,20 @@ static u64 atomic64_inc_return(atomic_uint_fast64_t *v) {{ return (u64)atomic_fe
 #define kms_vblank_work_fn NULL
 #define kms_hotplug_irq_trampoline NULL
 #define kms_vblank_irq_trampoline NULL
-static void *ioremap(u64 a, unsigned long s) {{ (void)a; (void)s; return NULL; }}
-static void iounmap(void *p) {{ (void)p; }}
-static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{ (void)g; memset(c, 0, sizeof(*c)); c->max_heads = 2; return 0; }}
-static int mock_gpu_open_rc;
-static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return mock_gpu_open_rc; }}
-static void nv_rs_modeset_close_gpu(u32 g, void *p) {{ (void)g; (void)p; }}
+static int live_maps;
+static void *ioremap(u64 a, unsigned long s) {{ (void)a; (void)s; live_maps++; return calloc(1, 16); }}
+static void iounmap(void *p) {{ live_maps--; free(p); }}
+static bool mock_display_present;
+static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{ (void)g; memset(c, 0, sizeof(*c)); c->max_heads = 2; c->display_present = mock_display_present; c->bar0_phys = 0x1000; c->bar0_size = 0x1000000; return 0; }}
+static int mock_gpu_open_rc, gpu_opens;
+static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; gpu_opens += mock_gpu_open_rc == 0; return mock_gpu_open_rc; }}
+static void nv_rs_modeset_close_gpu(u32 g, void *p) {{ (void)g; (void)p; gpu_opens--; }}
 static bool mock_init_rm_ok = true;
-static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
+static bool mock_init_rm_half;
+static bool kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
     if (mock_init_rm_ok)
         d->h_client = 0xc1d00001U;
+    return mock_init_rm_ok && !mock_init_rm_half;
 }}
 static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a) {{ (void)t;(void)g;(void)h;(void)z;(void)f;(void)a; return -1; }}
 static void nv_rs_modeset_unregister_irq_callback(u32 s) {{ (void)s; }}
@@ -3284,6 +3288,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 #define nv_rs_modeset_dma_reclaim(gpu) ((void)(gpu))
 {extract_function(source, "static bool kms_release_stopped_retained_sessions(")}
 {extract_function(source, "static void kms_map_disp_bar0(")}
+{extract_function(source, "static void kms_mark_gpu_gone(")}
 {open_fn}
 {close_fn}
 {set_dpy_attr_fn}
@@ -3376,12 +3381,30 @@ int main(void) {{
     assert(no_rm_dev->dsc_teardown_sink_mask == 0U);
     kms_close_device(no_rm_dev);
     mock_init_rm_ok = true;
-    /* A GPU that does not open (a failed RTD3 wake) publishes no device: the error is returned, the
+    /* An open that fails publishes no device and leaves no mapping, RM client or GPU open behind; the
      * lock is free again and the next open starts over with a display session. */
     struct nv_rs_kms_device *unopened_dev = NULL;
-    mock_gpu_open_rc = -EIO;
+    int opens_before = gpu_opens, maps_before = live_maps;
+    mock_display_present = true;
+    mock_gpu_open_rc = -EIO;                        /* a failed RTD3 wake */
     assert(kms_open_device(0x10U, &unopened_dev) == -EIO && unopened_dev == NULL);
     mock_gpu_open_rc = 0;
+    mock_init_rm_ok = false;                        /* no RM client */
+    assert(kms_open_device(0x10U, &unopened_dev) == -EIO && unopened_dev == NULL);
+    mock_init_rm_ok = true;
+    mock_init_rm_half = true;                       /* a client without its device objects */
+    assert(kms_open_device(0x10U, &unopened_dev) == -EIO && unopened_dev == NULL);
+    mock_init_rm_half = false;
+    mock_display_present = false;
+    assert(gpu_opens == opens_before && live_maps == maps_before);
+    /* A device of a removed GPU is not handed to the GPU bound next at the same address. */
+    struct nv_rs_kms_device *gone_dev = NULL, *next_dev = NULL;
+    assert(kms_open_device(0x40U, &gone_dev) == 0);
+    kms_mark_gpu_gone(0x40U);
+    assert(kms_open_device(0x40U, &next_dev) == -EBUSY && next_dev == NULL && gone_dev->refcount == 1U);
+    kms_close_device(gone_dev);
+    assert(kms_open_device(0x40U, &next_dev) == 0 && next_dev != NULL);
+    kms_close_device(next_dev);
     struct nv_rs_kms_device *healthy_dev = NULL;
     assert(kms_open_device(0x10U, &healthy_dev) == 0 && healthy_dev != NULL && healthy_dev->h_client != 0U);
     assert(healthy_dev->dsc_teardown_sink_mask == 0x2000U);

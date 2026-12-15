@@ -70,7 +70,7 @@ def function(source, prefix):
 class BootDisplaysTests(unittest.TestCase):
     def test_disconnect_and_hotplug_do_not_redefine_boot_outputs(self):
         source = SOURCE.read_text()
-        init = function(source, "static void kms_init_rm_display_session(")
+        init = function(source, "static bool kms_init_rm_display_session(")
         selected = "\n".join(line for line in init.splitlines() if "kms_get_boot_displays(" in line)
         prefix = "static u32 kms_get_boot_displays("
         helper = function(source, prefix) if prefix in source else ""

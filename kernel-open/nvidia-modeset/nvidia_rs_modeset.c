@@ -890,6 +890,8 @@ struct nv_rs_kms_device {
 	u32 refcount;
 	u32 gpu_id;
 	u32 h_client;
+	/* The GPU was removed while this device was open (nv_rs_kms_lock). */
+	bool gpu_gone;
 	bool rm_open;
 	bool rm_disp_ready;
 	bool hw_channels_ready;
@@ -1250,8 +1252,26 @@ static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 
 static void kms_revoke_bar1(u32 gpu_id, bool include_static);
 
+/* A GPU bound later at the same address must not get a device of the removed one: that device has
+ * the old RM client and no open or power reference on the new GPU.  The open lock waits out an open
+ * that has not published its device yet. */
+static void kms_mark_gpu_gone(u32 gpu_id)
+{
+	struct nv_rs_kms_device *dev;
+
+	mutex_lock(&nv_rs_kms_open_lock);
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+		if (dev->gpu_id == gpu_id)
+			dev->gpu_gone = true;
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+	mutex_unlock(&nv_rs_kms_open_lock);
+}
+
 static void nv_rs_ms_cb_remove(u32 gpu_id)
 {
+	kms_mark_gpu_gone(gpu_id);
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_remove)
 		nv_rs_drm_cbs.gpu_remove(gpu_id);
@@ -1397,7 +1417,9 @@ static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev)
 	return dev->caps.core_channel_class >= 0xc97dU;
 }
 
-static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
+/* False when the session's base objects (client, device, subdevice, display common) could not be
+ * made; no channel or buffer exists then. */
+static bool kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 {
 	u32 h_client = 0;
 	u8 dev_params[56];
@@ -1405,6 +1427,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	u32 sub_params = 0;
 	u32 disp_params = 0;
 	u32 st, h, head_count;
+	bool base_ready = false;
 	struct nv0073_get_num_heads_params heads_p;
 	ktime_t t_start = ktime_get(), t_mark = t_start;
 
@@ -1455,6 +1478,8 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 		goto done;
 
 	/* Arch NvDisplay object (e.g. 0xc570/0xc670/0xc770/0xc970/0xca70/0xcb70; 0-byte params). */
+	base_ready = true;
+
 	if (dev->caps.disp_class != 0) {
 		(void)disp_params;
 		(void)kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_NVDISPLAY,
@@ -1727,6 +1752,7 @@ done:
 		dev->win_ready[2] ? 1U : 0U, dev->win_ready[3] ? 1U : 0U, st);
 	KMS_MARK("done");
 #undef KMS_MARK
+	return base_ready;
 }
 
 static struct nv_rs_kms_device *kms_dev_get(struct nv_rs_kms_device *dev)
@@ -2150,6 +2176,10 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		mutex_lock(&nv_rs_kms_lock);
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 			if (existing->gpu_id == gpu_id && existing->refcount > 0) {
+				if (existing->gpu_gone) {
+					mutex_unlock(&nv_rs_kms_lock);
+					return -EBUSY;
+				}
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
 				existing->refcount++;
@@ -2173,6 +2203,11 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		mutex_lock(&nv_rs_kms_lock);
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 			if (existing->gpu_id == gpu_id && existing->refcount > 0) {
+				if (existing->gpu_gone) {
+					mutex_unlock(&nv_rs_kms_lock);
+					mutex_unlock(&nv_rs_kms_open_lock);
+					return -EBUSY;
+				}
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
 				existing->refcount++;
@@ -2271,14 +2306,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			if (rc != 0) {
 				pr_warn("nvidia_rs_modeset: GPU open failed (%d) for gpu_id=%u\n",
 					rc, gpu_id);
-				if (dev->disp_bar0)
-					iounmap(dev->disp_bar0);
-				if (dev->disp_fe)
-					iounmap(dev->disp_fe);
-				kfree(dev->session_retention);
-				kfree(dev);
-				mutex_unlock(&nv_rs_kms_open_lock);
-				return rc;
+				goto err_free;
 			}
 			dev->rm_open = true;
 			/* A teardown whose client free GSP-RM refused parked its
@@ -2287,7 +2315,15 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			 * so the numeric handle the parked entry names cannot belong
 			 * to a live client of ours. */
 			nv_rs_modeset_dma_reclaim(gpu_id);
-			kms_init_rm_display_session(dev);
+			if (!kms_init_rm_display_session(dev) && dev->caps.display_present) {
+				pr_warn("nvidia_rs_modeset: no display session for gpu_id=%u\n",
+					gpu_id);
+				if (dev->h_client != 0U)
+					(void)kms_rm_free_status(dev->h_client, 0, dev->h_client);
+				nv_rs_modeset_close_gpu(gpu_id, NULL);
+				rc = -EIO;
+				goto err_free;
+			}
 		} else {
 			/* Fallback defaults for non-registered / synthetic PCI device. */
 			dev->caps.gpu_id = gpu_id;
@@ -2343,6 +2379,16 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 
 	*out_dev = dev;
 	return 0;
+
+err_free:
+	if (dev->disp_bar0)
+		iounmap(dev->disp_bar0);
+	if (dev->disp_fe)
+		iounmap(dev->disp_fe);
+	kfree(dev->session_retention);
+	kfree(dev);
+	mutex_unlock(&nv_rs_kms_open_lock);
+	return rc;
 }
 
 static void kms_init_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)

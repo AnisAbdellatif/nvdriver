@@ -22,6 +22,7 @@ NAMES = [
     "void nv_rs_rmapi_kernel_close_gpu(u64 attachment)\n{",
     "static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file *file)\n{",
     "static int nv_rs_rmapi_release(struct inode *inode, struct file *file)\n{",
+    "static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct pci_dev *pdev)\n{",
 ]
 
 
@@ -63,6 +64,7 @@ struct nv_rs_rmapi_gpu_node {
     bool live; struct pci_dev *pdev; struct nv_rs_gpu_owner *owner;
     atomic_t runtime_start_users, pm_refs;
     unsigned generation; bool is_platform;
+    struct device *dev; int misc; void *read32, *cookie; void (*release)(void *cookie);
 };
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static int nv_rs_rmapi_lock, nv_rs_rmapi_gpu_dev_lock, nv_rs_rmapi_owner_wq;
@@ -119,42 +121,66 @@ static void nv_rs_rmapi_plat_io_release_file(struct file *f) { (void)f; }
 static void nv_rs_rmapi_fast_nonstall_purge_owner(u64 o) { (void)o; }
 static void nv_rs_rmapi_trim_page_pools_on_client_close(void) {}
 
-@FUNCTIONS@
-
-/* what nv_rs_rmapi_node_gpu_remove_dev does with the references (its text is checked below) */
-static void remove_gpu(struct nv_rs_rmapi_gpu_node *node)
+struct nv_rs_dmabuf_removal { int unused; };
+static int removal_releases_file;
+static struct file old_file;
+static int nv_rs_rmapi_release(struct inode *inode, struct file *file);
+#define atomic_xchg(a, v) ({ int old_ = *(a); *(a) = (v); old_; })
+#define wait_event(q, c) ((void)(q), assert(c))
+#define dev_warn(d, ...) ((void)(d))
+#define MKDEV(a, b) 0
+#define NV_RS_COMPAT_MAJOR 0
+static bool nv_rs_compat_gpu_registered;
+static void *nv_rs_compat_class;
+static void device_destroy(void *c, int d) { (void)c; (void)d; }
+static void misc_deregister(int *m) { (void)m; }
+static void pm_runtime_put_noidle(struct device *d) { d->usage--; }
+static void nv_rs_dmabuf_revoke_pdev(struct pci_dev *p, struct nv_rs_dmabuf_removal *r) { (void)p; (void)r; }
+static void nv_rs_dmabuf_flush_unpins(void) {}
+static void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *p) { (void)p; }
+static void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *r) { (void)r; }
+static void nv_rs_modeset_unregister_gpu(u32 g) { (void)g; }
+static void nv_rs_rmapi_gpu_remove(void *s, u32 d, u8 b, u8 l) { (void)s; (void)d; (void)b; (void)l; }
+static u32 nv_rs_gpu_slot_deactivate(u32 m) { return nv_rs_rmapi_gpu_nodes[m].generation + 1; }
+static void nv_rs_rmapi_revoke_gpu_userd(int m, u32 g) { (void)m; (void)g; }
+static void nv_rs_rmapi_revoke_gpu_plat_io(int m, u32 g) { (void)m; (void)g; }
+static void nv_rs_rmapi_revoke_gpu_dyn_bar1(int m, u32 g, u32 i) { (void)m; (void)g; (void)i; }
+static bool nv_rs_rmapi_node_start_idle(int m) { return nv_rs_rmapi_gpu_nodes[m].runtime_start_users == 0; }
+static void nv_rs_pgraph_rc_drain_gpu(u32 g, bool f) { (void)g; (void)f; }
+/* a file closed between the removal's critical section and its puts drops no reference twice */
+static int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o)
 {
-    struct device *dev = &node->pdev->dev;
-    struct nv_rs_gpu_owner *owner = node->owner;
-    int refs = node->pm_refs;
-
-    node->live = false;
-    node->pdev = NULL;
-    node->owner = NULL;
-    node->pm_refs = 0;
-    node->generation++;
-    while (owner && refs-- > 0)
-        dev->usage--;
+    (void)o;
+    if (removal_releases_file)
+        assert(!nv_rs_rmapi_release(NULL, &old_file));
+    return 0;
 }
+static void nv_rs_rmapi_hbm_slot_reclaim(void *s, u32 g) { (void)s; (void)g; }
+static void nv_rs_rmapi_allocs_unmap_dev(struct device *d) { (void)d; }
+static void nv_rs_uvm_unmap_gpu_dev(struct device *d) { (void)d; }
+
+@FUNCTIONS@
 
 /* Opens that outlive an unbind: the same device is bound again, and their late closes must neither
  * release a reference of the new attachment nor keep one of their own. */
-static void rebind(u32 mode)
+static void rebind(u32 mode, int close_in_removal)
 {
     struct pci_bus bus = { 1 };
     struct pci_dev gpu = { .bus = &bus };
     struct nv_rs_pci pci = { .dev = &gpu.dev };
     struct nv_rs_gpu_owner owner = { mode, &pci };
     struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[1];
-    struct file old_file = { 0 }, new_file = { 0 };
+    struct file new_file = { 0 };
     int held = mode ? 1 : 0;
     u64 old_at = 0, at = 0;
 
-    *node = (struct nv_rs_rmapi_gpu_node){ .live = true, .pdev = &gpu, .owner = &owner };
+    *node = (struct nv_rs_rmapi_gpu_node){ .live = true, .pdev = &gpu, .dev = &gpu.dev, .owner = &owner };
+    removal_releases_file = close_in_removal;
     assert(!nv_rs_rmapi_kernel_open_gpu(0x100, &old_at));
     assert(!nv_rs_rmapi_gpu_open_index(1, NULL, &old_file));
     assert(gpu.dev.usage == 2 * held && node->pm_refs == 2 * held);
-    remove_gpu(node);
+    nv_rs_rmapi_node_gpu_remove_dev(0, 1, 0, &gpu);
+    assert(!node->live && node->pm_refs == 0);
     assert(gpu.dev.usage == 0);                     /* neither keeps the unbound device awake */
     node->live = true;
     node->pdev = &gpu;
@@ -163,7 +189,8 @@ static void rebind(u32 mode)
     assert(!nv_rs_rmapi_gpu_open_index(1, NULL, &new_file));
     assert(at != old_at && gpu.dev.usage == 2 * held);
     nv_rs_rmapi_kernel_close_gpu(old_at);
-    assert(!nv_rs_rmapi_release(NULL, &old_file));
+    if (!close_in_removal)
+        assert(!nv_rs_rmapi_release(NULL, &old_file));
     assert(gpu.dev.usage == 2 * held && node->pm_refs == 2 * held);
     nv_rs_rmapi_kernel_close_gpu(at);
     assert(gpu.dev.usage == held);
@@ -234,7 +261,7 @@ static void run(u32 mode)
     assert(node->pm_refs == 0 && node->runtime_start_users == 0);
 }
 
-int main(void) { run(0); run(1); run(2); rebind(0); rebind(1); rebind(2); return 0; }
+int main(void) { run(0); run(1); run(2); for (u32 m = 0; m < 3; m++) { rebind(m, 0); rebind(m, 1); } return 0; }
 """
 
 
@@ -250,11 +277,6 @@ def run():
 class EarlyKernelOpenPmTest(unittest.TestCase):
     def test_early_open_holds_a_usage_reference_after_attach(self):
         run()
-
-    def test_removal_drops_the_references_of_every_open(self):
-        removal = function("static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct pci_dev *pdev)\n{")
-        self.assertIn("pm_refs = atomic_xchg(&nv_rs_rmapi_gpu_nodes[minor].pm_refs, 0);", removal)
-        self.assertRegex(removal, r"while \(owner && pm_refs-- > 0\)\n\s+pm_runtime_put_noidle\(dev\);")
 
 
 if __name__ == "__main__":
