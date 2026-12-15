@@ -72,6 +72,10 @@ BLOCKS, THREADS = 4096, 256
 ck(cu.cuInit(0), "cuInit")
 dev, ctx, mod, fn, buf = C.c_int(), C.c_void_p(), C.c_void_p(), C.c_void_p(), C.c_uint64()
 ck(cu.cuDeviceGet(C.byref(dev), 0), "cuDeviceGet")
+# identity for the paired logger: the PCI address of the device this helper really loads
+_bus = C.create_string_buffer(32)
+ck(cu.cuDeviceGetPCIBusId(_bus, 32, dev), "cuDeviceGetPCIBusId")
+print(f"gpu_load pci_bus_id={_bus.value.decode()}", flush=True)
 ck(cu.cuCtxCreate_v2(C.byref(ctx), 0, dev), "cuCtxCreate")
 ck(cu.cuModuleLoadData(C.byref(mod), PTX), "cuModuleLoadData")
 ck(cu.cuModuleGetFunction(C.byref(fn), mod, b"spin"), "cuModuleGetFunction")

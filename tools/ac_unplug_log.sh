@@ -2,14 +2,24 @@
 # Record what the STOCK nvidia driver does when AC is unplugged under GPU load (issue #753, step 4 baseline).
 # Read-only apart from the optional load command; never touches nvidia_rs, sysfs resets or module state.
 #
-# usage: bash tools/ac_unplug_log.sh [-d SECONDS] [-i INTERVAL] [-- LOAD_CMD ARGS...]
-#   e.g. bash tools/ac_unplug_log.sh -d 120 -- python3 tools/gpu_load.py 110
+# usage: bash tools/ac_unplug_log.sh [-d SECONDS] [-i INTERVAL] [-P -- LOAD_CMD ARGS...]
+#   e.g. bash tools/ac_unplug_log.sh -d 120 -P -- python3 tools/gpu_load.py 110
 # Start it on AC, wait for "UNPLUG NOW", pull the adapter, wait for the end, replug.
-# Output: reports/ac-unplug-stock/<timestamp>.XXXXXX/ (synced to disk every sample, survives a power-off).
+# -P (paired capture, off by default; a LOAD_CMD without it is refused) runs nvidia-smi queries while the load
+#    uses the GPU. AGENTS.md section 2 requires checking each driver-opening command's result before starting
+#    the next, and paired mode overlaps them: a wedged driver can strand both callers. NEVER use -P on geodd03;
+#    it is for the stock-driver laptop baseline only. A custom LOAD_CMD gets no deadline from this logger (only the
+#    capture window and a bounded group cleanup), and its GPU identity is verified only if it prints
+#    "pci_bus_id=<bdf>" (tools/gpu_load.py does); otherwise the report says "identity not verified".
+# Output: reports/ac-unplug-stock/<timestamp>.XXXXXX/. samples.csv is synced after every sample; the event logs
+#    (ACPI, udev, kernel, AC transitions) are synced once at the end, after the helpers have stopped.
 set -u
-DUR=90 INT=0.5
-while getopts d:i: o; do case $o in d) DUR=$OPTARG;; i) INT=$OPTARG;; *) exit 2;; esac; done
+DUR=90 INT=0.5 PAIRED=0
+while getopts d:i:P o; do case $o in d) DUR=$OPTARG;; i) INT=$OPTARG;; P) PAIRED=1;; *) exit 2;; esac; done
 shift $((OPTIND - 1)); [ "${1:-}" = -- ] && shift
+if [ $# -gt 0 ] && [ "$PAIRED" != 1 ]; then
+  echo "a LOAD_CMD needs -P (paired capture overlaps nvidia-smi with the load; never on geodd03, see the header)" >&2; exit 2
+fi
 # decimal only (a leading 0 would be read as octal by bash arithmetic), 1..86400 s
 case $DUR in ''|*[!0-9]*) echo "-d needs integer seconds"; exit 2;; esac
 DUR=$((10#$DUR))
@@ -80,9 +90,20 @@ sync
 PIDS=()
 LOAD_PID=""
 LOAD_PGID=""  # survives the leader being reaped: workers of the group may outlive it
+LOAD_T0=0
+# lowercase last 12 chars of a PCI bus id: "00000000:01:00.0" and "0000:01:00.0" compare equal
+norm_bdf() { local b=${1,,}; echo "${b: -12}"; }
+# the group id may have been recycled for an unrelated process: signal only a group with a member of the
+# session our setsid created (sid == pgid) that started no earlier than the launch
+group_ours() {
+  ps -o sid=,etimes= -g "$1" 2>/dev/null | awk -v g="$1" -v max="$((SECONDS - LOAD_T0 + 2))" '$1==g && $2<=max {f=1} END{exit !f}'
+}
 # TERM, short grace, then KILL, then reap: a workload ignoring TERM must not hang cleanup
 stop_group() {
   local pid=$1 i
+  if kill -0 -- -"$pid" 2>/dev/null && ! group_ours "$pid"; then
+    echo "process group $pid has no member of our load session (id reused?): not signalling it" >&2; return 0
+  fi
   # the group, not just the leader: a wrapper may exit while its worker keeps loading the GPU
   # before the child has run setsid its group does not exist yet: fall back to the pid while we still own it
   kill -TERM -- -"$pid" 2>/dev/null || { [ "${LOAD_PID:-}" = "$pid" ] && kill -TERM "$pid" 2>/dev/null; } || return 0
@@ -96,15 +117,20 @@ stop_group() {
   echo "load group $pid still alive 5 s after KILL (unkillable?): verify the GPU is idle before retrying" >&2
   return 1
 }
-cleanup() {
-  local p bad=0
-  if [ -n "$LOAD_PGID" ]; then stop_group "$LOAD_PGID" || bad=1; LOAD_PGID=""; LOAD_PID=""; fi
+stop_helpers() {
+  local p
   for p in "${PIDS[@]}"; do
     kill -TERM "$p" 2>/dev/null || continue
     sleep 0.1
     kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null
     wait "$p" 2>/dev/null || true
   done
+  PIDS=()
+}
+cleanup() {
+  local bad=0
+  if [ -n "$LOAD_PGID" ]; then stop_group "$LOAD_PGID" || bad=1; LOAD_PGID=""; LOAD_PID=""; fi
+  stop_helpers
   [ "$bad" -eq 0 ] || exit 1  # an unkillable load must not end in a success status
 }
 trap cleanup EXIT
@@ -120,9 +146,31 @@ sleep 1
 helpers_alive || { echo "a logger helper (acpi_listen/udevadm/journalctl) exited at start; see $OUT/*.log" >&2; sync; exit 1; }
 if [ $# -gt 0 ]; then
   health_gate || { sync; exit 1; }  # the baseline and the delay above come first; re-check before the workload opens the GPU
+  if ! SMI_BUS=$(B nvidia-smi -i "$GPU_IDX" --query-gpu=pci.bus_id --format=csv,noheader 2>&1); then
+    echo "nvidia-smi bus id query failed: $SMI_BUS" >&2; sync; exit 1
+  fi
+  SMI_BUS=${SMI_BUS%%$'\n'*}
+  health_gate || { sync; exit 1; }
+  LOAD_T0=$SECONDS
   setsid "$@" > "$OUT/load.log" 2>&1 &
   LOAD_PID=$!; LOAD_PGID=$LOAD_PID
   echo "load pid $LOAD_PID: $*"
+  # the load must report which GPU it really uses (gpu_load.py prints pci_bus_id=<bdf>); wait up to 30 s
+  LOAD_BUS=""
+  for i in $(seq 150); do
+    LOAD_BUS=$(grep -o 'pci_bus_id=[0-9a-fA-F:.]*' "$OUT/load.log" 2>/dev/null | head -1)
+    [ -z "$LOAD_BUS" ] && kill -0 "$LOAD_PID" 2>/dev/null || break
+    sleep 0.2
+  done
+  LOAD_BUS=${LOAD_BUS#pci_bus_id=}
+  if [ -z "$LOAD_BUS" ]; then
+    echo "gpu identity not verified: nvidia-smi sampled $SMI_BUS, the load did not report a bus id" | tee -a "$OUT/before.txt" >&2
+  elif [ "$(norm_bdf "$LOAD_BUS")" != "$(norm_bdf "$SMI_BUS")" ]; then
+    echo "gpu mismatch: nvidia-smi samples $SMI_BUS but the load runs on $LOAD_BUS" | tee -a "$OUT/before.txt" >&2
+    sync; exit 1
+  else
+    echo "gpu identity verified: $SMI_BUS (nvidia-smi) == $LOAD_BUS (load)" >> "$OUT/before.txt"
+  fi
 fi
 
 Q=timestamp,power.draw,power.limit,power.max_limit,clocks.sm,clocks.mem,pstate,temperature.gpu,utilization.gpu,clocks_throttle_reasons.active
@@ -133,6 +181,8 @@ check_load() {
     wait "$LOAD_PID"
     load_rc=$?
     LOAD_PID=""
+    # leader reaped and nobody left in the group: forget the id so a recycled one is never signalled
+    kill -0 -- -"$LOAD_PGID" 2>/dev/null || LOAD_PGID=""
     if [ "$load_rc" -ne 0 ]; then
       echo "load exited with status $load_rc" >&2
       sync; exit 1
@@ -167,15 +217,20 @@ while [ "$(date +%s)" -lt "$END" ]; do
   [ "$rem" -gt 0 ] || break
   sleep "$(awk -v i="$INT" -v r="$rem" 'BEGIN { print (i < r ? i : r) }')"
 done
-# the load's own exit status counts: give it a bounded moment to finish, then check it
-for i in $(seq 150); do [ -n "$LOAD_PID" ] && kill -0 "$LOAD_PID" 2>/dev/null || break; sleep 0.2; done
-check_load
-[ -z "$LOAD_PID" ] || echo "warning: load still running at the end of the capture; its exit status is unknown" >&2
 helpers_alive || { echo "a logger helper exited before the end; capture incomplete" >&2; sync; exit 1; }
 health_gate || { sync; exit 1; }
 if ! { date -Is; B nvidia-smi -i "$GPU_IDX" -q -d POWER,CLOCK,PERFORMANCE; } > "$OUT/after.txt" 2>&1; then
   echo "final nvidia-smi report incomplete (see $OUT/after.txt): capture is missing its last GPU snapshot" >&2
   sync; exit 1
 fi
+# last step that touches the GPU is done: collect the load's exit status once, after it
+for i in $(seq 150); do [ -n "$LOAD_PID" ] && kill -0 "$LOAD_PID" 2>/dev/null || break; sleep 0.2; done
+if [ -n "$LOAD_PID" ] && kill -0 "$LOAD_PID" 2>/dev/null; then
+  echo "load still running after the final report: its result is unknown, stopping it; run FAILED" >&2
+  stop_group "$LOAD_PGID"; sync; exit 1
+fi
+check_load # exits 1 on a nonzero status; a load collected earlier had status 0
+# stop and reap the helpers first so their logs are complete, then flush everything
+stop_helpers
 sync "$OUT"/* || { echo "final flush of $OUT to disk failed" >&2; exit 1; }
 echo "done: $OUT"
