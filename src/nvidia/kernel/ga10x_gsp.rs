@@ -3483,8 +3483,8 @@ impl Ga10xGsp {
         // on Ampere/Ada/Hopper/Blackwell (`_nv030373rm`). When bit 0 is set (and not a PRI error
         // word `0xbadf****`), display is fused off (e.g. headless Ada L4, H100) so skip
         // reading `0x625f04` (which would return a PRI error word and trigger `BadLayout`).
-        // GA100 reads no fuse and has no display (stock `gpuFuseSupportsDisplay_d69453`).
-        let disp_fused_off = fw::display_fused_off(self.fw_family, |r| self.rd(r));
+        // GA100, GB20B and GB20C read no fuse.
+        let disp_fused_off = fw::display_fused_off(&self.boot_id, |r| self.rd(r));
         self.display_fused_off = disp_fused_off;
         let vga = if disp_fused_off {
             0

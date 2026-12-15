@@ -24,6 +24,7 @@ use super::gsp_rpc::{
     MCTP_HEADER_VERSION_1, MCTP_MAGIC, MCTP_MSG_HEADER_VENDOR_ID_NV, MSG_ELEM_HDR_620_NO_ENC,
     NVDM_TYPE_RM_RPC,
 };
+use crate::gpu::chip_arch::{ArchFamily, BootId};
 use crate::gpu::gsp_boot::{GspFirmwareChipFamily, GspFwWprMeta};
 
 pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
@@ -82,9 +83,17 @@ pub const fn never_has_display(family: GspFirmwareChipFamily) -> bool {
 /// NV_PDISP_VGA_WORKSPACE_BASE (0x625f04) and the VGA workspace is the last MiB of FB.
 /// NV_FUSE_STATUS_OPT_DISPLAY is 0x21c04 on Turing and 0x820c04 on Ampere and later; bit 0 set
 /// (and not a PRI error) is fused off. GA100 reads no fuse: stock `gpuFuseSupportsDisplay_d69453`.
-pub fn display_fused_off(family: GspFirmwareChipFamily, mut read: impl FnMut(u32) -> u32) -> bool {
+/// Nor do GB20B and GB20C, where the stock function is the constant NV_TRUE (`_nv005980rm`, 0xbf51fd).
+pub fn display_fused_off(boot: &BootId, mut read: impl FnMut(u32) -> u32) -> bool {
+    let family = GspFirmwareChipFamily::from_boot_id(boot);
     if !has_display(family) {
         return true;
+    }
+    if matches!(
+        (boot.arch_family(), boot.implementation),
+        (Some(ArchFamily::Blackwell2), 0xb | 0xc)
+    ) {
+        return false;
     }
     let reg = if is_turing(family) {
         crate::gpu::display::REG_FUSE_STATUS_OPT_DISPLAY
@@ -704,8 +713,7 @@ type Bar1Result = core::result::Result<(), i32>;
 
 impl Bar1Invalidate {
     /// One arch dispatch for the root write and any later BAR1 invalidate.
-    pub const fn from_boot(chip: crate::gpu::chip_arch::BootId) -> Self {
-        use crate::gpu::chip_arch::ArchFamily;
+    pub const fn from_boot(chip: BootId) -> Self {
         match chip.arch_family() {
             Some(ArchFamily::Turing) => Self::Turing,
             // GA100 (implementation 0) keeps the generic invalidate. GA10x does not.
@@ -2997,7 +3005,7 @@ pub const fn pci_config_mirror_for_family(
 /// [`pci_config_mirror_for_family`] for a decoded boot ID. `GspFirmwareChipFamily::from_boot_id`
 /// folds Rubin (arch `0x1c`) into `Gb20x`, but 580.178.04 has no Rubin, so the GB20x evidence
 /// does not cover it and Rubin keeps `(0, 0)`.
-pub const fn pci_config_mirror_for_boot(boot: &crate::gpu::chip_arch::BootId) -> (u32, u32) {
+pub const fn pci_config_mirror_for_boot(boot: &BootId) -> (u32, u32) {
     if matches!(
         boot.arch_family(),
         Some(crate::gpu::chip_arch::ArchFamily::Rubin)
@@ -3664,24 +3672,42 @@ mod tests {
 
     #[test]
     fn display_fused_off_reads_no_fuse_on_ga100() {
-        use GspFirmwareChipFamily::*;
+        let chip = |boot42| BootId::from_pmc_boot(0, boot42);
+        let (tu102, tu116) = (chip(0x1620_00a1), chip(0x1680_00a1));
         // stock gpuFuseSupportsDisplay_d69453: GA100 reads no fuse and has no display
-        assert!(display_fused_off(Ga100, |r| panic!("GA100 read {r:#x}")));
+        assert!(display_fused_off(&chip(0x1700_00a1), |r| panic!(
+            "GA100 read {r:#x}"
+        )));
+        for gb20b_gb20c in [0x1bb0_00a1, 0x1bc0_00a1] {
+            assert!(!display_fused_off(&chip(gb20b_gb20c), |r| panic!(
+                "read {r:#x}"
+            )));
+        }
         let fuse = |reg: u32, v: u32| {
             move |r: u32| {
                 assert_eq!(r, reg);
                 v
             }
         };
-        assert!(!display_fused_off(Tu10x, fuse(0x2_1c04, 0)));
-        assert!(!display_fused_off(Tu10x, fuse(0x2_1c04, 0xbadf_1101)));
-        assert!(display_fused_off(Tu10x, fuse(0x2_1c04, 1)));
-        assert!(display_fused_off(Tu11x, fuse(0x2_1c04, 1)));
-        for f in [Ga10x, Ad10x, Gh100, Gb20x] {
-            assert!(display_fused_off(f, fuse(0x82_0c04, 1)), "{f:?}");
-            assert!(!display_fused_off(f, fuse(0x82_0c04, 0)), "{f:?}");
+        assert!(!display_fused_off(&tu102, fuse(0x2_1c04, 0)));
+        assert!(!display_fused_off(&tu102, fuse(0x2_1c04, 0xbadf_1101)));
+        assert!(display_fused_off(&tu102, fuse(0x2_1c04, 1)));
+        assert!(display_fused_off(&tu116, fuse(0x2_1c04, 1)));
+        for boot42 in [
+            0x1720_00a1,
+            0x1960_00a1,
+            0x1800_00a1,
+            0x1ab0_00a1,
+            0x1b20_00a1,
+        ] {
+            let f = &chip(boot42);
+            assert!(display_fused_off(f, fuse(0x82_0c04, 1)), "{boot42:#x}");
+            assert!(!display_fused_off(f, fuse(0x82_0c04, 0)), "{boot42:#x}");
             // a PRI error with bit 0 set is not fused off
-            assert!(!display_fused_off(f, fuse(0x82_0c04, 0xbadf_1101)), "{f:?}");
+            assert!(
+                !display_fused_off(f, fuse(0x82_0c04, 0xbadf_1101)),
+                "{boot42:#x}"
+            );
         }
     }
 

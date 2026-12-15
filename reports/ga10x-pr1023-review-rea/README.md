@@ -96,5 +96,4 @@ work on hardware that is gone, and the next GPU at the same address must not run
 - everything else (GA100, GH100, GB100, GB102, GB110, GB112): `.text+0xbfb400`, returns 0.
 
 `never_has_display` is this last group. Only the display capability reported to KMS (`query_gpu_hw_facts`) uses it;
-runtime PM does not look at it. The boot memory layout does not: its
-`has_display` input is unchanged by this PR.
+runtime PM and the boot memory layout do not. The layout is unchanged by this PR, except that GB20B and GB20C no longer read the fuse (`display_fused_off`).

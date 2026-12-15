@@ -3291,6 +3291,53 @@ mod tests {
         PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
     };
 
+    /// PMC_BOOT_42 and what the closed driver's `gpuFuseSupportsDisplay` (`_nv005980rm`) does on that chip.
+    #[test]
+    fn the_display_fact_follows_the_chip_and_its_fuse() {
+        use nv_rs_abi::{CardInfo, Wire};
+        use nv_rs_core::{gpu::{chip_arch::BootId, gsp_boot::GspFirmwareChipFamily}, rmapi::{gpu::GpuFacts, system::Gpu}};
+        const GPU_ID: u32 = 0xec00_0112;
+        #[derive(Clone, Copy)]
+        enum Stock { ReadsFuse, Never, Always }
+        use Stock::*;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        for (boot42, stock) in [
+            (0x1700_00a1, Never),     // GA100
+            (0x1720_00a1, ReadsFuse), // GA102
+            (0x1800_00a1, Never),     // GH100
+            (0x1960_00a1, ReadsFuse), // AD106
+            (0x1a00_00a1, Never),     // GB100
+            (0x1a20_00a1, Never),     // GB102
+            (0x1a30_00a1, Never),     // GB110
+            (0x1a40_00a1, Never),     // GB112
+            (0x1ab0_00a1, ReadsFuse), // GB10B
+            (0x1b20_00a1, ReadsFuse), // GB202
+            (0x1bb0_00a1, Always),    // GB20B
+            (0x1bc0_00a1, Always),    // GB20C
+        ] {
+            for fuse in [0u32, 1] {
+                let rm = crate::rmapi_node::test_rmapi_node();
+                let node = unsafe { &mut *rm.node };
+                let mut card = CardInfo::decode(&[0; CardInfo::SIZE]).unwrap();
+                card.gpu_id = GPU_ID;
+                let facts = Some(GpuFacts::new(boot42, 0x2204_10de, 0, 0));
+                node.gpus.add(Gpu { card, extra: 0, excluded: false, attached: None, facts, opens: 0 }).unwrap();
+                let mut gsp = crate::ga10x_gsp::alloc_state().unwrap();
+                let gsp = gsp.get();
+                let boot = BootId::from_pmc_boot(0, boot42);
+                gsp.fw_family = GspFirmwareChipFamily::from_boot_id(&boot);
+                gsp.display_fused_off = fw::display_fused_off(&boot, |_| fuse);
+                let facts = with_test_control_gpu(GPU_ID, gsp, || unsafe { crate::rmapi_node::query_gpu_hw_facts(GPU_ID) });
+                let present = match stock {
+                    ReadsFuse => fuse == 0,
+                    Never => false,
+                    Always => true,
+                };
+                assert_eq!(facts.unwrap().1 & 1 == 0, present, "{boot42:#x} fuse={fuse}");
+            }
+        }
+    }
+
     #[test]
     fn gr_header_probe_keeps_default_for_a_short_success_reply() {
         let mut reply = [0; RM_CONTROL_HEADER_BYTES - 1];

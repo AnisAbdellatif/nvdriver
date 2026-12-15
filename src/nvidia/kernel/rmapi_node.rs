@@ -5110,43 +5110,6 @@ pub(crate) fn lock_test_engine_pool() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
-fn the_display_fact_follows_the_chip_and_its_fuse() {
-    use nv_rs_abi::Wire;
-    use nv_rs_core::{gpu::{chip_arch::BootId, gsp_boot::GspFirmwareChipFamily}, rmapi::gpu::GpuFacts};
-    const GPU_ID: u32 = 0xec00_0112;
-    let _lock = lock_test_engine_pool();
-    // PMC_BOOT_42, whether the closed driver reads the display fuse (`_nv005980rm`) or returns a constant 0
-    for (boot42, reads_fuse) in [
-        (0x1700_00a1, false), // GA100
-        (0x1720_00a1, true),  // GA102
-        (0x1800_00a1, false), // GH100
-        (0x1960_00a1, true),  // AD106
-        (0x1a00_00a1, false), // GB100
-        (0x1a20_00a1, false), // GB102
-        (0x1a30_00a1, false), // GB110
-        (0x1a40_00a1, false), // GB112
-        (0x1ab0_00a1, true),  // GB10B
-        (0x1b20_00a1, true),  // GB202
-    ] {
-        for fused_off in [false, true] {
-            let rm = test_rmapi_node();
-            let node = unsafe { &mut *rm.node };
-            let mut card = CardInfo::decode(&[0; CardInfo::SIZE]).unwrap();
-            card.gpu_id = GPU_ID;
-            let facts = Some(GpuFacts::new(boot42, 0x2204_10de, 0, 0));
-            node.gpus.add(Gpu { card, extra: 0, excluded: false, attached: None, facts, opens: 0 }).unwrap();
-            let mut gsp = crate::ga10x_gsp::alloc_state().unwrap();
-            let gsp = gsp.get();
-            gsp.fw_family = GspFirmwareChipFamily::from_boot_id(&BootId::from_pmc_boot(0, boot42));
-            gsp.display_fused_off = fused_off;
-            let fuse = crate::ga10x::with_test_control_gpu(GPU_ID, gsp, || unsafe { query_gpu_hw_facts(GPU_ID) }).unwrap().1;
-            assert_eq!(fuse & 1 == 0, reads_fuse && !fused_off, "{boot42:#x} fused_off={fused_off}");
-        }
-    }
-}
-
-#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
-#[test]
 fn rmapi_shutdown_refuses_to_drop_the_node_with_unresolved_engine_retirement() {
     const GPU_ID: u32 = 0xec00_0111;
     let _lock = lock_test_engine_pool();
