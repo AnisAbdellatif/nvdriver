@@ -1082,7 +1082,7 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) -> bool {
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
         // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
         // stale PTEs in a reused root page.
-        if g.mem.flush_and_invalidate(root, true).is_ok() {
+        if g.mem.flush_for_release(root).is_ok() {
             retire_vas(g, root, space_id);
         } else {
             record_unretired_vas(g, root, space_id);
@@ -1127,7 +1127,7 @@ fn retire_ctx_maps(g: &mut Ga10xGpu, root: u64, maps: &[(u64, u64)]) -> bool {
             off += 0x1000;
         }
     }
-    g.mem.flush_and_invalidate(0, true).is_ok()
+    g.mem.flush_for_release(0).is_ok()
 }
 
 /// Frees the video memory `bufs` `(pa, size)` (0 entries: none) once `retired`; otherwise leaks it
@@ -3178,7 +3178,7 @@ mod tests {
                 assert_eq!(invalidates() == 1, stuck != fw::VF_MMU_INVALIDATE, "{stuck:#x}");
                 assert_eq!(g.mem.test_page_used(BUF), stuck != 0, "{stuck:#x}");
                 set_stuck(0);
-                // outside a batch a failure says nothing about the next release
+                // once the GPU answers again, the next release frees its buffers
                 let t = &mut g.objs.tsg[0];
                 (t.handle, t.client, t.ctx_promoted) = (1, CLIENT, true);
                 (t.ctx, t.ctx_size) = ([BUF + 0x1000, 0, 0], [0x1000, 0, 0]);

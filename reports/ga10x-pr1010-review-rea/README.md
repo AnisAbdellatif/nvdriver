@@ -135,8 +135,8 @@ Every call in `uvm_node.rs` that reaches changed code for a managed range, on a 
 
 | call | before (master) | after (this PR) | on failure before / after |
 |---|---|---|---|
-| `flush_gpu_tlb`, `flush_gpu_tlb_trylock` in `free_managed_range_slot`, the drain, the mmap flush, the failed-mmap flush, `managed_unmap_gpu`, prefetch | invalidate, upgrade form | FB flush, invalidate in downgrade form (also when the FB flush failed), L2 evict if GPU-cached sysmem was ever mapped | result dropped, pages freed / the same. The invalidate is issued in the same cases, and the downgrade form also waits for the GPU's outstanding writes. Not worse |
-| the same calls, time under the locks on a stuck GPU | up to 200 ms | plus up to 100 ms (FB flush), and 4 s for the first stuck L2 evict, then 10 ms each (a stuck FB flush: 100 ms the first time, then 10 ms each; repeated stuck invalidates 10 ms each instead of 200 ms) | longer first wait, **worse** for latency only |
+| `flush_gpu_tlb`, `flush_gpu_tlb_trylock` in `free_managed_range_slot`, the drain, the mmap flush, the failed-mmap flush, `managed_unmap_gpu`, prefetch | invalidate, upgrade form | FB flush, invalidate in downgrade form (also when the FB flush failed), L2 evict if GPU-cached sysmem was ever mapped | result dropped, pages freed / the same. The invalidate is issued in the same cases (the wait before it keeps its 200 ms here), and the downgrade form also waits for the GPU's outstanding writes. Not worse |
+| the same calls, time under the locks on a stuck GPU | up to 200 ms | plus up to 100 ms (FB flush), and, once GPU-cached sysmem was mapped, 10 to 100 ms for the FB flush before the L2 evict and 4 s for the first stuck evict, then 10 ms each | longer wait, **worse** for latency only |
 | `flush_gpu_tlb_completed` in a 2 MiB split during an eager mmap, a prefetch or a migrate | fails if the invalidate timed out | also fails if the FB flush or the L2 evict timed out | mmap fails with `NO_MEMORY`, its pages are freed before the flush / the same. Fails **more often**; the pages were mapped only inside that mmap. Prefetch and migrate return `NO_MEMORY` and free no page |
 | `flush_tlb_checked`, `ensure_tlb_clean` (external maps and unmaps mark the tree; prefetch, migrate and `set_page_directory` check the mark) | fails if the invalidate timed out | also fails if the FB flush or the L2 evict timed out | eager mmap refused (`BUSY_RETRY`) and faults of that tree cancelled, prefetch, migrate and page-directory registration refused, until a checked flush completes / the same. Happens **more often**; no page is freed |
 
@@ -151,10 +151,13 @@ Every call in `uvm_node.rs` that reaches changed code for a managed range, on a 
   allocation takes its entries back and the object is dropped on both routes (`NV_ESC_RM_ALLOC` and
   `NV_ESC_RM_VID_HEAP_CONTROL`); before, the second one kept the object and its VA range after an error. The media
   context is reasoned only: no test runs it with a stuck register.
-- A stuck FB flush costs 100 ms and a stuck invalidate 200 ms of busy-waiting under the node lock. After one timed out, the
-  next of its kind waits 10 ms (`STUCK_RETRY_US`, the rule L2 already had) until one completes, so freeing many objects
-  on a stuck GPU no longer pays the full limit for each. Not a stock limit; a shorter wait can only keep
-  more memory or refuse a map more often.
+- A stuck FB flush costs 100 ms and a stuck invalidate 200 ms of busy-waiting under the node lock. When a channel group or
+  a space is released (`flush_for_release`), the next of its kind after a timeout waits 10 ms (`STUCK_RETRY_US`, the rule
+  L2 already had) until one completes, so a release of many objects on a stuck GPU pays the full limits once. Not a stock limit.
+  These two callers keep the memory when it fails. The invalidate is written only after the previous one finished, so the short
+  wait can skip it; every other caller keeps the full limits, because some free their pages whatever the result.
+- The total for a GPU that never answers is still long: 256 channel groups and 256 spaces at 20 ms each are about 11 s
+  (calculated, not measured), against about 154 s with the full limits.
 
 Buffers kept after a failure (`free_or_leak`) are a known limit. At most one Falcon buffer or three GR buffers stay per
 failed release. They are in the kernel-side area, which is fixed at boot:

@@ -350,6 +350,12 @@ impl Ga10xMem {
     /// updated instance memory, zeroed VRAM, and page tables before consumption or `tlb_invalidate()`.
     /// Returns `Err(ETIMEDOUT)` if the flush busy bits remain set after polling.
     pub fn fb_flush(&self) -> Result<(), i32> {
+        self.fb_flush_within(false)
+    }
+
+    /// [`Self::fb_flush`]; `retry`: after a timeout wait only `STUCK_RETRY_US` until one completes.
+    /// For callers that keep the memory, or refuse the map, on an error.
+    fn fb_flush_within(&self, retry: bool) -> Result<(), i32> {
         let mut bar1_drained = false;
         if self.pt_wc {
             let mut dummy = 0u64;
@@ -359,7 +365,7 @@ impl Ga10xMem {
             let _ = self.regs.rd(PRAMIN);
         }
         self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
-        let stuck = self.fb_stuck.load(Ordering::Relaxed);
+        let stuck = retry && self.fb_stuck.load(Ordering::Relaxed);
         let done = fw::fb_flush_wait(
             fw::retry_limit_us(stuck, fw::FB_FLUSH_TIMEOUT_US),
             || self.regs.rd(fw::UFLUSH_FB_FLUSH),
@@ -388,11 +394,11 @@ impl Ga10xMem {
         // says nothing about L2. `end` is 0 until it completed.
         let end = Cell::new(0);
         let fb_flush = || {
-            self.fb_flush()?;
+            self.fb_flush_within(true)?;
             let limit_us = fw::retry_limit_us(
-            self.l2_stuck.load(Ordering::Relaxed),
-            fw::L2_CACHE_OP_TIMEOUT_US,
-        );
+                self.l2_stuck.load(Ordering::Relaxed),
+                fw::L2_CACHE_OP_TIMEOUT_US,
+            );
             end.set(crate::ga10x_gsp::now_ns() + limit_us * 1000);
             Ok(())
         };
@@ -753,8 +759,11 @@ impl Ga10xMem {
 
     // ---- TLB ----
 
-    fn invalidate_wait(&self) -> Result<(), i32> {
-        let limit_us = fw::retry_limit_us(self.tlb_stuck.load(Ordering::Relaxed), 200_000);
+    /// `retry`: as for [`Self::fb_flush_within`]. The command is written only after the previous one
+    /// finished, so a short wait can skip it: never for callers that free the pages on an error.
+    fn invalidate_wait(&self, retry: bool) -> Result<(), i32> {
+        let stuck = retry && self.tlb_stuck.load(Ordering::Relaxed);
+        let limit_us = fw::retry_limit_us(stuck, 200_000);
         let done = crate::ga10x_gsp::poll_busy(limit_us, || {
             self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0
         });
@@ -765,7 +774,7 @@ impl Ga10xMem {
     /// TLB invalidate of `pdb` (0 = every PDB) for PTE upgrades.
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
-        self.tlb_invalidate_inner(pdb, false)
+        self.tlb_invalidate_inner(pdb, false, false)
     }
 
     /// TLB invalidate of `pdb` (0 = every PDB) for PTE downgrades/unmaps/teardown, setting
@@ -776,7 +785,11 @@ impl Ga10xMem {
     // shortcut: one flag per GPU, not per mapping; track it per mapping if unmap cost shows up.
     #[inline(never)]
     pub fn tlb_invalidate_downgrade(&self, pdb: u64) -> Result<(), i32> {
-        self.tlb_invalidate_inner(pdb, true)?;
+        self.tlb_invalidate_downgrade_within(pdb, false)
+    }
+
+    fn tlb_invalidate_downgrade_within(&self, pdb: u64, retry: bool) -> Result<(), i32> {
+        self.tlb_invalidate_inner(pdb, true, retry)?;
         if self.l2_cached_sysmem.load(Ordering::Relaxed) {
             self.flush_l2_sysmem()?;
         }
@@ -796,7 +809,15 @@ impl Ga10xMem {
         flushed.and(invalidated)
     }
 
-    fn tlb_invalidate_inner(&self, pdb: u64, downgrade: bool) -> Result<(), i32> {
+    /// [`Self::flush_and_invalidate`] in its downgrade form, for a caller that frees many objects in
+    /// a row and keeps the memory of each one it failed for: a stuck GPU costs the full limits once.
+    #[inline(never)]
+    pub fn flush_for_release(&self, pdb: u64) -> Result<(), i32> {
+        let flushed = self.fb_flush_within(true);
+        flushed.and(self.tlb_invalidate_downgrade_within(pdb, true))
+    }
+
+    fn tlb_invalidate_inner(&self, pdb: u64, downgrade: bool, retry: bool) -> Result<(), i32> {
         let command = match (pdb == 0, downgrade) {
             (true, false) => fw::VfTlbInvalidate::AllPdbs,
             (false, false) => fw::VfTlbInvalidate::VideoPdb(pdb),
@@ -804,7 +825,7 @@ impl Ga10xMem {
             (false, true) => fw::VfTlbInvalidate::VideoPdbDowngrade(pdb),
         };
         command.issue(
-            || self.invalidate_wait(),
+            || self.invalidate_wait(retry),
             |reg, value| self.regs.wr(reg, value),
         )
     }
@@ -1992,7 +2013,7 @@ impl fw::Bar1RootIo for Ga10xMem {
     }
 
     fn invalidate_wait(&self) -> Result<(), i32> {
-        Ga10xMem::invalidate_wait(self)
+        Ga10xMem::invalidate_wait(self, false)
     }
 }
 
@@ -2121,7 +2142,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stuck_flush_or_invalidate_costs_its_full_limit_once_until_one_completes() {
+    fn a_release_on_a_stuck_gpu_costs_the_full_limit_once_until_one_completes() {
         with_regs(|| {
             let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
             let mem = mem.get();
@@ -2129,15 +2150,38 @@ mod tests {
                 (fw::UFLUSH_FB_FLUSH, fw::FB_FLUSH_TIMEOUT_US),
                 (fw::VF_MMU_INVALIDATE, 200_000),
             ] {
-                let run = || assert!(mem.flush_and_invalidate(0, true).is_err());
+                let run = || assert!(mem.flush_for_release(0).is_err());
                 for _ in 0..2 {
                     set_stuck(reg);
                     assert!(elapsed_us(run) > full_us, "{reg:#x}");
                     let retries = elapsed_us(|| (0..5).for_each(|_| run()));
                     assert!(retries < full_us, "{reg:#x} {retries}");
                     set_stuck(0);
-                    assert_eq!(mem.flush_and_invalidate(0, true), Ok(()));
+                    assert_eq!(mem.flush_for_release(0), Ok(()));
                 }
+            }
+        });
+    }
+
+    /// A caller that frees its pages whatever the result needs the command issued.
+    #[test]
+    fn a_late_invalidate_is_skipped_only_by_a_release() {
+        with_regs(|| {
+            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
+            let mem = mem.get();
+            // the previous invalidate is still busy for longer than the short limit: 1 ms or more per read
+            let reads = 3 * (fw::STUCK_RETRY_US / 1000) as u32;
+            for (issued, invalidate) in [
+                (0, &(|| mem.flush_for_release(0)) as &dyn Fn() -> Result<(), i32>),
+                (1, &|| mem.flush_and_invalidate(0, true)),
+                (1, &|| mem.tlb_invalidate(0)),
+                (1, &|| mem.tlb_invalidate_downgrade(0)),
+            ] {
+                set_stuck(0);
+                mem.tlb_stuck.store(true, Ordering::Relaxed);
+                set_busy(fw::VF_MMU_INVALIDATE, reads);
+                assert_eq!(invalidate().is_ok(), issued == 1);
+                assert_eq!(invalidates(), issued);
             }
         });
     }
