@@ -30,6 +30,9 @@ SMI_XML_END = "NV_PARITY_SMI_XML_END"
 HWMON_START = "NV_PARITY_HWMON_START"
 HWMON_END = "NV_PARITY_HWMON_END"
 
+# ga10x_cuda_smoke.py output: `NAME: OK ...`, `GA10X_CUDA_SMOKE_PASS`, `GA10X_CUDA_SMOKE_FAIL: <why>`.
+SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK)\b|(GA10X_CUDA_SMOKE_PASS)|(GA10X_CUDA_SMOKE_FAIL):?)\s*(.*)$")
+BASELINE_STOCK_VERSION = "580.178.04"  # the only stock driver this parity baseline is defined against
 GSP_UP_RE = re.compile(r"ga10x:\s*GSP-RM up:.*?result\s+([0-9a-fA-F]+)\s+")
 PARITY_LINE_RE = re.compile(r"^\s*(PASS|FAIL|SKIP)\s+([A-Za-z0-9_.:-]+)(?:\s+(.*))?$")
 
@@ -144,16 +147,22 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
     for raw_line in log_text.splitlines():
         s = raw_line.strip()
         m = PARITY_LINE_RE.match(s)
-        if m:
+        sm = None if m else SMOKE_LINE_RE.match(s)
+        if sm:
+            name = sm.group(1) or sm.group(3) or sm.group(4)
+            status, detail = ("FAIL" if sm.group(4) else "PASS"), sm.group(5).strip()
+            m = None
+        if m or sm:
             # Every occurrence is its own instance (per-GPU repeats of one check name must not
             # overwrite each other): name, name#2, name#3 ... in log order.
-            name = m.group(2)
+            if m:
+                name, status, detail = m.group(2), m.group(1), (m.group(3) or "").strip()
             key = name
             n = 1
             while key in checks:
                 n += 1
                 key = f"{name}#{n}"
-            checks[key] = {"status": m.group(1), "detail": (m.group(3) or "").strip()}
+            checks[key] = {"status": status, "detail": detail}
     gsp_match = GSP_UP_RE.search(log_text)
     gsp_init_ms = int(gsp_match.group(1), 16) if gsp_match else None
     return {
@@ -297,7 +306,7 @@ def _rvg() -> Any:
     return rvg
 
 
-def check_report_binding(report: Any, log_bytes: bytes, driver: str) -> None:
+def check_report_binding(report: Any, log_bytes: bytes, driver: str, allow_stock_version: bool = False) -> None:
     """Refuse a report that is not this arm's: wrong/missing driver, or a log it was not derived from."""
     import hashlib
     if isinstance(report, dict) and report.get("state") not in _rvg().FINAL_STATES:
@@ -309,6 +318,9 @@ def check_report_binding(report: Any, log_bytes: bytes, driver: str) -> None:
         raise ValueError(f"report does not declare driver={driver!r} (got {report.get('driver') if isinstance(report, dict) else None!r})")
     if driver == "stock" and not (isinstance(report.get("stock_module_version"), str) and report["stock_module_version"]):
         raise ValueError("stock report records no stock_module_version (read from the staged module, not the running driver)")
+    if driver == "stock" and report["stock_module_version"] != BASELINE_STOCK_VERSION and not allow_stock_version:
+        raise ValueError(f"stock baseline is {report['stock_module_version']}, not {BASELINE_STOCK_VERSION} "
+                         "(pass --allow-stock-version to compare against it knowingly)")
     want = report.get("log_sha256")
     if not isinstance(want, str) or hashlib.sha256(log_bytes).hexdigest() != want:
         raise ValueError("log does not match the report's log_sha256 (stale, replaced or foreign log)")
@@ -507,6 +519,7 @@ def run_vfio_arm(
     modparams: str,
     report_out: Path,
     log_out: Path,
+    allow_stock_version: bool = False,
 ) -> tuple[dict[str, Any], str]:
     cmd = [
         sys.executable,
@@ -541,7 +554,21 @@ def run_vfio_arm(
     # the parent accepts only a report carrying this run_id, so a stale or foreign report never counts.
     run_id = uuid.uuid4().hex
     cmd += ["--run-id", run_id]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    # Own session: a terminal Ctrl-C then reaches only this parent, which forwards the first signal and
+    # gives the runner its full stop time (it stops QEMU and publishes `interrupted`) before any KILL.
+    rvg = _rvg()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out_text, err_text = proc.communicate()
+    except rvg.Interrupted as exc:
+        proc.send_signal(exc.signum)
+        try:
+            proc.communicate(timeout=rvg.RUNNER_STOP_MAX_S)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            exc.note = f"runner KILLed by the parent after {rvg.RUNNER_STOP_MAX_S:.0f}s; QEMU may still be running"
+        raise
     try:
         report = json.loads(report_out.read_text())
     except (OSError, ValueError):
@@ -550,11 +577,11 @@ def run_vfio_arm(
         why = report.get("error") if isinstance(report, dict) and report.get("run_id") == run_id else None
         raise RuntimeError(
             f"run_vfio_guest.py ({driver}) produced no final report for run {run_id} (rc={proc.returncode}"
-            f"{', ' + why if why else ''}):\n{proc.stdout}\n{proc.stderr}"
+            f"{', ' + why if why else ''}):\n{out_text}\n{err_text}"
         )
     log_bytes = log_out.read_bytes() if log_out.is_file() else b""
     try:
-        check_report_binding(report, log_bytes, driver)
+        check_report_binding(report, log_bytes, driver, allow_stock_version)
     except ValueError as exc:
         raise RuntimeError(f"{driver} arm: {exc}") from exc
     return report, log_bytes.decode(errors="replace")
@@ -576,8 +603,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stock-log", default=None)
     ap.add_argument("--rust-report", default=None)
     ap.add_argument("--rust-log", default=None)
+    ap.add_argument("--allow-stock-version", action="store_true",
+                    help=f"accept a stock baseline other than {BASELINE_STOCK_VERSION} (recorded in the report)")
     ap.add_argument("-o", "--output", default=None, help="Output JSON report path")
     args = ap.parse_args(argv)
+
+    def stock_fields(s_rep: dict[str, Any]) -> dict[str, Any]:
+        v = s_rep.get("stock_module_version")
+        return {"stock_module_version": v, "stock_version_override": v != BASELINE_STOCK_VERSION}
 
     bdfs = list(args.bdf) if args.bdf else ["0000:b3:00.0"]
 
@@ -608,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
         s_logb, r_logb = s_log_path.read_bytes(), r_log_path.read_bytes()
         for rep_, logb_, drv_ in ((s_rep, s_logb, "stock"), (r_rep, r_logb, "rust")):
             try:
-                check_report_binding(rep_, logb_, drv_)
+                check_report_binding(rep_, logb_, drv_, args.allow_stock_version)
             except ValueError as exc:
                 ap.error(f"{drv_} side: {exc}")
             if not rep_.get("bdfs"):
@@ -621,7 +654,8 @@ def main(argv: list[str] | None = None) -> int:
         _refuse_bad_outputs(ap, [("-o", out_path)], [Path(args.stock_report), Path(args.rust_report), s_log_path, r_log_path])
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
-        def do_run() -> dict[str, Any]:            return {**compare_artifacts(s_rep, s_log, r_rep, r_log), "stock_module_version": s_rep.get("stock_module_version")}
+        def do_run() -> dict[str, Any]:
+            return {**compare_artifacts(s_rep, s_log, r_rep, r_log), **stock_fields(s_rep)}
     else:
         # An explicit override that does not exist must not silently fall back to a default baseline.
         if args.romfile and not Path(args.romfile).is_file():
@@ -632,6 +666,9 @@ def main(argv: list[str] | None = None) -> int:
         out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
         if not args.cmd and len(bdfs) > 1:
             ap.error("the default workload exercises only the first GPU; pass --cmd for several --bdf")
+        why = _rvg().root_refusal()
+        if why:
+            ap.error(why)
         workload_cmd = args.cmd or resolve_default_workload_cmd()
         probe_cmd = build_guest_probe_command(workload_cmd)
         s_rep_path = ROOT / f"reports/vfio-parity-run-{tag}-stock.json"
@@ -658,6 +695,7 @@ def main(argv: list[str] | None = None) -> int:
                 modparams=args.modparams,
                 report_out=s_rep_path,
                 log_out=s_log_path,
+                allow_stock_version=args.allow_stock_version,
             )
             r_rep, r_log = run_vfio_arm(
                 "rust",
@@ -674,13 +712,13 @@ def main(argv: list[str] | None = None) -> int:
                 log_out=r_log_path,
             )
 
-            return compare_artifacts(s_rep, s_log, r_rep, r_log)
+            return {**compare_artifacts(s_rep, s_log, r_rep, r_log), **stock_fields(s_rep)}
 
     run_id = uuid.uuid4().hex
     try:
         diff_report = _rvg().run_lifecycle(
             out_path, run_id, {"bdfs": bdfs}, lambda: {**do_run(), "bdfs": bdfs},
-            handle_signals=False, tool="vfio_parity_diff")
+            tool="vfio_parity_diff")
     except ValueError as exc:  # -o refused (foreign file, link): nothing was published
         ap.error(f"-o {exc}")
     print(json.dumps(diff_report, indent=2))

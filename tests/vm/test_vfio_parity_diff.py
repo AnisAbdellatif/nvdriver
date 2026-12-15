@@ -45,6 +45,14 @@ SAMPLE_SMI_XML = """<?xml version="1.0" ?>
 """
 
 
+class _FakePopen:
+    def __init__(self, rc, out, err):
+        self.returncode, self._out, self._err = rc, out, err
+
+    def communicate(self, timeout=None):
+        return self._out, self._err
+
+
 class VfioParityDiffTests(unittest.TestCase):
     def test_compare_artifacts_ignores_volatile_fields_and_passes(self) -> None:
         stock_log = "\n".join([
@@ -444,22 +452,22 @@ class VfioParityDiffTests(unittest.TestCase):
                     body = {**json.loads(rep.read_text()), "run_id": run_id or rid, "state": state, "driver": driver,
                             "log_sha256": hashlib.sha256(log.read_bytes()).hexdigest()}
                     rep.write_text(json.dumps(body))
-                    return mock.Mock(returncode=3, stdout="child out", stderr="child err")
+                    return _FakePopen(3, "child out", "child err")
                 return run
 
             def untouched(cmd, **k):
-                return mock.Mock(returncode=2, stdout="", stderr="refused at validation")
+                return _FakePopen(2, "", "refused at validation")
             for name, side in (("stale report, child never wrote", untouched),
                                ("refused state", child("refused")),
                                ("foreign run_id", child("passed", run_id="other")),
                                ("wrong driver", child("passed", driver="rust"))):
-                with self.subTest(name), mock.patch.object(vdiff.subprocess, "run", side_effect=side):
+                with self.subTest(name), mock.patch.object(vdiff.subprocess, "Popen", side_effect=side):
                     with self.assertRaises(RuntimeError) as cm:
                         vdiff.run_vfio_arm("stock", ["0000:01:00.0"], "true", **args)
                 if side is untouched:
                     self.assertIn("refused at validation", str(cm.exception))
                     self.assertIn("rc=2", str(cm.exception))
-            with mock.patch.object(vdiff.subprocess, "run", side_effect=child("passed")):
+            with mock.patch.object(vdiff.subprocess, "Popen", side_effect=child("passed")):
                 got, _ = vdiff.run_vfio_arm("stock", ["0000:01:00.0"], "true", **args)
             self.assertEqual(got["state"], "passed")
 
@@ -489,7 +497,7 @@ class VfioParityDiffTests(unittest.TestCase):
 
     def test_live_mode_refuses_output_inside_stock_kmods_dir(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            with mock.patch.object(vdiff, "run_vfio_arm") as arm:
+            with mock.patch.object(vdiff, "run_vfio_arm") as arm, mock.patch.object(vdiff._rvg(), "root_refusal", return_value=None):
                 msg = self._cli(["--stock-kmods-dir", td, "-o", str(Path(td) / "diff.json")])
             arm.assert_not_called()
             self.assertIn("input directory", msg)
@@ -499,11 +507,81 @@ class VfioParityDiffTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "diff.json"
             out.write_text(json.dumps({"_nv_rs_output": rvg.OUTPUT_MARKER, "passed": True, "state": "passed"}))
-            with mock.patch.object(vdiff, "run_vfio_arm", side_effect=RuntimeError("child refused")):
+            with mock.patch.object(vdiff, "run_vfio_arm", side_effect=RuntimeError("child refused")), \
+                    mock.patch.object(rvg, "root_refusal", return_value=None):
                 with self.assertRaises(RuntimeError):
                     vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "-o", str(out)])
             r = json.loads(out.read_text())  # an old passed=true must not outlive a run that did not finish
             self.assertEqual((r["state"], r["passed"], r["error"]), ("refused", False, "child refused"))
+
+    def test_smoke_script_output_forms_are_recognised(self) -> None:
+        # The literal statements printed by tools/vm/ga10x_cuda_smoke.py.
+        ok = ("DEVICE: NVIDIA RTX sm_89 vram_mib=8188\nVEC_ADD_D2D_EVENT: OK elapsed_ms=0.123\nATOMIC_SUM: OK count=4096\n"
+              "PINNED_HOST_ASYNC: OK\nMULTIPROC_2X: OK [(1, 'OK'), (2, 'OK')]\nGA10X_CUDA_SMOKE_PASS\n")
+        got = vdiff.parse_workload_summary(ok)
+        self.assertEqual(got["counts"], {"pass": 4 + 1, "fail": 0, "skip": 0})
+        self.assertEqual(got["checks"]["ATOMIC_SUM"], {"status": "PASS", "detail": "count=4096"})
+        bad = vdiff.parse_workload_summary("ATOMIC_SUM: OK count=1\nGA10X_CUDA_SMOKE_FAIL: multiproc failed: []\n")
+        self.assertEqual(bad["checks"]["GA10X_CUDA_SMOKE_FAIL"]["status"], "FAIL")
+        tele = _smi_block("1530 MHz") + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\n"
+        okt = ok + tele
+        self.assertTrue(vdiff.compare_artifacts({"passed": True}, okt, {"passed": True}, okt)["passed"])
+        self.assertFalse(vdiff.compare_artifacts({"passed": True}, okt, {"passed": True}, okt + "GA10X_CUDA_SMOKE_FAIL: x\n")["passed"])
+
+    def test_stock_baseline_must_be_580_178_04_unless_overridden(self) -> None:
+        rep = {"state": "passed", "driver": "stock", "stock_module_version": "610.1", "log_sha256": __import__("hashlib").sha256(b"").hexdigest()}
+        with self.assertRaises(ValueError) as cm:
+            vdiff.check_report_binding(rep, b"", "stock")
+        self.assertIn("--allow-stock-version", str(cm.exception))
+        vdiff.check_report_binding(rep, b"", "stock", allow_stock_version=True)
+        vdiff.check_report_binding({**rep, "stock_module_version": "580.178.04"}, b"", "stock")
+
+    def test_override_and_version_are_recorded_in_the_diff_report(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (s, _sl), (r, _rl) = self._pair(p, s={"report_extra": {"stock_module_version": "610.1"}})
+            self.assertIn("--allow-stock-version", self._cli(self._co(s, r, "-o", str(p / "o.json"))))
+            self.assertEqual(self._cli(self._co(s, r, "--allow-stock-version", "-o", str(p / "o.json"))), "")
+            out = json.loads((p / "o.json").read_text())
+            self.assertEqual((out["stock_module_version"], out["stock_version_override"]), ("610.1", True))
+
+    def test_interrupt_forwards_the_signal_waits_then_reports_a_kill(self) -> None:
+        import signal as sg
+        rvg = vdiff._rvg()
+        calls = []
+
+        class Child:
+            returncode = None
+            def __init__(self, stuck): self.stuck, self.n = stuck, 0
+            def communicate(self, timeout=None):
+                self.n += 1
+                if self.n == 1:
+                    raise rvg.Interrupted(sg.SIGINT)
+                if timeout is not None and self.stuck:
+                    raise vdiff.subprocess.TimeoutExpired("x", timeout)
+                return "", ""
+            def send_signal(self, n): calls.append(("sig", n))
+            def kill(self): calls.append(("kill",))
+        args = dict(timeout=1, rombar_off=False, romfile=None, stock_kmods_dir=None, acpi_pr3=False,
+                    with_companions=False, modparams="", report_out=Path("/nonexistent/r"), log_out=Path("/nonexistent/l"))
+        for stuck, note in ((False, ""), (True, "KILLed")):
+            calls.clear()
+            kw = {}
+            with mock.patch.object(vdiff.subprocess, "Popen", side_effect=lambda cmd, **k: (kw.update(k), Child(stuck))[1]):
+                with self.assertRaises(rvg.Interrupted) as cm:
+                    vdiff.run_vfio_arm("stock", ["0000:01:00.0"], "true", **args)
+            self.assertTrue(kw["start_new_session"])
+            self.assertEqual(calls[0], ("sig", sg.SIGINT))
+            self.assertEqual(("kill",) in calls, stuck)
+            self.assertIn(note, cm.exception.note)
+        self.assertGreater(rvg.RUNNER_STOP_MAX_S, rvg.QEMU_TERM_WAIT_S + rvg.QEMU_KILL_WAIT_S)
+
+    def test_non_verdict_states_are_refused(self) -> None:
+        import hashlib
+        for st in ("errored", "timed_out", "interrupted", "refused", "started"):
+            rep = {"state": st, "driver": "rust", "log_sha256": hashlib.sha256(b"").hexdigest()}
+            with self.assertRaises(ValueError, msg=st):
+                vdiff.check_report_binding(rep, b"", "rust")
 
     def test_explicit_stock_fail_in_either_arm_invalidates_result(self) -> None:
         ok = {"passed": True}
