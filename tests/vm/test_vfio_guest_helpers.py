@@ -1501,6 +1501,12 @@ class SignalPolicyTests(unittest.TestCase):
             self.assertEqual(len(terms), 1)  # the timeout path's stop is the only one
             os.kill(cm.exception.pid, 9)
 
+    def test_output_naming_an_input_that_does_not_exist_yet_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kernel = Path(td) / "vm/vmlinuz"
+            why = vfio.alias_refusal([("--log-out", kernel)], [kernel])
+            self.assertIn("is also an input", why or "")
+
     def test_timed_out_host_step_kills_the_whole_process_group(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             pidf = Path(td) / "child.pid"

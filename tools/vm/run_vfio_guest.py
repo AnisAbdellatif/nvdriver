@@ -761,7 +761,8 @@ def alias_refusal(outputs: Sequence[Tuple[str, Path]], inputs: Sequence[Path]) -
                     or Path(os.path.abspath(out)) == Path(os.path.abspath(other)):
                 return f"{label} and {label2} name the same file ({out})"
         for inp in inputs:
-            if os.path.lexists(out) and os.path.lexists(inp) and os.path.samefile(out, inp):
+            if os.path.lexists(out) and os.path.lexists(inp) and os.path.samefile(out, inp) \
+                    or os.path.realpath(out) == os.path.realpath(inp):  # an input that does not exist yet (kernel cache)
                 return f"{label} {out} is also an input ({inp})"
             if os.path.isdir(inp) and Path(os.path.realpath(out)).is_relative_to(os.path.realpath(inp)):
                 return f"{label} {out} lies inside the input directory {inp}"
