@@ -1279,10 +1279,11 @@ def stage_pm_tmp():
     ready = os.path.join(dst, "ready")
     if os.path.exists(ready):
         # reuse only a tree this run made (owner file, also after the re-exec) or the staged run itself; an explicit
-        # GA10X_PM_TMPDIR left by an earlier run holds that run's script and libraries: stage again
+        # GA10X_PM_TMPDIR left by an earlier run holds that run's script and libraries (restaging over it is not
+        # supported: copytree fails on existing symlinks), so refuse it
         if owns_staging_tree(dst) or os.environ.get("GA10X_RAM_STAGED") == "1":
             return dst
-        os.unlink(ready)
+        raise RuntimeError(f"GA10X_PM_TMPDIR {dst} holds a staged tree from an earlier run: use an empty directory")
     py_exe = os.path.realpath(sys.executable)
     shutil.copy2(py_exe, os.path.join(dst, "python3"))
     shutil.copy2(os.path.abspath(__file__), os.path.join(dst, "ga10x_core_parity.py"))

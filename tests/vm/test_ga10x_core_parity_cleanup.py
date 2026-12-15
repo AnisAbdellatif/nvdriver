@@ -361,12 +361,10 @@ def nvml_hwmon_staging_cases():
         try:
             try:
                 m.stage_pm_tmp()
-            except Stop:
-                pass
+            except RuntimeError as e:
+                must("earlier run" in str(e), e)
             else:
                 raise AssertionError("stale ready tree reused")
-            must(not os.path.exists(os.path.join(t, "ready")), "stale ready marker kept")
-            open(os.path.join(t, "ready"), "w").write("1")
             os.environ["GA10X_RAM_STAGED"] = "1"
             must(m.stage_pm_tmp() == t and os.path.exists(os.path.join(t, "ready")), "staged run re-staged itself")
         finally:
