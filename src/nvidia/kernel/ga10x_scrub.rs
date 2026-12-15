@@ -505,7 +505,7 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
     if g.scrub.state != STATE_ACTIVE {
         // A timed-out physical write can still target a range returned by a
         // later allocation. Retry retirement before exposing any new VRAM.
-        if g.scrub.client_live && !retire(g) {
+        if unclean(g) && !retire(g) {
             return Err(ETIMEDOUT);
         }
         return g.mem.zero(phys, bytes);
@@ -601,7 +601,7 @@ pub(crate) fn take_fault(g: &mut Ga10xGpu) -> Option<bool> {
         g.scrub.needs_release = false;
         return Some(clean);
     }
-    // A failed rm_free left the client live. Try again. One timeout must not hold
+    // A failed rm_free left the client live, or its VA space is not retired. Try again. One timeout must not hold
     // every alloc until reboot once the client can be stopped.
     if unclean(g) {
         let clean = retire(g);
@@ -615,9 +615,10 @@ pub(crate) fn retired_clean(g: &Ga10xGpu) -> bool {
     g.scrub.retire_clean
 }
 
-/// Retire ran and `SCRUB_CLIENT` is still live. The CE may still write VRAM.
+/// Retire ran and did not finish: `SCRUB_CLIENT` is still live and the CE may still write VRAM, or its VA
+/// space is not retired and the GPU may still reach the kept buffers, which only [`retire`] can free.
 pub(crate) fn unclean(g: &Ga10xGpu) -> bool {
-    g.scrub.state == STATE_FAILED && g.scrub.client_live
+    g.scrub.state == STATE_FAILED && !g.scrub.retire_clean
 }
 
 /// Waits for `seq`. A timeout leaves the channel and its spans to the CE, as stock
@@ -779,12 +780,12 @@ pub(crate) fn sync_zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<
     g.mem.zero(phys, bytes)
 }
 
-/// After a clean stop, build a new scrub channel. False when the old client is still
-/// live or the new channel does not come up. `gp_put` is reset: the new GPFIFO starts
+/// After a clean stop, build a new scrub channel. False when the old one is not retired
+/// (its buffers and channel id are kept) or the new channel does not come up. `gp_put` is reset: the new GPFIFO starts
 /// at 0, and a stale put would skip the first entries.
 #[inline(never)]
 pub(crate) fn rearm(g: &mut Ga10xGpu) -> bool {
-    if g.scrub.client_live {
+    if g.scrub.client_live || unclean(g) {
         return false;
     }
     if g.scrub.state == STATE_FAILED {
@@ -841,5 +842,53 @@ pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
         client_stopped,
         waited,
         reached,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ga10x_mem::test_regs::{set_stuck, with_regs}; // preflight-allow: module is gated in lib.rs
+
+    #[test]
+    fn a_stopped_client_with_a_quarantined_space_is_retried_before_a_rearm() {
+        const GPU: u32 = 0x0007_0041;
+        const CHID: u32 = 9;
+        with_regs(|| {
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| { // preflight-allow: module is gated in lib.rs
+                crate::ga10x::with_test_control_gpu(GPU, gsp, || { // preflight-allow: module is gated in lib.rs
+                    let (mut map, root, inst) = ([u64::MAX; 1], 0x1000_0000, 0x1000_1000);
+                    let g = crate::ga10x::get(GPU).unwrap(); // preflight-allow: module is gated in lib.rs
+                    g.mem.use_test_area(&mut map, root);
+                    objs::test_space(g, SCRUB_CLIENT, SCRUB_VAS, root);
+                    g.objs.chid_set(CHID as usize, true);
+                    (g.scrub.chid, g.scrub.inst_pa, g.scrub.last_submit) = (CHID, inst, 5);
+
+                    set_stuck(fw::VF_MMU_INVALIDATE);
+                    fail(g);
+                    for _ in 0..2 {
+                        // GSP-RM has no client, but the GPU may still reach the buffers: every alloc fails
+                        assert!(!g.scrub.client_live && unclean(g));
+                        assert_eq!(take_fault(g), Some(false));
+                        assert!(!rearm(g));
+                        assert_eq!(zero_vram(g, 0, 0x1000), Err(ETIMEDOUT));
+                        assert_eq!((g.scrub.chid, g.scrub.inst_pa, g.scrub.last_submit), (CHID, inst, 5));
+                        assert!(g.objs.chid_used(CHID as usize) && g.mem.test_page_used(inst));
+                        assert!(g.mem.test_page_used(root));
+                    }
+                    set_stuck(0);
+                    g.scrub.needs_release = false;
+                    assert_eq!(take_fault(g), Some(true));
+                    assert!(retired_clean(g) && !unclean(g));
+                    assert_eq!((g.scrub.chid, g.scrub.inst_pa), (0, 0));
+                    assert!(!g.objs.chid_used(CHID as usize) && !g.mem.test_page_used(inst));
+                    assert!(!g.mem.test_page_used(root));
+                    // The rearm starts a new channel. This GPU has no copy engine, so it does not come up.
+                    assert!(!rearm(g));
+                    assert_eq!(g.scrub.last_submit, 0);
+                    objs::release_all(g);
+                })
+            })
+        });
     }
 }

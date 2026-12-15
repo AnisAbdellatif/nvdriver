@@ -437,8 +437,9 @@ impl Ga10xMem {
     /// later downgrade invalidates evict it again, as `kmemsysNeedInvalidateGpuCacheOnUnmap_T194`
     /// asks for from GA100 on. On an error the caller must not install the PTEs.
     pub fn prepare_cached_sysmem_map(&self) -> Result<(), i32> {
+        self.flush_l2_sysmem()?;
         self.l2_cached_sysmem.store(true, Ordering::Relaxed);
-        self.flush_l2_sysmem()
+        Ok(())
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
@@ -2063,9 +2064,8 @@ pub(crate) mod test_regs {
     }
 
     impl Ga10xMem {
-        /// Gives a zeroed instance a kernel-side area of `64 * map.len()` pages at `floor`, all in use.
+        /// Gives a zeroed instance a kernel-side area of `64 * map.len()` pages at `floor`; a set bit in `map` is a page in use.
         pub(crate) fn use_test_area(&mut self, map: &mut [u64], floor: u64) {
-            map.fill(u64::MAX);
             self.map = map.as_mut_ptr();
             self.int_pages = map.len() * 64;
             self.int_floor = floor;
@@ -2122,6 +2122,24 @@ mod tests {
             // an unmap whose evict fails is an unmap that failed
             set_stuck(fw::NV_VF_PRIV_L2_SYSMEM_INVALIDATE);
             assert_eq!(mem.tlb_invalidate_downgrade(0), Err(ETIMEDOUT));
+        });
+    }
+
+    #[test]
+    fn a_failed_cached_sysmem_prepare_does_not_count_as_a_map() {
+        with_regs(|| {
+            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
+            let mem = mem.get();
+            for mapped in [false, true] {
+                set_stuck(fw::NV_VF_PRIV_L2_SYSMEM_INVALIDATE);
+                assert_eq!(mem.prepare_cached_sysmem_map(), Err(ETIMEDOUT));
+                set_stuck(0);
+                let before = evicts();
+                assert_eq!(mem.tlb_invalidate_downgrade(0), Ok(()));
+                assert_eq!(evicts() - before, u32::from(mapped));
+                // an earlier map keeps the evicts on
+                assert_eq!(mem.prepare_cached_sysmem_map(), Ok(()));
+            }
         });
     }
 

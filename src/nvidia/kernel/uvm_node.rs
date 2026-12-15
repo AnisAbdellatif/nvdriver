@@ -2411,8 +2411,8 @@ impl Backend for KernelUvmBackend {
     ) -> Result<NvStatus, Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             tree.unmap_range(base, length);
-            // the caller keeps the memory's pin on a failure
-            if let Err(st) = tree.flush_tlb_for_release() {
+            // Full limits: the caller keeps the memory's pin on a failure, and nothing can release it later.
+            if let Err(st) = tree.flush_tlb_checked() {
                 tree.tlb_rollback_pending = true;
                 return Ok(st);
             }
@@ -4116,38 +4116,50 @@ mod tests {
         with_regs(|| {
             with_test_enodev_transport(false, |gsp| {
                 with_test_control_gpu(GPU, gsp, || {
-                    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-                    assert!(trees.is_empty());
-                    assert!(trees.push(SysmemPageTree::new()).is_some());
-                    let tree = &mut trees.as_mut_slice()[0];
-                    (tree.active, tree.owner, tree.token, tree.gpu_id) = (true, 1, TOKEN, GPU);
-                    assert_eq!(tree.alloc_page(0), Some(0));
+                    // The backend calls borrow `PAGE_TREES` too, so no borrow is held across one.
+                    fn trees() -> &'static mut KernelVec<SysmemPageTree> {
+                        unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }
+                    }
+                    fn tree() -> &'static mut SysmemPageTree {
+                        &mut trees().as_mut_slice()[0]
+                    }
+                    assert!(trees().is_empty());
+                    assert!(trees().push(SysmemPageTree::new()).is_some());
+                    {
+                        let tree = tree();
+                        (tree.active, tree.owner, tree.token, tree.gpu_id) = (true, 1, TOKEN, GPU);
+                        assert_eq!(tree.alloc_page(0), Some(0));
+                    }
                     for (stuck, failed) in [(0, false), (nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE, true)] {
-                        assert!(tree.write_pte_4k(PAGE_4K, 1));
+                        assert!(tree().write_pte_4k(PAGE_4K, 1));
                         set_stuck(stuck);
                         KernelUvmBackend::default().unmap_channel_resource(TOKEN, PAGE_4K, PAGE_4K).unwrap();
-                        assert_eq!(read_pte(tree, PAGE_4K), 0);
+                        assert_eq!(read_pte(tree(), PAGE_4K), 0);
                         assert_eq!(invalidates() == 1, !failed);
-                        assert_eq!(tree.tlb_rollback_pending, failed);
+                        assert_eq!(tree().tlb_rollback_pending, failed);
                     }
-                    // the next unmaps do not wait the full limit each
+                    // the next releases do not wait the full limit each
                     let start = now_ns();
                     for _ in 0..4 {
                         let mut backend = KernelUvmBackend::default();
                         backend.unmap_channel_resource(TOKEN, PAGE_4K, PAGE_4K).unwrap();
-                        assert_ne!(backend.unmap_external(TOKEN, PAGE_4K, PAGE_4K).unwrap(), status::OK);
                         assert!(invalidate_semaphore_tlb(GPU, 0).is_err());
                     }
                     assert!(now_ns() - start < 200_000_000);
-                    assert!(tree.tlb_rollback_pending);
+                    // An external map's memory stays pinned for good after a failure, so its unmap waits in full.
+                    let start = now_ns();
+                    let st = KernelUvmBackend::default().unmap_external(TOKEN, PAGE_4K, PAGE_4K).unwrap();
+                    assert_ne!(st, status::OK);
+                    assert!(now_ns() - start >= 200_000_000);
+                    assert!(tree().tlb_rollback_pending);
                     set_stuck(0);
                     // the next resource tries again, and reopens the tree
                     KernelUvmBackend::default().unmap_channel_resource(TOKEN, 0, PAGE_4K).unwrap();
-                    assert_eq!((invalidates(), tree.tlb_rollback_pending), (1, false));
-                    assert_eq!(tree.ensure_ready(), Ok(()));
+                    assert_eq!((invalidates(), tree().tlb_rollback_pending), (1, false));
+                    assert_eq!(tree().ensure_ready(), Ok(()));
                     let mut pools = SemaphorePoolTable::new();
-                    tree.destroy(&mut pools);
-                    trees.clear_and_free();
+                    tree().destroy(&mut pools);
+                    trees().clear_and_free();
                 })
             })
         });

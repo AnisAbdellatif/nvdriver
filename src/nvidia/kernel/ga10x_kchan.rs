@@ -744,13 +744,14 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
     }
     let h = cfg.spec.handles;
     let root = ch(g, cfg).vas_root;
-    // A quarantined root keeps the channel held, so the next release retries its invalidate here.
+    // A quarantined root keeps the channel held with `tlb_pending`, so the next release, or a build, retries.
     if !objs::release_kernel_vas(g, h.client, h.vaspace)
         || (root != 0 && objs::retry_unretired_vas(g, root, 0) == Some(false))
     {
         let pci = g.pci;
         let s = ch(g, cfg);
         s.held = true;
+        s.tlb_pending = true;
         ga10x_gsp::error(
             pci,
             cfg.notes.tlb_failed,
@@ -886,7 +887,7 @@ mod tests {
         with_regs(|| {
             crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| { // preflight-allow: module is gated in lib.rs
                 crate::ga10x::with_test_control_gpu(gpu_id, gsp, || { // preflight-allow: module is gated in lib.rs
-                    let (mut map, root, userd) = ([0u64; 1], 0x1000_0000, 0x1000_1000);
+                    let (mut map, root, userd) = ([u64::MAX; 1], 0x1000_0000, 0x1000_1000);
                     let g = crate::ga10x::get(gpu_id).unwrap(); // preflight-allow: module is gated in lib.rs
                     g.mem.use_test_area(&mut map, root);
                     objs::test_space(g, cfg.spec.handles.client, cfg.spec.handles.vaspace, root);
@@ -903,6 +904,31 @@ mod tests {
                     assert!(release(g, &cfg));
                     assert!(!ch(g, &cfg).held);
                     assert!(!g.mem.test_page_used(userd) && !g.mem.test_page_used(root));
+
+                    // A build retries a held release. The IDs of a channel GSP-RM once had stay reserved: it was
+                    // never seen idle.
+                    const CHID: u32 = 9;
+                    for had_channel in [false, true] {
+                        let root = root + 0x2000 * (1 + u64::from(had_channel));
+                        let inst = root + 0x1000;
+                        objs::test_space(g, cfg.spec.handles.client, cfg.spec.handles.vaspace, root);
+                        g.objs.chid_set(CHID as usize, true);
+                        let s = ch(g, &cfg);
+                        (s.vas_root, s.chid, s.tsg, s.inst) = (root, CHID, CHID, inst);
+                        s.build.channel = had_channel;
+                        set_stuck(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE);
+                        assert!(!release(g, &cfg));
+                        assert_eq!(build(g, &cfg).unwrap_err().errno, EBUSY);
+                        assert!(g.mem.test_page_used(root) && g.mem.test_page_used(inst));
+                        set_stuck(0);
+                        // past the guard, the zeroed GPU has no copy engine class
+                        let want = if had_channel { EBUSY } else { EINVAL };
+                        assert_eq!(build(g, &cfg).unwrap_err().errno, want);
+                        assert!(!g.mem.test_page_used(root));
+                        assert_eq!(g.mem.test_page_used(inst), had_channel);
+                        assert_eq!(g.objs.chid_used(CHID as usize), had_channel);
+                        assert_eq!(ch(g, &cfg).held, had_channel);
+                    }
                     objs::release_all(g);
                 })
             })

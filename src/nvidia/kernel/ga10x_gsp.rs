@@ -2462,7 +2462,7 @@ impl Ga10xGsp {
             }
             function::EVENT_RC_TRIGGERED => {
                 // rpc_rc_triggered_v17_02: engine, chid, gfid, exceptLevel, exceptType, scope, ..., mmuFaultAddrLo / Hi,
-                // mmuFaultType (+0x24), bCallbackNeeded (+0x28), rcJournalBufferSize (+0x2c), rcJournalBuffer (+0x30).
+                // mmuFaultType (+0x24), bCallbackNeeded (+0x28), then see `rc_journal`.
                 if n >= 0x2c {
                     let r = |o| u64::from(fw::rd32(p, o).unwrap_or(0));
                     let chid = fw::rd32(p, 4).unwrap_or(0);
@@ -2476,21 +2476,15 @@ impl Ga10xGsp {
                     if chid != 0 && chid == self.scrub_watch_chid {
                         self.scrub_rc = true;
                     }
-                    let jsz = if n >= 0x30 {
-                        fw::rd32(p, 0x2c).unwrap_or(0) as usize
-                    } else {
-                        0
-                    };
+                    let (jsz, jb) = fw::rc_journal(p, self.gmc);
                     self.error(
                         b"GSP-RM: RC detail (level, scope, fault_type, journal_bytes)\0",
                         r(12),
                         r(20),
                         r(36),
-                        jsz as u64,
+                        u64::from(jsz),
                     );
-                    if n > 0x30 && jsz > 0 {
-                        let avail = (n - 0x30).min(jsz);
-                        let jb = &p[0x30..0x30 + avail];
+                    if !jb.is_empty() {
                         // Record = RmRCCommonJournal_RECORD (40 B) + RmRcDiag_RECORD (28 B + 200*16 B), 8-byte aligned = 3272 B
                         // (580.178.04 `_nv053849rm` stride 0xcc8; reports/ga10x-pr1010-review-rea F8).
                         const COMMON_SZ: usize = 40;

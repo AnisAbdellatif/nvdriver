@@ -12755,17 +12755,17 @@ mod tests {
             let flushes = with_regs(|| {
                 crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
                     ga10x::with_test_control_gpu(GPU, gsp, || {
-                        let mut map = [0u64; 1];
+                        let mut map = [used; 1];
                         let g = ga10x::get(GPU).unwrap();
                         g.mem.use_test_area(&mut map, ROOT);
-                        map[0] = used;
                         objs::test_space(g, CLIENT, SPACE, ROOT);
                         set_stuck(stuck);
                         let os = &mut crate::rmapi_node::memory_os::KernelOs;
                         post(&mut node, os, &mut NoEngine, 0x4a, &mut top, &mut [], 1, 0);
                         let n = invalidates();
                         set_stuck(0);
-                        objs::release_all(g);
+                        // `post` borrowed the GPU again, which ended `g`
+                        objs::release_all(ga10x::get(GPU).unwrap());
                         n
                     })
                 })

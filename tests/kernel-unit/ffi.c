@@ -27,11 +27,11 @@ void nv_rs_gpu_registry_unlock(size_t flags)
 }
 
 // BAR0 of a test that calls nv_rs_test_regs(): every register reads 0 (idle) except `stuck`, which
-// reads all ones, and each clock read advances the clock by 1 ms. The tests run on one thread.
+// reads all ones, and the clock only moves by 1 ms with each read of it. The tests run on one thread.
 static bool test_regs_on;
 static struct { u32 reg, reads; } test_regs_busy[2];
 static u32 test_regs_stuck, test_l2_evicts, test_tlb_invalidates;
-static u64 test_clock_skew_ns;
+static u64 test_clock_ns;
 
 void nv_rs_test_regs(bool on, u32 stuck)
 {
@@ -62,11 +62,11 @@ u32 nv_rs_test_tlb_invalidates(void) { return test_tlb_invalidates; }
 u64 nv_rs_clock_monotonic_ns(void)
 {
     struct timespec now;
+    if (test_regs_on)
+        return test_clock_ns += 1000000;
     if (clock_gettime(CLOCK_MONOTONIC, &now))
         abort();
-    if (test_regs_on)
-        test_clock_skew_ns += 1000000;
-    return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec + test_clock_skew_ns;
+    return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
 }
 
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)

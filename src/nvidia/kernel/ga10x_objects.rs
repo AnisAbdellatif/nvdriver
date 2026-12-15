@@ -3110,7 +3110,7 @@ mod tests {
         crate::ga10x_mem::test_regs::with_regs(|| {
             crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
                 crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
-                    let mut map = [0u64; 1];
+                    let mut map = [u64::MAX; 1];
                     let g = crate::ga10x::get(gpu_id).unwrap();
                     g.mem.use_test_area(&mut map, AREA);
                     test_space(g, CLIENT, SPACE, ROOT);

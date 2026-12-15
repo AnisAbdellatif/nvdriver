@@ -24,6 +24,7 @@ use super::gsp_rpc::{
     MCTP_HEADER_VERSION_1, MCTP_MAGIC, MCTP_MSG_HEADER_VENDOR_ID_NV, MSG_ELEM_HDR_620_NO_ENC,
     NVDM_TYPE_RM_RPC,
 };
+use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::gsp_boot::{GspFirmwareChipFamily, GspFwWprMeta};
 
 pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
@@ -651,6 +652,24 @@ impl VfTlbInvalidate {
 pub const UFLUSH_FB_FLUSH: u32 = 0x7_0000;
 const FB_FLUSH_BUSY: u32 = 0b11;
 const FB_FLUSH_FAST_READS: u32 = 1000;
+
+/// `rcJournalBufferSize` (+0x2c) and the part of `rcJournalBuffer` (+0x30) an `RC_TRIGGERED` event `p` carries.
+/// Only 580 has them: GSP-RM 615 and later (`gmc`) put other fields there.
+pub fn rc_journal(p: &[u8], gmc: bool) -> (u32, &[u8]) {
+    if gmc {
+        return (0, &[]);
+    }
+    let size = rd32(p, 0x2c).unwrap_or(0);
+    let bytes = p.get(0x30..).unwrap_or(&[]);
+    (size, &bytes[..bytes.len().min(size as usize)])
+}
+
+/// Whether `v`, read back from a flush register, says it is idle. A bus-loss or PRI-fault word never does, as callers
+/// free memory on it; stock only tests the busy bits.
+const fn maintenance_idle(v: u32, busy: u32) -> bool {
+    v & busy == 0 && !is_pri_fault_word(v)
+}
+
 /// Stock polls the `NV_UFLUSH_*` busy bits until `GPU_TIMEOUT_DEFAULT` (seconds), not for a read count
 /// (`kmemsysDoCacheOp_GM107`).
 pub const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
@@ -664,18 +683,19 @@ pub fn fb_flush_wait(
     mut now_ns: impl FnMut() -> u64,
     mut pause: impl FnMut(),
 ) -> bool {
+    let idle = |v| maintenance_idle(v, FB_FLUSH_BUSY);
     for _ in 0..FB_FLUSH_FAST_READS {
-        if read() & FB_FLUSH_BUSY == 0 {
+        if idle(read()) {
             return true;
         }
     }
     let end = now_ns() + limit_us * 1000;
     loop {
-        if read() & FB_FLUSH_BUSY == 0 {
+        if idle(read()) {
             return true;
         }
         if now_ns() > end {
-            return read() & FB_FLUSH_BUSY == 0;
+            return idle(read());
         }
         pause();
     }
@@ -931,7 +951,7 @@ pub fn flush_l2_sysmem_tu102<E>(
     fb_flush()?;
     for reg in [NV_UFLUSH_L2_FLUSH_DIRTY, NV_VF_PRIV_L2_SYSMEM_INVALIDATE] {
         wr32(reg, 1);
-        while rd32(reg) & 3 != 0 {
+        while !maintenance_idle(rd32(reg), 3) {
             if expired() {
                 return Err(etimedout);
             }
@@ -976,10 +996,16 @@ fn gh100_wait_ticket(
     rd32: &mut impl FnMut(u32) -> Option<u32>,
 ) -> core::result::Result<(), Gh100TicketError> {
     // A failed read (`None`) is never completion: freeing pages after a lost read could free pages L2 still uses.
-    let first = rd32(issue).ok_or(Gh100TicketError::Read)? & 0x7fff_ffff;
+    // Nor is a fault word a ticket.
+    let first = rd32(issue)
+        .filter(|&v| !is_pri_fault_word(v))
+        .ok_or(Gh100TicketError::Read)?
+        & 0x7fff_ffff;
     loop {
         let st = rd32(status).ok_or(Gh100TicketError::Read)?;
-        if st & 0x8000_0000 == 0 || first.wrapping_sub(st & 0x7fff_ffff) & 0x7fff_ffff > 0x8c {
+        // A fault word has bit 31 set, as a pending ticket with the same value: poll on.
+        let passed = first.wrapping_sub(st & 0x7fff_ffff) & 0x7fff_ffff > 0x8c;
+        if st & 0x8000_0000 == 0 || (passed && !is_pri_fault_word(st)) {
             return Ok(());
         }
         if expired() {
@@ -8252,6 +8278,60 @@ mod tests {
         // a failed issue read is an error too
         let r = flush_l2_sysmem_gh100(|| false, -110i32, -5i32, || Ok(()), |_| None);
         assert_eq!(r, Err(-5));
+    }
+
+    #[test]
+    fn rc_journal_is_read_from_a_580_event_only() {
+        let mut p = [0u8; 0x40];
+        p[0x2c] = 8;
+        p[0x30] = 7;
+        assert_eq!(rc_journal(&p, false), (8, &p[0x30..0x38]));
+        assert_eq!(rc_journal(&p, true), (0, &[][..]));
+        p[0x2c] = 0xff; // more than the message carries
+        assert_eq!(rc_journal(&p, false), (0xff, &p[0x30..]));
+        assert_eq!(rc_journal(&p[..0x2c], false), (0, &[][..]));
+        assert_eq!(rc_journal(&p[..0x30], false), (0xff, &[][..]));
+    }
+
+    /// What a lost or faulted BAR0 read returns: a wait that takes one for idle frees pages the GPU still uses.
+    const FAULT_WORDS: [u32; 3] = [0xbad0_0100, 0xbadf_1100, u32::MAX];
+
+    #[test]
+    fn fb_flush_wait_never_takes_a_fault_word_for_idle() {
+        for word in FAULT_WORDS {
+            assert!(!run_fb_flush_wait(u64::MAX, word).0, "{word:#x}");
+            assert!(run_fb_flush_wait(5, word).0, "{word:#x}");
+        }
+    }
+
+    #[test]
+    fn flush_l2_sysmem_never_takes_a_fault_word_for_completion() {
+        for word in FAULT_WORDS {
+            // Only `bad` faults. A stuck wait ends after 4 polls.
+            let deadline = || {
+                let mut left = 4;
+                move || {
+                    left -= 1;
+                    left == 0
+                }
+            };
+            for bad in [NV_UFLUSH_L2_FLUSH_DIRTY, NV_VF_PRIV_L2_SYSMEM_INVALIDATE] {
+                let read = |reg| if reg == bad { word } else { 0 };
+                let r = flush_l2_sysmem_tu102(deadline(), -110i32, || Ok(()), |_, _| {}, read);
+                assert_eq!(r, Err(-110), "{bad:#x} {word:#x}");
+            }
+            // GH100 ticket pairs: a faulted ticket read is an error, a faulted status read is polled again.
+            for (bad, err) in [
+                (0x10_f810, -5),
+                (0x10_f814, -110),
+                (0xb8_0f10, -5),
+                (0xb8_0f14, -110),
+            ] {
+                let read = |reg| Some(if reg == bad { word } else { 0 });
+                let r = flush_l2_sysmem_gh100(deadline(), -110i32, -5i32, || Ok(()), read);
+                assert_eq!(r, Err(err), "{bad:#x} {word:#x}");
+            }
+        }
     }
 
     #[test]
