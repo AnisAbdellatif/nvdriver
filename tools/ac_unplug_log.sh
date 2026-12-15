@@ -169,9 +169,9 @@ command -v systemd-run >/dev/null && command -v systemctl >/dev/null \
   && case $(SC is-system-running 2>/dev/null) in running|degraded) true;; *) false;; esac \
   || { echo "no user systemd (systemd-run/systemctl --user): this logger runs its helpers and load as user units; refusing" >&2; exit 1; }
 LOAD_UNIT=""
-command -v acpi_listen >/dev/null && { run_unit acpi "$OUT/acpi_events.log" -- acpi_listen || { echo "cannot start acpi_listen unit" >&2; exit 1; }; }
-run_unit udev "$OUT/uevents.log" -- udevadm monitor -k -u -s power_supply -p || { echo "cannot start udevadm unit" >&2; exit 1; }
-run_unit klog "$OUT/kernel.log" -- journalctl -k -f -o short-precise --no-pager || { echo "cannot start journalctl unit" >&2; exit 1; }
+command -v acpi_listen >/dev/null && { run_unit acpi "$OUT/acpi_events.log" -p "RuntimeMaxSec=$((DUR + 300))" -- acpi_listen || { echo "cannot start acpi_listen unit" >&2; exit 1; }; }
+run_unit udev "$OUT/uevents.log" -p "RuntimeMaxSec=$((DUR + 300))" -- udevadm monitor -k -u -s power_supply -p || { echo "cannot start udevadm unit" >&2; exit 1; }
+run_unit klog "$OUT/kernel.log" -p "RuntimeMaxSec=$((DUR + 300))" -- journalctl -k -f -o short-precise --no-pager || { echo "cannot start journalctl unit" >&2; exit 1; }
 sleep 1
 helpers_alive || { echo "a logger helper unit (acpi_listen/udevadm/journalctl) exited at start; see $OUT/*.log" >&2; sync; exit 1; }
 if [ $# -gt 0 ]; then
@@ -219,7 +219,7 @@ while [ "$(date +%s)" -lt "$END" ]; do
   health_gate || { sync; exit 1; }
   helpers_alive || { echo "a logger helper exited mid-run; capture incomplete" >&2; sync; exit 1; }
   ts=$(date +%s.%N)
-  ac=$(cat "$AC/online"); st=$(cat "$BAT/status")
+  ac=$(cat "$AC/online") && st=$(cat "$BAT/status") || { echo "cannot read the AC/battery state" >&2; sync; exit 1; }
   # watts with 3 decimals; NA when the battery exposes neither power_now nor current_now*voltage_now
   uw=$(awk -v d="$BAT" 'function rd(f,  v){ if ((getline v < (d "/" f)) <= 0) return ""; return v }
     BEGIN { p = rd("power_now"); if (p == "") { i = rd("current_now"); v = rd("voltage_now"); if (i != "" && v != "") p = i * v / 1000000 }
