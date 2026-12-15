@@ -1278,6 +1278,23 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                     )
                 mock_sh.assert_not_called()
 
+    def test_pass_audio_for_an_audio_function_already_in_the_gpu_group_binds_it_once(self) -> None:
+        gpu, aud = "0000:2b:00.0", "0000:2b:00.1"
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(sysfs, gpu, "0x10de", "0x030000", iommu_members=[gpu, aud])
+            self._mkdev(sysfs, aud, "0x10de", "0x040300", iommu_members=[gpu, aud])
+            (sysfs / "bus/pci/drivers/vfio-pci").mkdir(parents=True)
+            plans = vfio.validate_vfio_targets([gpu], sys_root=sysfs, audio_bdfs={gpu: aud})
+            self.assertEqual(plans, [[gpu, aud]])  # one entry, not appended a second time
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                vfio.ensure_all_vfio_bound([gpu], sys_root=sysfs, audio_bdfs={gpu: aud}, expect_plans=plans)
+            binds = [c.args[0] for c in mock_sh.call_args_list if c.args[0].endswith("/vfio-pci/bind")]
+            self.assertEqual(sorted(b.split()[1] for b in binds), [gpu, aud])  # each function bound exactly once
+            cmd = vfio.build_qemu_cmd([gpu], ram_mb=4096, hole64_gb=64, root=Path("/repo"), extra_args=[],
+                                      vmlinuz=Path("/k"), initramfs=Path("/i"), companions={gpu: [m for m in plans[0] if m != gpu]})
+            self.assertEqual(sum(f"host={aud}" in x for x in cmd), 1)  # and attached once
+
     def test_accepts_nvidia_vga_and_3d_controller_with_nvidia_audio_sibling(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sysfs = Path(td)
