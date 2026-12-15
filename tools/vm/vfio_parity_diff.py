@@ -466,7 +466,7 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
         if "host_userspace" not in cfg or _has_unknown(cfg.get("host_userspace")):
             out.append({"field": f"config.host_userspace.{arm}", "problem": "missing, or a host userspace file could not be hashed"})
         tree = cfg.get("tree")
-        if not isinstance(tree, dict) or not all(isinstance(tree.get(k), str) and tree.get(k) for k in TREE_FIELDS):
+        if not isinstance(tree, dict) or not all(isinstance(tree.get(k), str) and tree.get(k) not in ("", "unknown") for k in TREE_FIELDS):
             out.append({"field": f"config.tree.{arm}", "problem": "the checkout's identity is unknown (git failed or the report predates it)"})
         if (cfg.get("home_mount") or cfg.get("extra_blk")) and not same_invocation:
             out.append({"field": f"config.host_inputs.{arm}", "problem": (

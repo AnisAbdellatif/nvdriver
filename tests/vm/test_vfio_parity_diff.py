@@ -1263,6 +1263,34 @@ def _smi_block(sm_clock: str) -> str:
 
 
 class FinalRoundTests(unittest.TestCase):
+    def test_an_unknown_tree_field_is_refused_even_when_both_arms_say_the_same(self) -> None:
+        for field in vdiff.TREE_FIELDS:
+            tree = {**_TREE, field: "unknown"}
+            rep = {"bdfs": ["0000:01:00.0"], "config": {**_CFG, "tree": tree}}
+            problems = vdiff.config_problems(rep, rep, same_invocation=True)
+            self.assertTrue(any(p["field"].startswith("config.tree.") for p in problems), (field, problems))
+
+    def test_arms_built_in_different_run_directories_with_one_rom_compare_equal(self) -> None:
+        import run_vfio_guest as vfio
+
+        def arm(rom_bytes: bytes) -> dict:
+            d = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, d, True)
+            src = d / "src.rom"
+            src.write_bytes(rom_bytes)
+            copy = d / "work" / "vbios.rom"  # a different run directory every time
+            copy.parent.mkdir()
+            sha = vfio.stage_rom(str(src), copy)
+            cmd = vfio.build_qemu_cmd(["0000:01:00.0"], ram_mb=4096, hole64_gb=64, root=Path("/r"), extra_args=[],
+                                      vmlinuz=d / "k", initramfs=d / "i", cpu="host", romfile=str(copy),
+                                      acpi_ssdt=d / "work" / "pr3.aml", pidfile=d / "qemu.pid")
+            cfg = {**_CFG, "romfile": True, "romfile_sha256": sha, "guest_devices": vfio.guest_devices(cmd, str(copy)),
+                   "cmd": vfio.DEFAULT_GUEST_CMD}
+            return {"bdfs": ["0000:01:00.0"], "config": cfg}
+        a, b, other = arm(b"ROM"), arm(b"ROM"), arm(b"OTHER")
+        self.assertEqual(vdiff.config_problems(a, b), [])
+        self.assertEqual([p["field"] for p in vdiff.config_problems(a, other)], ["config.romfile_sha256"])
+
     OK = {"state": "passed", "passed": True}
 
     @staticmethod
