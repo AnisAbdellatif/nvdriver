@@ -2799,26 +2799,45 @@ class LastRoundHelperTests(unittest.TestCase):
             self.assertIn("Input/output error", str(cm.exception))
             self.assertFalse((p / "dst").exists())
 
-    def test_the_out_dir_parent_is_resolved_once_and_that_directory_is_used_to_create_it(self) -> None:
+    def test_the_run_directory_is_created_through_the_parent_that_was_checked(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             (p / "a").mkdir()
-            (p / "b").mkdir()
-            (p / "lnk").symlink_to(p / "a")
-            real = os.path.realpath
-            seen = []
+            real_mkdir = os.mkdir
 
-            def flip(path, *a, **k):  # a second resolution of the symlink would now land in b
-                r = real(path, *a, **k)
-                if str(path).endswith("lnk"):
-                    seen.append(1)
-                    return str(p / ("a" if len(seen) == 1 else "b"))
-                return r
-            with mock.patch.object(vfio, "ROOT", p / "repo"), mock.patch.object(vfio.os.path, "realpath", flip):
-                d = vfio.make_out_dir(str(p / "lnk/run"), "t")
-            self.assertEqual(d, p / "a/run")
-            self.assertTrue((p / "a/run").is_dir())
-            self.assertFalse((p / "b/run").exists())
+            def swap_then_mkdir(path, mode=0o777, *, dir_fd=None):
+                (p / "a").rename(p / "a_old")  # the parent is replaced after it was opened and checked
+                real_mkdir(p / "a")
+                return real_mkdir(path, mode, dir_fd=dir_fd)
+            with mock.patch.object(vfio, "ROOT", p / "repo"), mock.patch.object(vfio.os, "mkdir", swap_then_mkdir):
+                d = vfio.make_out_dir(str(p / "a/run"), "t")
+            self.assertTrue((p / "a_old/run").is_dir())          # created in the directory that was checked
+            self.assertFalse((p / "a/run").exists())             # not in whatever now carries the name
+            self.assertEqual(os.fstat(vfio._RETAINED_DIRS[d]).st_ino, (p / "a_old/run").stat().st_ino)  # reports go there
+
+    def test_a_parent_replaced_between_the_open_and_the_check_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "a").mkdir()
+            real = os.fstat
+
+            def other_inode(fd):
+                st = real(fd)
+                return os.stat_result((st.st_mode, st.st_ino + 1, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size,
+                                       int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+            with mock.patch.object(vfio, "ROOT", p / "repo"), mock.patch.object(vfio.os, "fstat", other_inode), \
+                    self.assertRaisesRegex(ValueError, "replaced"):
+                vfio.make_out_dir(str(p / "a/run"), "t")
+            self.assertFalse((p / "a/run").exists())
+
+    def test_an_out_dir_that_resolves_into_a_comma_name_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "a,b").mkdir()
+            (p / "lnk").symlink_to(p / "a,b")
+            with mock.patch.object(vfio, "ROOT", p / "repo"), self.assertRaisesRegex(ValueError, "comma"):
+                vfio.make_out_dir(str(p / "lnk/run"), "t")  # the typed path has no comma; QEMU would get the resolved one
+            self.assertEqual(list((p / "a,b").iterdir()), [])
 
 
 if __name__ == "__main__":

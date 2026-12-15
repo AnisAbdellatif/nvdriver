@@ -1269,6 +1269,8 @@ def make_out_dir(arg: Optional[str], tag: str, shared: Sequence[str] = ()) -> Pa
         want = Path(os.path.abspath(arg))  # relative to the caller, not to a later cd
         parent = Path(os.path.realpath(want.parent))
         d = parent / want.name
+        if "," in str(d):  # the RESOLVED path is what QEMU options carry (-acpitable file=...), so a link into a comma name counts
+            raise ValueError(f"--out-dir resolves to {d}, which contains a comma; QEMU options cannot carry it")
         hit = overlap(d)
         if hit is not None:
             raise ValueError(f"--out-dir {d} is inside or around {hit}, a directory the guest can read (or the checkout, "
@@ -1285,6 +1287,7 @@ def make_out_dir(arg: Optional[str], tag: str, shared: Sequence[str] = ()) -> Pa
             if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
                 raise ValueError(f"--out-dir {d}: the parent was replaced while it was being checked")
             os.mkdir(want.name, 0o700, dir_fd=pfd)  # the one resolved parent, not a second lookup of the name
+            rfd = os.open(want.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=pfd)
         except FileExistsError as exc:
             raise ValueError(f"--out-dir {d} already exists (every run needs a fresh directory)") from exc
         except OSError as exc:
@@ -1293,6 +1296,8 @@ def make_out_dir(arg: Optional[str], tag: str, shared: Sequence[str] = ()) -> Pa
             os.close(pfd)
     else:
         base = Path("/var/tmp") if Path("/var/tmp").is_dir() else Path(tempfile.gettempdir())
+        if "," in os.path.realpath(base):
+            raise ValueError(f"run directory parent {base} contains a comma; QEMU options cannot carry it, pass --out-dir")
         hit = overlap(Path(os.path.realpath(base)) / "run")
         if hit is not None:
             raise ValueError(f"run directory parent {base} is inside or around {hit}, which the guest can read; "
@@ -1301,7 +1306,8 @@ def make_out_dir(arg: Optional[str], tag: str, shared: Sequence[str] = ()) -> Pa
         if problem:
             raise ValueError(f"run directory parent {base}: untrusted ({problem})")
         d = Path(tempfile.mkdtemp(prefix=f"nv-rs-vfio-{tag}-", dir=base))
-    _RETAINED_DIRS[d] = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        rfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    _RETAINED_DIRS[d] = rfd
     return d
 
 def run_lifecycle(
