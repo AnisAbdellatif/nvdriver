@@ -100,6 +100,13 @@ def stage_kmod(src: Path, dst_dir: Path, mod_name: str, dir_fd: Optional[int] = 
                 subprocess.run(tools[src.suffix], stdin=in_f, stdout=out_f, check=True, timeout=30)
     return dst
 
+def _present(dir_fd: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return False
+    return True
+
 def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path) -> Dict[str, Any]:
     """The only stock-module path: resolve on the host, copy into `dst_dir`, and let the guest load those bytes.
 
@@ -114,7 +121,7 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path) -> D
             continue
         try:
             found = {name: next((f"{name}.ko{sfx}" for sfx in ("", ".zst", ".xz", ".gz")
-                                 if os.path.lexists(f"{name}.ko{sfx}", dir_fd=dfd)), None)
+                                 if _present(dfd, f"{name}.ko{sfx}")), None)
                      for name in ("nvidia", "nvidia-uvm")}
             if found["nvidia"] is None:
                 continue
