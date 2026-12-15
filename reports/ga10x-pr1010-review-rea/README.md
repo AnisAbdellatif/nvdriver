@@ -136,7 +136,7 @@ Every call in `uvm_node.rs` that reaches changed code for a managed range, on a 
 | call | before (master) | after (this PR) | on failure before / after |
 |---|---|---|---|
 | `flush_gpu_tlb`, `flush_gpu_tlb_trylock` in `free_managed_range_slot`, the drain, the mmap flush, the failed-mmap flush, `managed_unmap_gpu`, prefetch | invalidate, upgrade form | FB flush, invalidate in downgrade form (also when the FB flush failed), L2 evict if GPU-cached sysmem was ever mapped | result dropped, pages freed / the same. The invalidate is issued in the same cases, and the downgrade form also waits for the GPU's outstanding writes. Not worse |
-| the same calls, time under the locks on a stuck GPU | up to 200 ms | plus up to 100 ms (FB flush), and 4 s for the first stuck L2 evict, then 10 ms each (a stuck FB flush: 100 ms each time) | longer wait, **worse** for latency only |
+| the same calls, time under the locks on a stuck GPU | up to 200 ms | plus up to 100 ms (FB flush), and 4 s for the first stuck L2 evict, then 10 ms each (a stuck FB flush: 100 ms the first time, then 10 ms each; repeated stuck invalidates 10 ms each instead of 200 ms) | longer first wait, **worse** for latency only |
 | `flush_gpu_tlb_completed` in a 2 MiB split during an eager mmap, a prefetch or a migrate | fails if the invalidate timed out | also fails if the FB flush or the L2 evict timed out | mmap fails with `NO_MEMORY`, its pages are freed before the flush / the same. Fails **more often**; the pages were mapped only inside that mmap. Prefetch and migrate return `NO_MEMORY` and free no page |
 | `flush_tlb_checked`, `ensure_tlb_clean` (external maps and unmaps mark the tree; prefetch, migrate and `set_page_directory` check the mark) | fails if the invalidate timed out | also fails if the FB flush or the L2 evict timed out | eager mmap refused (`BUSY_RETRY`) and faults of that tree cancelled, prefetch, migrate and page-directory registration refused, until a checked flush completes / the same. Happens **more often**; no page is freed |
 
@@ -145,19 +145,19 @@ Every call in `uvm_node.rs` that reaches changed code for a managed range, on a 
 - `[S]` Stock `uvm_va_range_destroy_channel` (`nvidia-uvm/uvm_va_range.c:529-541`) clears the PTEs of a channel's buffers
   with a membar for a downgrade. `unmap_channel_resource` now invalidates too; a failure closes the tree to new
   mappings, as for an external unmap.
-- RM frees the buffers. It invalidates every space first (`retire_ctx_maps`), also when UVM and not RM mapped them, and
+- RM frees the buffers. On a GSP GPU it invalidates every space first (`retire_ctx_maps`), also when UVM and not RM mapped them, and
   keeps the buffers when that fails. On master neither side invalidated.
 - The sparse allocation and the media context now report a failed invalidate instead of dropping it. A failed sparse
   allocation takes its entries back and the object is dropped on both routes (`NV_ESC_RM_ALLOC` and
   `NV_ESC_RM_VID_HEAP_CONTROL`); before, the second one kept the object and its VA range after an error. The media
   context is reasoned only: no test runs it with a stuck register.
-- A stuck flush and invalidate busy-wait about 0.3 s under the node lock. When a whole client or the session goes away
-  (`client_free`, `release_all`), the first failure ends the waiting: the rest of that batch is kept as well, and its
-  spaces are quarantined for a later invalidate. The same holds for a channel's UVM resources once its tree owes an
-  invalidate.
+- A stuck FB flush costs 100 ms and a stuck invalidate 200 ms of busy-waiting under the node lock. After one timed out, the
+  next of its kind waits 10 ms (`STUCK_RETRY_US`, the rule L2 already had) until one completes, so freeing many objects
+  on a stuck GPU no longer pays the full limit for each. Not a stock limit; a shorter wait can only keep
+  more memory or refuse a map more often.
 
 Buffers kept after a failure (`free_or_leak`) are a known limit. At most one Falcon buffer or three GR buffers stay per
-failed release, or those of every channel and group of the client when its whole free fails. They are in the kernel-side area, which is fixed at boot:
+failed release. They are in the kernel-side area, which is fixed at boot:
 
 - The area comes back as a whole. `Ga10xMem::init` builds a new, zeroed page map at every GSP boot. After a failed
   teardown the old instance is kept in its quarantined slot (`retire_gpu`), and nothing allocates from it again.

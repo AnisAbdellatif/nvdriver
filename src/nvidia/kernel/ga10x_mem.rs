@@ -153,8 +153,11 @@ pub(crate) struct Ga10xMem {
     /// A GPU-cached (`VOL = 0`) system-memory PTE was installed since boot: every downgrade
     /// invalidate then also evicts L2 ([`Self::tlb_invalidate_downgrade`]).
     l2_cached_sysmem: AtomicBool,
-    /// The last L2 cache operation failed: the next ones get [`fw::L2_CACHE_OP_RETRY_US`].
+    /// The last L2 cache operation failed: the next ones get [`fw::STUCK_RETRY_US`].
     l2_stuck: AtomicBool,
+    /// The same for the last FB flush, and for the last wait on the TLB invalidate register.
+    fb_stuck: AtomicBool,
+    tlb_stuck: AtomicBool,
 }
 
 /// The last [`Ga10xMem::generation`] handed out.
@@ -356,11 +359,15 @@ impl Ga10xMem {
             let _ = self.regs.rd(PRAMIN);
         }
         self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
-        if fw::fb_flush_wait(
+        let stuck = self.fb_stuck.load(Ordering::Relaxed);
+        let done = fw::fb_flush_wait(
+            fw::retry_limit_us(stuck, fw::FB_FLUSH_TIMEOUT_US),
             || self.regs.rd(fw::UFLUSH_FB_FLUSH),
             crate::ga10x_gsp::now_ns,
             || crate::ga10x_gsp::busy_us(1),
-        ) {
+        );
+        self.fb_stuck.store(!done, Ordering::Relaxed);
+        if done {
             Ok(())
         } else {
             Err(ETIMEDOUT)
@@ -382,7 +389,10 @@ impl Ga10xMem {
         let end = Cell::new(0);
         let fb_flush = || {
             self.fb_flush()?;
-            let limit_us = fw::l2_cache_op_limit_us(self.l2_stuck.load(Ordering::Relaxed));
+            let limit_us = fw::retry_limit_us(
+            self.l2_stuck.load(Ordering::Relaxed),
+            fw::L2_CACHE_OP_TIMEOUT_US,
+        );
             end.set(crate::ga10x_gsp::now_ns() + limit_us * 1000);
             Ok(())
         };
@@ -744,13 +754,12 @@ impl Ga10xMem {
     // ---- TLB ----
 
     fn invalidate_wait(&self) -> Result<(), i32> {
-        if crate::ga10x_gsp::poll_busy(200_000, || {
+        let limit_us = fw::retry_limit_us(self.tlb_stuck.load(Ordering::Relaxed), 200_000);
+        let done = crate::ga10x_gsp::poll_busy(limit_us, || {
             self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0
-        }) {
-            Ok(())
-        } else {
-            Err(ETIMEDOUT)
-        }
+        });
+        self.tlb_stuck.store(!done, Ordering::Relaxed);
+        if done { Ok(()) } else { Err(ETIMEDOUT) }
     }
 
     /// TLB invalidate of `pdb` (0 = every PDB) for PTE upgrades.
@@ -2112,6 +2121,28 @@ mod tests {
     }
 
     #[test]
+    fn a_stuck_flush_or_invalidate_costs_its_full_limit_once_until_one_completes() {
+        with_regs(|| {
+            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
+            let mem = mem.get();
+            for (reg, full_us) in [
+                (fw::UFLUSH_FB_FLUSH, fw::FB_FLUSH_TIMEOUT_US),
+                (fw::VF_MMU_INVALIDATE, 200_000),
+            ] {
+                let run = || assert!(mem.flush_and_invalidate(0, true).is_err());
+                for _ in 0..2 {
+                    set_stuck(reg);
+                    assert!(elapsed_us(run) > full_us, "{reg:#x}");
+                    let retries = elapsed_us(|| (0..5).for_each(|_| run()));
+                    assert!(retries < full_us, "{reg:#x} {retries}");
+                    set_stuck(0);
+                    assert_eq!(mem.flush_and_invalidate(0, true), Ok(()));
+                }
+            }
+        });
+    }
+
+    #[test]
     fn the_fb_flush_neither_uses_the_l2_limit_nor_marks_l2_stuck() {
         with_regs(|| {
             let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
@@ -2125,10 +2156,11 @@ mod tests {
                 // after an L2 timeout, an FB flush longer than the short limit still leaves L2 all of it
                 mem.l2_stuck.store(true, Ordering::Relaxed);
                 set_stuck(0);
+                assert_eq!(mem.fb_flush(), Ok(())); // back to its own full limit
                 set_busy(fw::UFLUSH_FB_FLUSH, 1030); // past the 1000 fast reads each one takes 1 ms or more
                 set_busy(if v3 { fw::GH100_L2_CLEAN_TICKET.1 } else { fw::NV_UFLUSH_L2_FLUSH_DIRTY }, 1);
                 let took = elapsed_us(|| assert_eq!(mem.flush_l2_sysmem(), Ok(())));
-                assert!(took > fw::L2_CACHE_OP_RETRY_US, "{took}");
+                assert!(took > fw::STUCK_RETRY_US, "{took}");
                 assert!(!mem.l2_stuck.load(Ordering::Relaxed));
             }
         });

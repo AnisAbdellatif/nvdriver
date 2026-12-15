@@ -653,12 +653,13 @@ const FB_FLUSH_BUSY: u32 = 0b11;
 const FB_FLUSH_FAST_READS: u32 = 1000;
 /// Stock polls the `NV_UFLUSH_*` busy bits until `GPU_TIMEOUT_DEFAULT` (seconds), not for a read count
 /// (`kmemsysDoCacheOp_GM107`).
-const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
+pub const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
 
 /// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
-/// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
+/// clock, then up to `limit_us` ([`FB_FLUSH_TIMEOUT_US`]) with `pause` between reads. The second loop is the kernel's
 /// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy.
 pub fn fb_flush_wait(
+    limit_us: u64,
     mut read: impl FnMut() -> u32,
     mut now_ns: impl FnMut() -> u64,
     mut pause: impl FnMut(),
@@ -668,7 +669,7 @@ pub fn fb_flush_wait(
             return true;
         }
     }
-    let end = now_ns() + FB_FLUSH_TIMEOUT_US * 1000;
+    let end = now_ns() + limit_us * 1000;
     loop {
         if read() & FB_FLUSH_BUSY == 0 {
             return true;
@@ -946,16 +947,17 @@ pub fn flush_l2_sysmem_tu102<E>(
 /// Evidence: `reports/ga10x-pr1010-review-rea/README.md` (F5).
 pub const L2_CACHE_OP_TIMEOUT_US: u64 = 4_000_000;
 
-/// Time limit of an L2 cache operation after one that failed: callers hold the node mutex, so a
-/// stuck L2 must not cost each of them [`L2_CACHE_OP_TIMEOUT_US`]. Not a stock limit.
-pub const L2_CACHE_OP_RETRY_US: u64 = 10_000;
+/// Time limit of an FB flush, TLB invalidate or L2 cache operation after one of its kind timed out:
+/// callers hold the node mutex and free many objects in a row, so a stuck GPU must not cost each of
+/// them the full limit. Not a stock limit.
+pub const STUCK_RETRY_US: u64 = 10_000;
 
-/// The time limit of the next L2 cache operation; `stuck`: the last one failed.
-pub const fn l2_cache_op_limit_us(stuck: bool) -> u64 {
+/// The time limit of the next such operation, normally `full_us`; `stuck`: the last one timed out.
+pub const fn retry_limit_us(stuck: bool, full_us: u64) -> u64 {
     if stuck {
-        L2_CACHE_OP_RETRY_US
+        STUCK_RETRY_US
     } else {
-        L2_CACHE_OP_TIMEOUT_US
+        full_us
     }
 }
 
@@ -3722,6 +3724,7 @@ mod tests {
         use core::cell::Cell;
         let (reads, now) = (Cell::new(0u64), Cell::new(1_000_000u64));
         let done = fb_flush_wait(
+            FB_FLUSH_TIMEOUT_US,
             || {
                 reads.set(reads.get() + 1);
                 if reads.get() > busy_reads {

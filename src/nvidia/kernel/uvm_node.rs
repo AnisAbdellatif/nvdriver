@@ -2529,9 +2529,10 @@ impl Backend for KernelUvmBackend {
             for i in 0..(size / PAGE_4K) {
                 tree.unmap_page_4k(va + i * PAGE_4K);
             }
-            // As stock `uvm_va_range_destroy_channel` does. A failure closes the tree to new mappings; RM
-            // invalidates again, and checks it, before it frees the buffers (`retire_ctx_maps`).
-            if tree.tlb_rollback_pending || tree.flush_tlb_checked().is_err() {
+            // As stock `uvm_va_range_destroy_channel` does. A failure closes the tree to new mappings. On a
+            // GSP GPU RM invalidates again, and checks it, before it frees the buffers (`retire_ctx_maps`);
+            // on a native one nothing does, as on master.
+            if tree.flush_tlb_checked().is_err() {
                 tree.tlb_rollback_pending = true;
             }
         }
@@ -4118,9 +4119,9 @@ mod tests {
                         assert_eq!(tree.tlb_rollback_pending, failed);
                     }
                     set_stuck(0);
-                    // the owed invalidate covers the channel's other resources: no second wait
+                    // the next resource tries again, and reopens the tree
                     KernelUvmBackend::default().unmap_channel_resource(TOKEN, 0, PAGE_4K).unwrap();
-                    assert_eq!(invalidates(), 0);
+                    assert_eq!((invalidates(), tree.tlb_rollback_pending), (1, false));
                     assert_eq!(tree.ensure_ready(), Ok(()));
                     let mut pools = SemaphorePoolTable::new();
                     tree.destroy(&mut pools);
