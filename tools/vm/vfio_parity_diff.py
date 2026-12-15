@@ -627,7 +627,6 @@ def main(argv: list[str] | None = None) -> int:
         r_rep_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.json"
         r_log_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.log"
         # Checked before any arm runs.
-        _rvg().lock_exclusive(f"parity-{tag}")  # one parity run per BDF list: arm paths are shared
         live_inputs = [Path(x) for x in (args.romfile, args.stock_kmods_dir) if x]
         _refuse_bad_outputs(ap, [("-o", out_path), ("run report", s_rep_path), ("run log", s_log_path),
                                  ("run report", r_rep_path), ("run log", r_log_path)], live_inputs)
@@ -636,6 +635,7 @@ def main(argv: list[str] | None = None) -> int:
             out_fd = _rvg().open_output(out_path)  # held to the end: truncated now, written by fd, never by name
         except ValueError as exc:
             ap.error(f"-o {exc}")
+        lock_fd = _rvg().lock_exclusive(f"parity-{tag}")  # one parity run per BDF list: arm paths are shared
         s_rep, s_log = run_vfio_arm(
             "stock",
             bdfs,
@@ -665,6 +665,8 @@ def main(argv: list[str] | None = None) -> int:
             log_out=r_log_path,
         )
 
+    if not args.compare_only:
+        os.close(lock_fd)
     diff_report = compare_artifacts(s_rep, s_log, r_rep, r_log)
     diff_report["bdfs"] = bdfs
     # The arms may have created files at the output path (e.g. the cached guest kernel): re-check.
