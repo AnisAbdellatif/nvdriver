@@ -43,7 +43,7 @@ U_CG=/gone; cgroup_empty || fail "missing cgroup directory refused"
 U_CG=/g1; cgroup_empty && fail "populated 1 accepted"
 U_CG=/g2; cgroup_empty || fail "populated 0 refused"
 mkdir "$CGROOT/g3"; U_CG=/g3; cgroup_empty && fail "unreadable cgroup.events accepted"
-unset CGROOT
+CGROOT=/sys/fs/cgroup
 
 # unit handling needs a user systemd: skip visibly without one
 case $(systemctl --user is-system-running 2>/dev/null) in
@@ -105,6 +105,7 @@ S
 printf '#!/bin/sh\necho "nvidia 1 0"\n' > "$STUB/lsmod"
 for t in acpi_listen udevadm journalctl; do printf '#!/bin/sh\nexec sleep 600\n' > "$STUB/$t"; done
 chmod +x "$STUB"/*
+[ "$(PATH=$STUB:$PATH command -v nvidia-smi)" = "$STUB/nvidia-smi" ] || { echo "SKIP: stub binaries not executable here (noexec tmp?), end-to-end part not run"; echo "ac_unplug_log helpers: ok (e2e skipped)"; exit 0; }
 base_of() { basename "$(ls -d "$T"/out/*/ | tail -1)"; }
 units_left() { systemctl --user list-units --all --plain --no-legend "acul-$(echo "$1" | tr -c 'A-Za-z0-9\n' '-')*" | wc -l; }
 e2e() { # EXTRA_SH_FOR_LOAD ; runs the script with stubs, SIGNAL after N seconds if SIG is set
@@ -118,7 +119,15 @@ p = subprocess.Popen(["bash", src, "-d", "6", "-i", "0.5", "-P", "--", "sh", "-c
                      stdout=open(f"{t}/e2e.out", "w"), stderr=subprocess.STDOUT, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
 if sig:
     time.sleep(float(after)); p.send_signal(getattr(signal, "SIG" + sig))
-sys.exit(p.wait(timeout=90))
+try:
+    sys.exit(p.wait(timeout=90))
+except subprocess.TimeoutExpired:
+    p.send_signal(signal.SIGTERM)  # do not leave the logger and its units behind
+    try:
+        p.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        p.kill()
+    sys.exit(99)
 PY
 }
 e2e 'echo pci_bus_id=0000:01:00.0; sleep 2'; rc=$?

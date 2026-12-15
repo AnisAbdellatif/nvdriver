@@ -10,7 +10,7 @@
 #    the next, and paired mode overlaps them: a wedged driver can strand both callers. NEVER use -P on geodd03;
 #    it is for the stock-driver laptop baseline only. The load and the event helpers run as transient
 #    systemd user units (a user systemd is required, otherwise the logger refuses; only PATH, LD_LIBRARY_PATH and the
-#    CUDA variables are forwarded to the load): the load gets RuntimeMaxSec = capture window + 60 s, stopping a unit
+#    CUDA selection is forwarded to the load: CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_VISIBLE_DEVICES=<first index>): the load gets RuntimeMaxSec = capture window + 60 s, stopping a unit
 #    takes down all its descendants, and the result is read with `systemctl --user show`. The load's GPU identity is
 #    verified only if it prints "pci_bus_id=<bdf>" (tools/gpu_load.py does); otherwise the report says
 #    "identity not verified".
@@ -132,11 +132,12 @@ unit_show() {
 }
 # true when the unit's cgroup holds no process: systemd dropped it (empty ControlGroup, what it reports for a unit
 # whose processes are all gone), the directory is gone, or cgroup.events says populated 0; "?" (unread) is no proof
+CGROOT=/sys/fs/cgroup # fixed, never read from the caller (the host test assigns it after sourcing the function)
 cgroup_empty() {
   [ "$U_CG" != "?" ] || return 1
   [ -n "$U_CG" ] || return 0
-  [ -d "${CGROOT:-/sys/fs/cgroup}$U_CG" ] || return 0
-  grep -qx 'populated 0' "${CGROOT:-/sys/fs/cgroup}$U_CG/cgroup.events" 2>/dev/null
+  [ -d "$CGROOT$U_CG" ] || return 0
+  grep -qx 'populated 0' "$CGROOT$U_CG/cgroup.events" 2>/dev/null
 }
 # load verdict: 0 finished by itself with status 0 and nothing left in its cgroup, 1 still running,
 # 2 failed (nonzero status, timeout, workers left behind) or unreadable
@@ -171,7 +172,7 @@ stop_units() {
 }
 cleanup() {
   local u
-  trap '' INT TERM HUP
+  trap '' INT TERM HUP PIPE # a closed pipe (| tee) must not end the teardown either
   if ! stop_units; then
     sleep 2
     stop_units || {
