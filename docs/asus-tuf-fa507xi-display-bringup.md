@@ -6,13 +6,14 @@ Do **not** invent hardware values; fill `TBD` entries only from an attended stoc
 ## Fixed Identifiers
 
 - **System:** ASUS laptop (the field report gives no model; `FA507XI` is this document's working name: confirm with DMI `product_name` in the stock baseline)
-- **dGPU:** AD106M (`NVIDIA GeForce RTX 4070 Laptop GPU`), PCI `10de:2860` at `0000:01:00.0`
+- **dGPU:** AD106M (`NVIDIA GeForce RTX 4070 Laptop GPU`), PCI `10de:2860` at `0000:01:00.0` (assumed address: the field report redacts host identifiers; confirm with `lspci -nn -d 10de:`)
 - **Subsystem:** TBD (read it from `lspci -nnv -s 01:00.0` in the stock baseline; ASUS is `1043`, the device part is not in the field report)
 - **VBIOS:** `95.06.1E.00.89`
 - **Hybrid-mode panel owner (issue #716):** AMD Phoenix iGPU drives the internal panel in hybrid mode
 
 ## Safety & Preconditions
 
+- **Never load stock `nvidia.ko` on this hybrid laptop host** (`docs/FIELD-REPORT-rtx-4070-mobile-ad106.md`: it oopsed, hung the RM lock and needed an emergency reboot). Take every "stock baseline" value below from a disposable VFIO VM (`tools/vm/run_vfio_guest.py --driver stock`) or from the host's AMD/DMI/EDID data, not from a host-bound stock driver.
 - **AC power must be online** before any GPU or display test.
 - Follow [AGENTS.md section 2](../AGENTS.md#2-machine-safety-rules-geodd03):
   - Check `/proc/sys/kernel/tainted` (no oops/WARN) and `ps -eo stat,comm` (no `D`-state `nv_open_q`/`nvidia`) before opening `/dev/nvidia*`.
