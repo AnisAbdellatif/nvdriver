@@ -336,16 +336,49 @@ class VfioParityDiffTests(unittest.TestCase):
             arm.assert_not_called()
             self.assertEqual(rom.read_bytes(), b"ROM")
 
-    def test_output_into_generated_boot_artifacts_is_refused(self) -> None:
+    def test_foreign_existing_output_is_never_overwritten(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             (p / "l.log").write_text("x")
             rep = p / "a.json"
-            rep.write_text(json.dumps({"passed": True, "log": str(p / "l.log")}))
-            for extra in ([], ["--compare-only", "--stock-report", str(rep), "--rust-report", str(rep)]):
-                with mock.patch.object(vdiff, "run_vfio_arm") as arm, self.assertRaises(SystemExit):
-                    vdiff.main([*extra, "-o", str(vdiff.ROOT / "target/vm/vmlinuz")])
-                arm.assert_not_called()
+            rep.write_text(json.dumps({"passed": True, "log": str(p / "l.log"), "bdfs": ["0000:01:00.0"]}))
+            (p / "l2.log").write_text("x")
+            rep2 = p / "b.json"
+            rep2.write_text(json.dumps({"passed": True, "log": str(p / "l2.log"), "bdfs": ["0000:01:00.0"]}))
+            foreign = p / "nvidia.ko"
+            foreign.write_bytes(b"MODULE")
+            with self.assertRaises(SystemExit):
+                vdiff.main(["--compare-only", "--stock-report", str(rep), "--rust-report", str(rep2), "-o", str(foreign)])
+            self.assertEqual(foreign.read_bytes(), b"MODULE")
+            # A diff report this tool wrote earlier may be replaced.
+            out = p / "o.json"
+            vdiff.main(["--compare-only", "--stock-report", str(rep), "--rust-report", str(rep2), "-o", str(out)])
+            self.assertIn("vfio_parity_diff", out.read_text())
+            vdiff.main(["--compare-only", "--stock-report", str(rep), "--rust-report", str(rep2), "-o", str(out)])
+
+    def test_live_run_files_aliasing_the_rom_are_refused_before_any_unlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "reports").mkdir()
+            rom = root / "reports/vfio-parity-run-0000_b3_00_0-stock.json"  # a ROM that happens to live at a run path
+            rom.write_bytes(b"ROM")
+            with mock.patch.object(vdiff, "ROOT", root), mock.patch.object(vdiff, "run_vfio_arm") as arm, \
+                    self.assertRaises(SystemExit):
+                vdiff.main(["--romfile", str(rom)])
+            arm.assert_not_called()
+            self.assertEqual(rom.read_bytes(), b"ROM")
+
+    def test_volatile_type_and_class_changes_stay_strict(self) -> None:
+        vol = {"gpu_temp"}
+        for stock, rust in (("41 C", ["41 C", "42 C"]), ("41 C", "error 999")):
+            strict, _ = vdiff.diff_nested({"gpu_temp": stock}, {"gpu_temp": rust}, volatile_fields=vol)
+            self.assertTrue(strict, (stock, rust))
+        strict, volv = vdiff.diff_nested({"gpu_temp": "41 C"}, {"gpu_temp": "44 C"}, volatile_fields=vol)
+        self.assertEqual((strict, len(volv)), ([], 1))
+
+    def test_suite_summary_whitespace_variants_are_parsed(self) -> None:
+        wl = vdiff.parse_workload_summary('{ "passed" : false }\n')
+        self.assertTrue(wl["suite_failed"])
 
     def test_failed_suite_summary_cannot_be_hidden_by_a_later_one(self) -> None:
         bad = '{"passed": false, "n": 1}\n{"passed": true, "n": 2}\n'
@@ -358,12 +391,6 @@ class VfioParityDiffTests(unittest.TestCase):
         rep = {"passed": True}
         res = vdiff.compare_artifacts(rep, "FAIL c bad\n", rep, "PASS c ok\n")
         self.assertFalse(res["passed"])
-
-    def test_output_refuses_module_and_workload_inputs(self) -> None:
-        for rel in ("kernel-open/nvidia_rs.ko", "target/stock-580-kmods/nvidia.ko", "target/hardware-hello/cuda-parity-suite"):
-            with mock.patch.object(vdiff, "run_vfio_arm") as arm, self.assertRaises(SystemExit):
-                vdiff.main(["-o", str(vdiff.ROOT / rel)])
-            arm.assert_not_called()
 
     def test_compare_only_refuses_same_report_twice(self) -> None:
         with tempfile.TemporaryDirectory() as td:

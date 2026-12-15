@@ -135,19 +135,12 @@ def parse_hwmon_block(block: str) -> dict[str, dict[str, str]]:
 
 def parse_workload_summary(log_text: str) -> dict[str, Any]:
     """Extract JSON suite results and PASS/FAIL/SKIP status lines from a guest serial log."""
-    suite_json: dict[str, Any] | None = None
-    suite_jsons: list[dict[str, Any]] = []
+    rvg = _rvg()
+    suite_jsons = rvg.parse_suite_summaries(log_text)
+    suite_json = suite_jsons[-1] if suite_jsons else None
     checks: dict[str, dict[str, str]] = {}
     for raw_line in log_text.splitlines():
         s = raw_line.strip()
-        if s.startswith("{") and s.endswith("}") and '"passed":' in s:
-            try:
-                parsed = json.loads(s)
-                if isinstance(parsed, dict):
-                    suite_json = parsed
-                    suite_jsons.append(parsed)
-            except json.JSONDecodeError:
-                pass
         m = PARITY_LINE_RE.match(s)
         if m:
             # Every occurrence is its own instance (per-GPU repeats of one check name must not
@@ -165,7 +158,7 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
         "suite_json": suite_json,
         "suite_jsons": suite_jsons,
         # Any retained summary with passed=false fails parity (a later suite must not hide it).
-        "suite_failed": any(j.get("passed") is not True for j in suite_jsons),
+        "suite_failed": not rvg.suites_passed(suite_jsons),
         "checks": checks,
         "gsp_init_ms": gsp_init_ms,
         "counts": {
@@ -225,6 +218,13 @@ def extract_telemetry_metrics(
     }
 
 
+_READING_RE = re.compile(r"^\s*-?\d+(\.\d+)?(\s*[A-Za-z%/]+)?\s*$")
+
+
+def _is_reading(v: Any) -> bool:
+    return isinstance(v, (int, float)) or bool(_READING_RE.match(str(v)))
+
+
 def diff_nested(
     stock: Any,
     rust: Any,
@@ -262,9 +262,11 @@ def diff_nested(
             vol_deltas.extend(v_sub)
     elif stock != rust:
         entry = {"field": prefix, "stock": stock, "rust": rust}
-        # Only value drift is exempt: a number must not turn into a non-number or back (41 C vs N/A is strict).
-        has_num = len({bool(re.search(r"\d", str(v))) for v in (stock, rust)}) == 1
-        (vol_deltas if is_vol(prefix) and has_num else strict).append(entry)
+        # Only value drift is exempt: both sides scalar and of the same class, where a reading is
+        # numeric only if the whole value is "<number>[ unit]" ("41 C"), not merely contains digits.
+        both_scalar = not isinstance(stock, (dict, list)) and not isinstance(rust, (dict, list))
+        same_class = both_scalar and _is_reading(stock) == _is_reading(rust)
+        (vol_deltas if is_vol(prefix) and same_class else strict).append(entry)
     return strict, vol_deltas
 
 
@@ -277,14 +279,28 @@ def _rvg() -> Any:
     return rvg
 
 
-def _output_violation(
-    out: Path, extra: list[Path], romfile: str | None = None, stock_kmods_dir: str | None = None
-) -> str | None:
-    """Why `-o out` must be refused (input / generated artifact / ROM / other run file), or None.
-    Reuses run_vfio_guest's guard so both tools protect the same set of host files."""
+def _same_file(a: Path, b: Path) -> bool:
+    """Same resolved path, or the same inode through a hard link (both must exist)."""
+    if a.resolve() == b.resolve():
+        return True
+    try:
+        return a.exists() and b.exists() and a.samefile(b)
+    except OSError:
+        return False
+
+
+def _refuse_bad_outputs(ap: argparse.ArgumentParser, outputs: list[tuple[str, Path]]) -> None:
+    """One rule for everything this tool writes or deletes: each output is new, or is a file the
+    tools produced earlier (marker). Anything else -- ROM, modules, kernel, reports of other
+    tools, hard links -- is never overwritten, so no list of protected inputs is needed."""
     rvg = _rvg()
-    prot = rvg.protected_input_paths(rvg.OUT / "x", rvg.OUT / "x/initramfs.cpio.gz", romfile, stock_kmods_dir, [])
-    return rvg.output_path_violation(out, prot + extra, [rvg.OUT, ROOT / "target/vm", ROOT / "target/stock-580.178.04"])
+    for label, path in outputs:
+        why = rvg.output_refusal(path)
+        if why:
+            ap.error(f"{label} {path}: {why}")
+    resolved = [p.resolve() for _, p in outputs]
+    if len(set(resolved)) != len(resolved):
+        ap.error("output paths must be distinct: " + ", ".join(str(p) for _, p in outputs))
 
 
 def build_guest_probe_command(workload_cmd: str) -> str:
@@ -524,7 +540,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--compare-only requires --stock-report and --rust-report")
         s_rep = json.loads(Path(args.stock_report).read_text())
         r_rep = json.loads(Path(args.rust_report).read_text())
-        if _rvg().paths_alias(Path(args.stock_report), Path(args.rust_report)):
+        if _same_file(Path(args.stock_report), Path(args.rust_report)):
             ap.error("--stock-report and --rust-report name the same file")
         if s_rep.get("bdfs") and r_rep.get("bdfs") and s_rep["bdfs"] != r_rep["bdfs"]:
             ap.error(f"stock and rust reports cover different GPUs: {s_rep['bdfs']} vs {r_rep['bdfs']}")
@@ -536,7 +552,7 @@ def main(argv: list[str] | None = None) -> int:
                 bdfs = [str(b) for b in captured_bdfs]
         s_log_path = Path(args.stock_log or s_rep.get("log", ""))
         r_log_path = Path(args.rust_log or r_rep.get("log", ""))
-        if _rvg().paths_alias(s_log_path, r_log_path):
+        if _same_file(s_log_path, r_log_path):
             ap.error("stock and rust logs name the same file")
         for log_path in (s_log_path, r_log_path):
             if not log_path.is_file():
@@ -545,9 +561,7 @@ def main(argv: list[str] | None = None) -> int:
         r_log = r_log_path.read_text(errors="replace")
         tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
         out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
-        why = _output_violation(out_path, [Path(args.stock_report), Path(args.rust_report), s_log_path, r_log_path])
-        if why:
-            ap.error(f"-o {out_path}: {why}")
+        _refuse_bad_outputs(ap, [("-o", out_path)])
         out_path.parent.mkdir(parents=True, exist_ok=True)
     else:
         # An explicit override that does not exist must not silently fall back to a default baseline.
@@ -557,10 +571,6 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(f"--stock-kmods-dir not a directory: {args.stock_kmods_dir}")
         tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
         out_path = Path(args.output) if args.output else ROOT / f"reports/vfio-parity-diff-{tag}.json"
-        out_dir_guard = _output_violation(out_path, [], args.romfile, args.stock_kmods_dir)
-        if out_dir_guard:
-            ap.error(f"-o {out_path}: {out_dir_guard}")
-        out_path.parent.mkdir(parents=True, exist_ok=True)
         if not args.cmd and len(bdfs) > 1:
             ap.error("the default workload exercises only the first GPU; pass --cmd for several --bdf")
         workload_cmd = args.cmd or resolve_default_workload_cmd()
@@ -569,9 +579,10 @@ def main(argv: list[str] | None = None) -> int:
         s_log_path = ROOT / f"reports/vfio-parity-run-{tag}-stock.log"
         r_rep_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.json"
         r_log_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.log"
-        run_files_hit = _output_violation(out_path, [s_rep_path, s_log_path, r_rep_path, r_log_path])
-        if run_files_hit:
-            ap.error(f"-o {out_path}: {run_files_hit}")
+        # Checked before any arm runs (and before run_vfio_arm unlinks stale run files).
+        _refuse_bad_outputs(ap, [("-o", out_path), ("run report", s_rep_path), ("run log", s_log_path),
+                                 ("run report", r_rep_path), ("run log", r_log_path)])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         s_rep, s_log = run_vfio_arm(
             "stock",
             bdfs,
@@ -603,6 +614,7 @@ def main(argv: list[str] | None = None) -> int:
 
     diff_report = compare_artifacts(s_rep, s_log, r_rep, r_log)
     diff_report["bdfs"] = bdfs
+    diff_report = {"_nv_rs_output": f"vfio_parity_diff {_rvg().OUTPUT_MARKER}", **diff_report}
     out_path.write_text(json.dumps(diff_report, indent=2) + "\n")
     print(json.dumps(diff_report, indent=2))
     return 0 if diff_report["passed"] else 1
