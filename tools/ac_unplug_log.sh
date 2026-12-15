@@ -59,9 +59,10 @@ B() {
   rm -f "$o"
   return "$rc"
 }
-GPU_IDX=${CUDA_VISIBLE_DEVICES:-0}
+# set-but-empty means "no device" to CUDA: refuse instead of treating it as unset
+GPU_IDX=${CUDA_VISIBLE_DEVICES-0}
 GPU_IDX=${GPU_IDX%%,*}
-case $GPU_IDX in ''|*[!0-9]*) echo "CUDA_VISIBLE_DEVICES must start with a numeric index"; exit 2;; esac
+case $GPU_IDX in ''|*[!0-9]*) echo "CUDA_VISIBLE_DEVICES must be unset or start with a numeric index (empty means no device)"; exit 2;; esac
 {
   date -Is; uname -r; cat /proc/sys/kernel/tainted; cat /proc/driver/nvidia/version
   cat /sys/class/dmi/id/{sys_vendor,product_name,bios_version} 2>/dev/null
@@ -74,17 +75,25 @@ sync
 
 PIDS=()
 LOAD_PID=""
+LOAD_PGID=""  # survives the leader being reaped: workers of the group may outlive it
 # TERM, short grace, then KILL, then reap: a workload ignoring TERM must not hang cleanup
 stop_group() {
   local pid=$1 i
-  kill -TERM -- -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || return 0
-  for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
-  if kill -0 "$pid" 2>/dev/null; then kill -KILL -- -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; fi
-  wait "$pid" 2>/dev/null || true
+  # the group, not just the leader: a wrapper may exit while its worker keeps loading the GPU
+  kill -TERM -- -"$pid" 2>/dev/null || return 0
+  for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- -"$pid" 2>/dev/null || break; sleep 0.2; done
+  kill -0 -- -"$pid" 2>/dev/null && kill -KILL -- -"$pid" 2>/dev/null
+  # bounded: a member stuck in D state survives KILL and must not stall the helper teardown
+  for i in $(seq 25); do
+    kill -0 -- -"$pid" 2>/dev/null || { wait "$pid" 2>/dev/null; return 0; }
+    sleep 0.2
+  done
+  echo "load group $pid still alive 5 s after KILL (unkillable?): verify the GPU is idle before retrying" >&2
+  return 1
 }
 cleanup() {
   local p
-  if [ -n "$LOAD_PID" ]; then stop_group "$LOAD_PID"; LOAD_PID=""; fi
+  if [ -n "$LOAD_PGID" ]; then stop_group "$LOAD_PGID"; LOAD_PGID=""; LOAD_PID=""; fi
   for p in "${PIDS[@]}"; do
     kill -TERM "$p" 2>/dev/null || continue
     sleep 0.1
@@ -106,7 +115,7 @@ helpers_alive || { echo "a logger helper (acpi_listen/udevadm/journalctl) exited
 if [ $# -gt 0 ]; then
   health_gate || { sync; exit 1; }  # the baseline and the delay above come first; re-check before the workload opens the GPU
   setsid "$@" > "$OUT/load.log" 2>&1 &
-  LOAD_PID=$!
+  LOAD_PID=$!; LOAD_PGID=$LOAD_PID
   echo "load pid $LOAD_PID: $*"
 fi
 
@@ -146,14 +155,21 @@ while [ "$(date +%s)" -lt "$END" ]; do
     echo "AC $prev -> $ac at $(date +%T.%N)" | tee -a "$OUT/events.txt" || { echo "cannot write events.txt" >&2; exit 1; }
     prev=$ac
   fi
-  sync "$OUT/samples.csv" 2>/dev/null || sync
+  sync "$OUT/samples.csv" 2>/dev/null || sync || { echo "cannot flush samples to disk" >&2; exit 1; }
   # never sleep past the end of the capture (the load keeps running meanwhile)
   rem=$(( END - $(date +%s) ))
   [ "$rem" -gt 0 ] || break
   sleep "$(awk -v i="$INT" -v r="$rem" 'BEGIN { print (i < r ? i : r) }')"
 done
+# the load's own exit status counts: give it a bounded moment to finish, then check it
+for i in $(seq 150); do [ -n "$LOAD_PID" ] && kill -0 "$LOAD_PID" 2>/dev/null || break; sleep 0.2; done
 check_load
+[ -z "$LOAD_PID" ] || echo "warning: load still running at the end of the capture; its exit status is unknown" >&2
 helpers_alive || { echo "a logger helper exited before the end; capture incomplete" >&2; sync; exit 1; }
 health_gate || { sync; exit 1; }
-{ date -Is; B nvidia-smi -i "$GPU_IDX" -q -d POWER,CLOCK,PERFORMANCE; } > "$OUT/after.txt" 2>&1 || echo "warning: final nvidia-smi report incomplete (see $OUT/after.txt)" >&2
-sync; echo "done: $OUT"
+if ! { date -Is; B nvidia-smi -i "$GPU_IDX" -q -d POWER,CLOCK,PERFORMANCE; } > "$OUT/after.txt" 2>&1; then
+  echo "final nvidia-smi report incomplete (see $OUT/after.txt): capture is missing its last GPU snapshot" >&2
+  sync; exit 1
+fi
+sync || { echo "final flush to disk failed" >&2; exit 1; }
+echo "done: $OUT"
