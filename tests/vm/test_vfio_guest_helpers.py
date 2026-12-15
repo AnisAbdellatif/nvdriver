@@ -720,7 +720,7 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
 
     def test_defaults_never_target_tracked_reports(self) -> None:
         import inspect
-        src = inspect.getsource(vfio.main)
+        src = inspect.getsource(vfio._main)
         self.assertNotIn('"reports/vfio-guest-', src)
         self.assertIn("target/vfio-guest-reports/", src)
         self.assertIn("log_fd = open_output(log_out)", src)  # the log is validated before the unbind too
@@ -900,41 +900,6 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
                 vfio.run_lifecycle(link, "id", {}, lambda: {"passed": True})
             self.assertEqual(rep.read_text(), "not ours")
 
-    def test_lifecycle_interrupted_by_signal(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            rep = Path(td) / "r.json"
-            code = ("import sys, time; sys.path.insert(0, %r); import run_vfio_guest as v; from pathlib import Path\n"
-                    "v.run_lifecycle(Path(%r), 'idS', {}, lambda: (print('go', flush=True), time.sleep(30)))\n"
-                    ) % (str(ROOT / "tools/vm"), str(rep))
-            proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
-            self.assertEqual(proc.stdout.readline().strip(), "go")
-            proc.terminate()
-            self.assertEqual(proc.wait(timeout=10), 128 + 15)
-            r = self._report(rep)
-            self.assertEqual((r["state"], r["passed"], r["run_id"]), ("interrupted", False, "idS"))
-
-    def test_streaming_child_is_reaped_on_interrupt(self) -> None:
-        import time as _t
-        with tempfile.TemporaryDirectory() as td:
-            pidf = Path(td) / "pid"
-            stub = Path(td) / "stub.py"
-            stub.write_text("import os, time\nopen(%r, 'w').write(str(os.getpid()))\nprint(1, flush=True)\ntime.sleep(30)\n" % str(pidf))
-            code = ("import sys; sys.path.insert(0, %r); import run_vfio_guest as v; from pathlib import Path\n"
-                    "v.run_lifecycle(Path(%r), 'idR', {}, lambda: v.run_qemu_streaming([sys.executable, %r], Path(%r), 60))\n"
-                    ) % (str(ROOT / "tools/vm"), str(Path(td) / "r.json"), str(stub), str(Path(td) / "l.log"))
-            proc = subprocess.Popen([sys.executable, "-c", code])
-            for _ in range(100):
-                if pidf.exists() and pidf.read_text():
-                    break
-                _t.sleep(0.1)
-            child = int(pidf.read_text())
-            proc.terminate()
-            proc.wait(timeout=20)
-            _t.sleep(0.3)
-            with self.assertRaises(ProcessLookupError):
-                os.kill(child, 0)
-            self.assertEqual(self._report(Path(td) / "r.json")["state"], "interrupted")
-
     def test_validate_inputs_reports_the_first_problem_before_anything_runs(self) -> None:
         import argparse
         with tempfile.TemporaryDirectory() as td:
@@ -981,7 +946,7 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
 
     def test_main_lifecycle_wiring(self) -> None:
         import inspect
-        src = inspect.getsource(vfio.main)
+        src = inspect.getsource(vfio._main)
         self.assertIn("tempfile.mkdtemp(", src)
         self.assertNotIn("OUT / tag", src)
         self.assertIn("run_lifecycle(report_out", src)
@@ -991,6 +956,11 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         for before in ("validate_inputs(", "lock_pci(", "build_initramfs(", "build_pr3_ssdt_aml(", "build_qemu_cmd(",
                        "open_output(log_out)", "stock_module_version("):
             self.assertLess(src.index(before), src.index("def do_run"), before)
+        # F6/F9: handlers first, the stock version checked in the host phase, both before workspace/lock/unbind
+        self.assertLess(src.index("flag.install()"), src.index("tempfile.mkdtemp("))
+        self.assertLess(src.index("args.expect_stock_version"), src.index("lock_pci("))
+        self.assertLess(src.index("lock_pci("), src.index("def do_run"))
+        self.assertIn("on_start=lambda: phase.update(guest=True)", src)  # guest_started only once Popen succeeded
         for key in ('"log_sha256"', '"config"', '"stock_module_version"'):
             self.assertIn(key, src)
 
@@ -1360,124 +1330,180 @@ class CodeRabbitShortWriteQuoteTests(unittest.TestCase):
         self.assertIn("'" + str(out / "i r.gz") + "'", cpio[0])
 
 
-class SignalPolicyTests(unittest.TestCase):
-    """One signal policy: first signal -> interrupted, the rest ignored until QEMU is reaped,
-    the final state published and the workspace removed."""
 
-    def _run(self, td: Path, body: str, sigs, delay=1.0, stub_src="", wait=30):
-        import json
-        import time as _t
-        stub = td / "stub.py"
-        pidf = td / "pid"
-        stub.write_text("import os, signal, time\n" + stub_src +
-                        "open(%r, 'w').write(str(os.getpid()))\nprint(1, flush=True)\ntime.sleep(60)\n" % str(pidf))
-        ws = td / "ws"
-        ws.mkdir()
-        code = ("import sys, time; sys.path.insert(0, %r); import run_vfio_guest as v; from pathlib import Path\n"
-                "ws = v.Workspace(Path(%r)); ph = {}\n"
-                "def do_run():\n    ph['guest'] = True\n    return %s\n"
-                "v.run_lifecycle(Path(%r), 'idS', {}, do_run, phase=ph, workspace=ws)\n"
-                ) % (str(ROOT / "tools/vm"), str(ws), body % (str(stub), str(td / "l.log")), str(td / "r.json"))
-        proc = subprocess.Popen([sys.executable, "-c", code])
-        for _ in range(100):
-            if pidf.exists() and pidf.read_text():
-                break
-            _t.sleep(0.1)
-        child = int(pidf.read_text())
-        for sg in sigs:
-            proc.send_signal(sg)
-            _t.sleep(delay)
-        proc.wait(timeout=wait)
-        return json.loads((td / "r.json").read_text()), child, ws, proc.returncode
+
+class SignalPolicyTests(unittest.TestCase):
+    """Record-only handlers; the flag is read at fixed points only; the state comes from decide_state.
+    Signals are injected by setting the flag from stubs, never by timing."""
 
     @staticmethod
     def _alive(pid):
         try:
             os.kill(pid, 0)
-            return True
         except ProcessLookupError:
             return False
+        return Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0] != "Z"
 
-    def test_second_signal_is_ignored_and_a_term_ignoring_child_is_killed_before_interrupted(self) -> None:
+    def _stub(self, td: Path, ignore_term: bool = False, lines: int = 1):
+        stub = td / "stub.py"
+        pidf = td / "pid"
+        stub.write_text("import os, signal, time\n" + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else "")
+                        + "open(%r, 'w').write(str(os.getpid()))\nfor _ in range(%d):\n    print('x', flush=True)\ntime.sleep(60)\n"
+                        % (str(pidf), lines))
+        return [sys.executable, str(stub)], pidf
+
+    def test_decide_state_table_over_every_combination(self) -> None:
+        import itertools
+        rules = [  # ordered: first match wins; written independently of decide_state
+            (lambda c: c["guest_started"] and not c["reaped"], "errored"),
+            (lambda c: c["signal_seen"], "interrupted"),
+            (lambda c: c["raised"] and not c["guest_started"], "refused"),
+            (lambda c: c["raised"], "errored"),
+            (lambda c: c["timed_out"], "timed_out"),
+            (lambda c: not c["booted"], "errored"),
+            (lambda c: c["passed"], "passed"),
+            (lambda c: True, "failed"),
+        ]
+        keys = ("guest_started", "reaped", "signal_seen", "raised", "timed_out", "booted", "passed")
+        n = 0
+        for vals in itertools.product((False, True), repeat=len(keys)):
+            c = dict(zip(keys, vals))
+            want = next(st for pred, st in rules if pred(c))
+            self.assertEqual(vfio.decide_state(**c), want, c)
+            n += 1
+        self.assertEqual(n, 128)
+        # verdicts only from a reaped, unsignalled, booted, finished run
+        verdicts = {vfio.decide_state(**dict(zip(keys, v))) for v in itertools.product((False, True), repeat=7)}
+        self.assertEqual(verdicts & set(vfio.FINAL_STATES), set(vfio.FINAL_STATES))
+        self.assertNotIn(vfio.decide_state(guest_started=True, reaped=False, signal_seen=True, raised=False, passed=True), vfio.FINAL_STATES)
+
+    def test_handler_only_records_the_first_signal_and_never_raises(self) -> None:
         import signal as sg
-        with tempfile.TemporaryDirectory() as td:
-            rep, child, ws, rc = self._run(
-                Path(td), "v.run_qemu_streaming([sys.executable, %r], Path(%r), 60)",
-                [sg.SIGINT, sg.SIGINT], stub_src="signal.signal(signal.SIGTERM, signal.SIG_IGN)\n")
-            self.assertEqual((rep["state"], rc), ("interrupted", 130))
-            self.assertFalse(self._alive(child))
-            self.assertFalse(ws.exists())
+        flag = vfio.SignalFlag()
+        old = {s_: sg.getsignal(s_) for s_ in flag.SIGNALS}
+        flag.install()
+        try:
+            os.kill(os.getpid(), sg.SIGHUP)
+            os.kill(os.getpid(), sg.SIGTERM)
+            self.assertEqual(flag.signum, sg.SIGHUP)  # first one kept, nothing raised
+            with self.assertRaises(vfio.Interrupted) as cm:
+                flag.check()
+            self.assertEqual(cm.exception.signum, sg.SIGHUP)
+        finally:
+            flag.restore()
+        self.assertEqual({s_: sg.getsignal(s_) for s_ in flag.SIGNALS}, old)
 
-    def test_qemu_that_cannot_be_reaped_is_errored_with_its_pid_and_keeps_the_workspace(self) -> None:
-        # direct: the lifecycle maps QemuStillRunning to errored, keeps the workspace, raises
+    def test_flag_set_before_popen_starts_no_child(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            flag = vfio.SignalFlag()
+            flag.signum = 15
+            with mock.patch.object(vfio.subprocess, "Popen") as popen:
+                with self.assertRaises(vfio.Interrupted):
+                    vfio.run_qemu_streaming([sys.executable, "-c", "pass"], Path(td) / "l.log", 5, flag=flag)
+            popen.assert_not_called()
+
+    def test_flag_set_right_after_popen_reaps_the_child(self) -> None:
+        for ignore_term in (False, True):
+            with self.subTest(ignore_term=ignore_term), tempfile.TemporaryDirectory() as td:
+                p = Path(td)
+                cmd, _pidf = self._stub(p, ignore_term)
+                flag = vfio.SignalFlag()
+                made = []
+                real = vfio.subprocess.Popen
+
+                def spy(*a, **k):
+                    made.append(real(*a, **k))
+                    return made[-1]
+                with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.5), mock.patch.object(vfio.subprocess, "Popen", spy):
+                    with self.assertRaises(vfio.Interrupted):
+                        vfio.run_qemu_streaming(cmd, p / "l.log", 60, flag=flag, on_start=lambda f=flag: setattr(f, "signum", 2))
+                self.assertFalse(self._alive(made[0].pid))
+
+    def test_flag_set_inside_each_stop_wait_never_aborts_the_reap(self) -> None:
+        # the signal arrives while the stop path terminates / waits: the reap still completes
+        for hook in ("terminate", "wait", "kill"):
+            with self.subTest(hook=hook), tempfile.TemporaryDirectory() as td:
+                p = Path(td)
+                cmd, pidf = self._stub(p, ignore_term=True)
+                flag = vfio.SignalFlag()
+                real = getattr(vfio.subprocess.Popen, hook)
+
+                def wrapped(self_, *a, _real=real, **k):
+                    flag.signum = 15
+                    return _real(self_, *a, **k)
+                with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.3), mock.patch.object(vfio.subprocess.Popen, hook, wrapped):
+                    _out, _rc, timed_out = vfio.run_qemu_streaming(cmd, p / "l.log", 0.6, flag=flag)
+                self.assertTrue(timed_out)
+                self.assertEqual(flag.signum, 15)
+                self.assertFalse(self._alive(int(pidf.read_text())))
+
+    def test_unreapable_child_is_reported_not_swallowed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
-            ws = vfio.Workspace(p / "ws")
-            (p / "ws").mkdir()
+            cmd, pidf = self._stub(p, ignore_term=True)
+            flag = vfio.SignalFlag()
+            with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.2), mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.2), \
+                    mock.patch.object(vfio.subprocess.Popen, "kill", lambda self_: None), \
+                    mock.patch.object(vfio.subprocess.Popen, "terminate", lambda self_: None):
+                with self.assertRaises(vfio.QemuStillRunning) as cm:  # replaces the Interrupted in flight
+                    vfio.run_qemu_streaming(cmd, p / "l.log", 60, flag=flag, on_start=lambda: setattr(flag, "signum", 2))
+            os.kill(cm.exception.pid, 9)
 
-            def boom():
+    def _life(self, td: Path, do_run, ph=None, flag=None):
+        import json
+        ws = vfio.Workspace(td / "ws")
+        (td / "ws").mkdir()
+        try:
+            vfio.run_lifecycle(td / "r.json", "i", {}, do_run, flag=flag, phase=ph if ph is not None else {}, workspace=ws)
+            exc = None
+        except BaseException as e:  # noqa: BLE001 -- the test inspects whatever ended the run
+            exc = e
+        return json.loads((td / "r.json").read_text()), exc, ws
+
+    def test_lifecycle_states_for_each_injection_point(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            # signal before the guest started (a host phase check)
+            flag = vfio.SignalFlag()
+
+            def host_phase():
+                flag.signum = 15
+                flag.check()
+            rep, exc, ws = self._life(p, host_phase, flag=flag)
+            self.assertEqual(rep["state"], "interrupted")
+            self.assertEqual(exc.code, 128 + 15)
+            self.assertFalse(ws.path.exists())
+            # signal after do_run returned, before the final publish (covered by the lifecycle's own check)
+            flag2 = vfio.SignalFlag()
+
+            def late():
+                flag2.signum = 2
+                return {"passed": True, "booted": True}
+            rep, exc, ws = self._life(p, late, flag=flag2)
+            self.assertEqual((rep["state"], rep["passed"]), ("interrupted", False))
+            # a child that cannot be confirmed gone beats a signal: errored with the PID, workspace kept
+            flag3 = vfio.SignalFlag()
+
+            def stuck():
+                flag3.signum = 2
                 raise vfio.QemuStillRunning(4242)
-            with self.assertRaises(vfio.QemuStillRunning):
-                vfio.run_lifecycle(p / "r.json", "i", {}, boom, handle_signals=False, workspace=ws)
-            import json
-            rep = json.loads((p / "r.json").read_text())
+            rep, exc, ws = self._life(p, stuck, ph={"guest": True}, flag=flag3)
             self.assertEqual(rep["state"], "errored")
             self.assertIn("PID 4242", rep["error"])
-            self.assertTrue((p / "ws").exists())
-
-    def test_streaming_raises_when_qemu_survives_kill(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td)
-            with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.2), mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.2), \
-                    mock.patch.object(vfio.subprocess.Popen, "kill", lambda self: None), \
-                    mock.patch.object(vfio.subprocess.Popen, "terminate", lambda self: None):
-                with self.assertRaises(vfio.QemuStillRunning) as ctx:
-                    vfio.run_qemu_streaming([sys.executable, "-c", "import time; time.sleep(3)"], p / "l.log", 0.3)
-            os.kill(ctx.exception.pid, 9)
-
-    def test_states_errored_after_guest_start_refused_before_and_timed_out(self) -> None:
-        import json
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td)
-
-            def state(fn, ph):
-                try:
-                    vfio.run_lifecycle(p / "r.json", "i", {}, fn, handle_signals=False, phase=ph)
-                except RuntimeError:
-                    pass
-                return json.loads((p / "r.json").read_text())["state"]
-
-            def before():
-                raise RuntimeError("bind")
-
-            def after():
-                ph["guest"] = True
-                raise RuntimeError("enospc")
-            ph: Dict[str, bool] = {}
-            self.assertEqual(state(before, {}), "refused")
-            self.assertEqual(state(after, ph), "errored")
-            self.assertEqual(state(lambda: {"passed": False, "timed_out": True}, {}), "timed_out")
-            self.assertNotIn("timed_out", vfio.FINAL_STATES)
-
-    def test_signal_between_do_run_and_the_final_publish_is_interrupted(self) -> None:
-        import json
-        import signal as sg
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td)
-            real = vfio.publish_json
-
-            def pub(path, obj, tool="x"):
-                if obj.get("state") == "passed":
-                    os.kill(os.getpid(), sg.SIGTERM)
-                real(path, obj, tool)
-            old = sg.getsignal(sg.SIGTERM)
-            with mock.patch.object(vfio, "publish_json", pub):
-                with self.assertRaises(SystemExit) as ctx:
-                    vfio.run_lifecycle(p / "r.json", "i", {}, lambda: {"passed": True})
-            self.assertEqual(ctx.exception.code, 128 + sg.SIGTERM)
-            self.assertEqual(json.loads((p / "r.json").read_text())["state"], "interrupted")
-            self.assertEqual(sg.getsignal(sg.SIGTERM), old)
-
+            self.assertTrue(ws.path.exists())
+            ws.keep = False
+            ws.remove()
+            # exception before / after the guest started; timeout; died before boot; failed; passed
+            def boom():
+                raise RuntimeError("x")
+            self.assertEqual(self._life(p, boom)[0]["state"], "refused")
+            self.assertEqual(self._life(p, boom, ph={"guest": True})[0]["state"], "errored")
+            self.assertEqual(self._life(p, lambda: {"passed": False, "timed_out": True}, ph={"guest": True})[0]["state"], "timed_out")
+            self.assertEqual(self._life(p, lambda: {"passed": False, "booted": False}, ph={"guest": True})[0]["state"], "errored")
+            self.assertEqual(self._life(p, lambda: {"passed": False}, ph={"guest": True})[0]["state"], "failed")
+            self.assertEqual(self._life(p, lambda: {"passed": True}, ph={"guest": True})[0]["state"], "passed")
+            for st in ("errored", "timed_out", "interrupted", "refused"):
+                self.assertNotIn(st, vfio.FINAL_STATES)
 
 if __name__ == "__main__":
     unittest.main()

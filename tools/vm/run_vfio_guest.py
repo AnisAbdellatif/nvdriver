@@ -775,8 +775,12 @@ def lock_pci(bdf: str, sys_root: Path = Path("/sys")) -> int:
 #   passed       runner     -- the guest ran to the end and every condition held
 # Every publish replaces the previous report atomically, so an old passed=true cannot sit next to a
 # newer log, and an empty or half-written report cannot exist. Only passed/failed carry a verdict.
-# Signal policy: the first signal ends the run as `interrupted`; every later one is ignored until QEMU
-# is reaped (TERM, bounded wait, KILL, wait), the final state is published and the workspace removed.
+# Signal policy: handlers only record the first signal (SignalFlag); SignalFlag.check() is read at fixed
+# points (between host phases, right before Popen, per 0.25 s poll pass, right before the final publish),
+# never in the stop path. QEMU is reaped (TERM, bounded wait, KILL, bounded wait) whatever ends the run, and
+# the state comes from decide_state(): "not confirmed gone" (errored, with the PID) beats a signal
+# (interrupted) beats an exception (refused before the guest started, else errored) beats timed_out;
+# a run that ended before the guest boot marker is errored; only then passed/failed.
 FINAL_STATES = ("passed", "failed")
 # Worst case for the runner to stop QEMU (TERM wait + KILL wait) plus slack to publish and clean up.
 # A parent that forwards a signal waits longer than this before it KILLs the runner.
@@ -790,10 +794,60 @@ class Interrupted(BaseException):
         self.signum = signum
         self.note = note
 
+class SignalFlag:
+    """Record-only signal handling: the handler stores the first signal number and never raises.
+
+    `check()` is the one place the flag is read; callers invoke it at fixed points (between host
+    phases, right before Popen, once per poll-loop pass, right before the final publish). The stop
+    path never calls it, so a signal can never abort a reap."""
+    SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+    def __init__(self) -> None:
+        self.signum: Optional[int] = None
+        self._old: Dict[int, Any] = {}
+
+    def _on(self, signum: int, _frame: Any) -> None:
+        if self.signum is None:
+            self.signum = signum
+
+    def install(self) -> "SignalFlag":
+        for sig in self.SIGNALS:
+            self._old[sig] = signal.signal(sig, self._on)
+        return self
+
+    def restore(self) -> None:
+        for sig, h in self._old.items():
+            signal.signal(sig, h)
+        self._old.clear()
+
+    def check(self) -> None:
+        if self.signum is not None:
+            raise Interrupted(self.signum)
+
+def decide_state(*, guest_started: bool, reaped: bool, signal_seen: bool, raised: bool,
+                 timed_out: bool = False, booted: bool = True, passed: bool = False) -> str:
+    """The one place the final state is computed (pure; table-tested over every combination).
+
+    Precedence: a child that is not confirmed gone always wins (`errored`, with its PID in the
+    message); then a seen signal; then an exception (`refused` if the guest/child was never
+    started, else `errored`); then a timeout; a run that ended before the guest boot marker is
+    `errored` (never a verdict); only then passed/failed."""
+    if guest_started and not reaped:
+        return "errored"
+    if signal_seen:
+        return "interrupted"
+    if raised:
+        return "errored" if guest_started else "refused"
+    if timed_out:
+        return "timed_out"
+    if not booted:
+        return "errored"
+    return "passed" if passed else "failed"
+
 class QemuStillRunning(Exception):
     """QEMU could not be confirmed gone: it may still hold the GPU and the PCI lock."""
-    def __init__(self, pid: int) -> None:
-        super().__init__(f"QEMU may still be running, PID {pid}")
+    def __init__(self, pid: int, message: Optional[str] = None) -> None:
+        super().__init__(message or f"QEMU may still be running, PID {pid}")
         self.pid = pid
 
 class Workspace:
@@ -847,65 +901,63 @@ def run_lifecycle(
     run_id: str,
     base: Dict[str, Any],
     do_run: Any,
-    handle_signals: bool = True,
+    flag: Optional[SignalFlag] = None,
     tool: str = "run_vfio_guest",
     phase: Optional[Dict[str, bool]] = None,
     workspace: Optional[Workspace] = None,
 ) -> Dict[str, Any]:
-    """started -> passed|failed|timed_out | refused|errored | interrupted, each published atomically.
+    """started -> one final state, each published atomically; the state comes from `decide_state`.
 
-    `do_run()` returns the final fields (must include `passed`); it sets `phase["guest"]` once the
-    guest is started, which turns a later exception into `errored` instead of `refused`. The first
-    signal ends the run; later ones are ignored until the final state is published and the
-    workspace removed. Raises only when nothing was published as started.
-    """
+    `do_run()` returns the final fields (must include `passed`; may include `timed_out` and
+    `booted`) and calls `flag.check()` at its own fixed points; it sets `phase["guest"]` once its
+    child is started. The flag is read once more right before the final publish. `flag` (already
+    installed by the caller) is None for a run with no signal handling. Raises only when nothing
+    was published as started."""
     phase = phase if phase is not None else {}
     ident = {"run_id": run_id, **base}
     publish_json(report_out, {**ident, "state": "started", "passed": False}, tool)
-    old: Dict[int, Any] = {}
-    got: List[int] = []
-    armed = [True]  # a signal raises only while the run is in progress; once an outcome is being published it just waits
-    if handle_signals:
-        def _first_only(signum: int, _frame: Any) -> None:
-            if not got:
-                got.append(signum)
-                if armed[0]:
-                    raise Interrupted(signum)
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            old[sig] = signal.signal(sig, _first_only)
+    fields: Dict[str, Any] = {}
+    error: Optional[str] = None
+    exc_to_raise: Optional[BaseException] = None
+    signum: Optional[int] = None
+    reaped = True
+    raised = False
+    note = ""
     try:
-        try:
-            try:
-                fields = do_run()
-                state = "passed" if fields.get("passed") else ("timed_out" if fields.get("timed_out") else "failed")
-                final = {**ident, **fields, "state": state}
-                publish_json(report_out, final, tool)
-                armed[0] = False
-            except QemuStillRunning as exc:
-                armed[0] = False
-                if workspace is not None:
-                    workspace.keep = True
-                publish_json(report_out, {**ident, "state": "errored", "passed": False, "error": str(exc)}, tool)
-                raise
-            except Interrupted as exc:
-                armed[0] = False
-                # do_run's stop path has confirmed QEMU gone (else QemuStillRunning replaced this).
-                note = f"; {exc.note}" if exc.note else ""
-                publish_json(report_out, {**ident, "state": "interrupted", "passed": False,
-                                          "error": f"signal {exc.signum}{note}"}, tool)
-                raise SystemExit(128 + exc.signum) from None
-            except Exception as exc:
-                armed[0] = False
-                st = "errored" if phase.get("guest") else "refused"
-                publish_json(report_out, {**ident, "state": st, "passed": False, "error": str(exc)}, tool)
-                raise
-        finally:
-            if workspace is not None:
-                workspace.remove()
-        return final
+        fields = do_run()
+        if flag is not None:
+            flag.check()
+    except Interrupted as exc:
+        signum, note = exc.signum, exc.note
+    except QemuStillRunning as exc:
+        reaped, error, exc_to_raise = False, str(exc), exc
+        if workspace is not None:
+            workspace.keep = True
+    except Exception as exc:  # noqa: BLE001 -- the report must say why, then the error propagates
+        raised, error, exc_to_raise = True, str(exc), exc
+    state = decide_state(
+        guest_started=bool(phase.get("guest")), reaped=reaped, signal_seen=signum is not None, raised=raised,
+        timed_out=bool(fields.get("timed_out")), booted=bool(fields.get("booted", True)),
+        passed=bool(fields.get("passed")))
+    out: Dict[str, Any] = {**ident, **fields, "state": state}
+    if state not in FINAL_STATES:
+        out["passed"] = False
+    if signum is not None and state == "interrupted":
+        out["error"] = f"signal {signum}" + (f"; {note}" if note else "")
+    elif error:
+        out["error"] = error
+    elif state == "errored":
+        out["error"] = "the guest run ended before the boot marker" if not fields.get("booted", True) else "run errored"
+    try:
+        publish_json(report_out, out, tool)
     finally:
-        for sig, h in old.items():
-            signal.signal(sig, h)
+        if workspace is not None:
+            workspace.remove()
+    if state == "interrupted":
+        raise SystemExit(128 + (signum or 0))
+    if exc_to_raise is not None:
+        raise exc_to_raise
+    return out
 
 def module_version(ko: Path) -> Optional[str]:
     """`modinfo -F version` of a staged (uncompressed) module file; None when absent/unreadable."""
@@ -1613,10 +1665,18 @@ def run_qemu_streaming(
     digest: Any = None,
     log_fd: Optional[int] = None,
     pass_fds: Sequence[int] = (),
+    flag: Optional["SignalFlag"] = None,
+    on_start: Any = None,
 ) -> Tuple[str, Optional[int], bool]:
     """Run QEMU and stream stdout+stderr directly to `log_out` with fsync so guest dmesg
     survives a mid-VM host panic or power loss. `digest` (a hashlib object) receives exactly the
-    bytes written to the log, so a report can bind the log content it was derived from."""
+    bytes written to the log, so a report can bind the log content it was derived from.
+
+    Ownership: `proc` is None until Popen succeeds (inside the try); whatever exists in the
+    `finally` is reaped there (TERM, bounded wait, KILL, bounded wait) and, if it is still alive,
+    QemuStillRunning replaces whatever was propagating. `flag.check()` is read right before Popen
+    and once per 0.25 s loop pass, nowhere else; the stop path never reads it and every wait in it
+    is bounded."""
     if not (math.isfinite(timeout) and timeout > 0):
         raise ValueError(f"timeout must be a positive finite number, got {timeout!r}")
     log_out.parent.mkdir(parents=True, exist_ok=True)
@@ -1626,25 +1686,8 @@ def run_qemu_streaming(
     deadline = time.monotonic() + timeout
     fd_ = log_fd if log_fd is not None else open_output(log_out)
     os.ftruncate(fd_, 0)  # the guest run starts now: only here does the old log go
+    proc: Optional[subprocess.Popen] = None
     with os.fdopen(fd_, "wb", buffering=0) as log_f:
-        head = f"# {OUTPUT_MARKER}\n".encode()
-        view = memoryview(head)
-        while view:  # unbuffered FileIO may write short: hash only what reached the log
-            n = log_f.write(view)
-            if not n:
-                raise OSError("log write made no progress")
-            view = view[n:]
-        if digest is not None:
-            digest.update(head)
-        proc = subprocess.Popen(
-            list(cmd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            pass_fds=tuple(pass_fds),  # e.g. the PCI lock fds: held as long as QEMU lives
-        )
-        assert proc.stdout is not None
-        fd = proc.stdout.fileno()
-
         def _write_all(buf: bytes) -> None:
             if digest is not None:
                 digest.update(buf)
@@ -1656,10 +1699,7 @@ def run_qemu_streaming(
                 view = view[written:]
             os.fsync(log_f.fileno())
 
-        def _drain_available(
-            wait_s: float = 0.0,
-            stop_at: Optional[float] = None,
-        ) -> bool:
+        def _drain_available(fd: int, wait_s: float = 0.0, stop_at: Optional[float] = None) -> bool:
             """Read and fsync any available bytes from `fd`; return False on EOF."""
             while True:
                 if stop_at is not None:
@@ -1677,44 +1717,66 @@ def run_qemu_streaming(
                 _write_all(data)
                 wait_s = 0.0
 
-        def _stop_and_drain(drain_output: bool) -> None:
-            if proc.poll() is None:
+        def _stop(p: subprocess.Popen, drain_output: bool) -> None:
+            """TERM, bounded wait, KILL, bounded wait. Never reads the signal flag."""
+            assert p.stdout is not None
+            if p.poll() is None:
                 try:
-                    proc.terminate()
+                    p.terminate()
                 except OSError:
                     pass
                 term_deadline = time.monotonic() + QEMU_TERM_WAIT_S
-                while proc.poll() is None and time.monotonic() < term_deadline:
+                while p.poll() is None and time.monotonic() < term_deadline:
                     if drain_output:
-                        if not _drain_available(
-                            min(0.1, max(0.0, term_deadline - time.monotonic())),
-                            stop_at=term_deadline,
-                        ):
-                            break
+                        try:
+                            if not _drain_available(p.stdout.fileno(), min(0.1, max(0.0, term_deadline - time.monotonic())),
+                                                    stop_at=term_deadline):
+                                break
+                        except OSError:
+                            drain_output = False  # e.g. the log write failed: keep stopping, stop persisting
                     else:
                         try:
-                            proc.wait(timeout=max(0.0, term_deadline - time.monotonic()))
+                            p.wait(timeout=max(0.0, term_deadline - time.monotonic()))
                         except subprocess.TimeoutExpired:
                             pass
                         break
-            if proc.poll() is None:
+            if p.poll() is None:
                 try:
-                    proc.kill()
+                    p.kill()
                 except OSError:
                     pass
                 try:
-                    proc.wait(timeout=QEMU_KILL_WAIT_S)
+                    p.wait(timeout=QEMU_KILL_WAIT_S)
                 except subprocess.TimeoutExpired:
                     pass
             if drain_output:
-                _drain_available(0.0)
+                try:
+                    _drain_available(p.stdout.fileno(), 0.0)
+                except OSError:
+                    pass
 
         try:
+            head = f"# {OUTPUT_MARKER}\n".encode()
+            _write_all(head)
+            if flag is not None:
+                flag.check()
+            proc = subprocess.Popen(
+                list(cmd),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                pass_fds=tuple(pass_fds),  # e.g. the PCI lock fds: held as long as QEMU lives
+            )
+            if on_start is not None:
+                on_start()
+            assert proc.stdout is not None
+            fd = proc.stdout.fileno()
             while True:
+                if flag is not None:
+                    flag.check()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
-                    _stop_and_drain(drain_output=True)
+                    _stop(proc, drain_output=True)
                     break
                 ready, _, _ = select.select([fd], [], [], min(0.25, remaining))
                 if ready:
@@ -1724,15 +1786,18 @@ def run_qemu_streaming(
                     chunks.append(data)
                     _write_all(data)
                 elif proc.poll() is not None:
-                    _drain_available(0.0)
+                    _drain_available(fd, 0.0)
                     break
-            rc = None if timed_out else proc.wait(timeout=5)
+            if not timed_out:
+                rc = proc.wait(timeout=5)
         finally:
-            if proc.poll() is None:
-                _stop_and_drain(drain_output=False)
-            proc.stdout.close()
-            if proc.poll() is None:  # KILL did not take: report it, never claim QEMU is gone
-                raise QemuStillRunning(proc.pid)
+            if proc is not None:
+                if proc.poll() is None:
+                    _stop(proc, drain_output=False)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.poll() is None:  # KILL did not take: report it, never claim QEMU is gone
+                    raise QemuStillRunning(proc.pid)
     return b"".join(chunks).decode(errors="replace"), rc, timed_out
 
 
@@ -1989,6 +2054,17 @@ def run_self_check() -> int:
 
 
 def main() -> int:
+    flag = SignalFlag()
+    try:
+        return _main(flag)
+    except Interrupted as exc:  # before any report was started: nothing to publish, the workspace atexit-removes
+        print(f"interrupted by signal {exc.signum} before the run started", file=sys.stderr)
+        return 128 + exc.signum
+    finally:
+        flag.restore()
+
+
+def _main(flag: SignalFlag) -> int:
     ap = argparse.ArgumentParser(description="Run nvidia_rs.ko or stock nvidia.ko on one or more VFIO-passed GPUs inside a disposable QEMU/KVM VM")
     ap.add_argument("--self-check", action="store_true", help="Run offline unit tests without touching any GPU")
     ap.add_argument(
@@ -2004,6 +2080,8 @@ def main() -> int:
         help="export the checkout read-write to the guest (default: read-only; the guest then cannot "
         "alter the runner, workloads or evidence). Needed only for a --cmd that writes under /repo",
     )
+    ap.add_argument("--expect-stock-version", default=None, metavar="VER",
+                    help="refuse (before the lock and any unbind) unless the stock nvidia.ko the guest loads has this version")
     ap.add_argument("--run-id", default=None, help="opaque id written into the report (set by a parent that must recognise it)")
     ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
     ap.add_argument(
@@ -2064,6 +2142,7 @@ def main() -> int:
     why = root_refusal()
     if why:
         ap.error(why)
+    flag.install()  # first thing in the live path, before any workspace exists; record-only
     bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
     args.bdf = bdfs
     if args.acpi_pr3 and len(bdfs) > 1:
@@ -2081,12 +2160,7 @@ def main() -> int:
     if why:
         ap.error(why)
     run_id = args.run_id or uuid.uuid4().hex
-
-    # Host-wide per-device lock, taken on a read-only fd of the sysfs directory and handed to QEMU.
-    try:
-        lock_fds = [lock_pci(b) for b in sorted(bdfs)]
-    except ValueError as exc:
-        ap.error(str(exc))
+    flag.check()
     # Private per-run workspace (0700, outside the 9p-exported checkout): the initramfs, the
     # staged stock modules and the PR3 table live here only for this run, so nothing is
     # shared with a concurrent run or readable by a later guest, and no path in it can be
@@ -2144,6 +2218,9 @@ def main() -> int:
     stock_version = stock_module_version(stock_kmods_dir, out_dir, os.uname().release) if args.driver == "stock" else None
     if not os.access(VMLINUZ, os.R_OK):
         ap.error(f"kernel image {VMLINUZ} is not readable")
+    if args.expect_stock_version and stock_version != args.expect_stock_version:
+        ap.error(f"stock nvidia.ko is {stock_version}, expected {args.expect_stock_version} (host phase: nothing was locked or unbound)")
+    flag.check()
 
     acpi_ssdt: Optional[Path] = None
     if args.acpi_pr3:
@@ -2169,6 +2246,12 @@ def main() -> int:
     why = alias_refusal([("--log-out", log_out), ("--report-out", report_out)], [VMLINUZ])
     if why:
         raise SystemExit(why)
+    flag.check()
+    # Host-wide per-device lock, taken on a read-only fd of the sysfs directory and handed to QEMU.
+    try:
+        lock_fds = [lock_pci(b) for b in sorted(bdfs)]
+    except ValueError as exc:
+        ap.error(str(exc))
     try:
         log_fd = open_output(log_out)  # checked and flocked before the unbind; truncated when the guest starts
     except ValueError as exc:
@@ -2199,12 +2282,13 @@ def main() -> int:
     phase: Dict[str, bool] = {}
 
     def do_run() -> Dict[str, Any]:
+        flag.check()
         ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
-        phase["guest"] = True
         t0 = time.monotonic()
         log_digest = hashlib.sha256()
         out, rc, timed_out = run_qemu_streaming(
-            qemu_cmd, log_out, args.timeout, digest=log_digest, log_fd=log_fd, pass_fds=lock_fds)
+            qemu_cmd, log_out, args.timeout, digest=log_digest, log_fd=log_fd, pass_fds=lock_fds,
+            flag=flag, on_start=lambda: phase.update(guest=True))
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
         run_rc = None
         for line in out.splitlines():
@@ -2218,11 +2302,13 @@ def main() -> int:
         summaries = parse_suite_summaries(out)
         clean_unload = check_clean_unload(out, args.driver)
         rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
-        passed = (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
+        booted = "NV_RS_VFIO_BOOT_OK" in out
+        passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
             suites_passed(summaries)
         )
         return {
             "passed": passed,
+            "booted": booted,
             "elapsed_ms": elapsed_ms,
             "timed_out": timed_out,
             "qemu_rc": rc,
@@ -2233,7 +2319,7 @@ def main() -> int:
             "log_sha256": log_digest.hexdigest(),
         }
 
-    report = run_lifecycle(report_out, run_id, base, do_run, phase=phase, workspace=workspace)
+    report = run_lifecycle(report_out, run_id, base, do_run, flag=flag, phase=phase, workspace=workspace)
     print(json.dumps(report, indent=2))
     return 0 if report["passed"] else 1
 
