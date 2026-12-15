@@ -140,7 +140,7 @@ while [ "$(date +%s)" -lt "$END" ]; do
     echo "nvidia-smi sample query failed: $raw" >&2
     sync; exit 1
   fi
-  g=$(printf '%s\n' "$raw" | head -1 | sed 's/, /,/g')
+  g=${raw%%$'\n'*}; g=${g//, /,}  # first line, ", " -> ","  (no pipe, so no masked status)
   echo "$ts,$ac,$st,$uw,$g" >> "$OUT/samples.csv" || { echo "cannot append to samples.csv" >&2; exit 1; }
   if [ "$ac" != "$prev" ]; then
     echo "AC $prev -> $ac at $(date +%T.%N)" | tee -a "$OUT/events.txt" || { echo "cannot write events.txt" >&2; exit 1; }
