@@ -243,7 +243,14 @@ typedef struct VkPhysicalDevicePropertiesBuf {
     char deviceName[256];
     uint8_t pipelineCacheUUID[16];
     uint8_t tail[1024];
-} VkPhysicalDevicePropertiesBuf;
+} __attribute__((aligned(8))) VkPhysicalDevicePropertiesBuf;
+/* real VkPhysicalDeviceProperties: 824 bytes, 8-byte aligned (limits hold uint64/size_t members) */
+_Static_assert(sizeof(VkPhysicalDevicePropertiesBuf) >= 824, "buffer smaller than VkPhysicalDeviceProperties");
+_Static_assert(_Alignof(VkPhysicalDevicePropertiesBuf) >= 8, "buffer under-aligned for VkPhysicalDeviceProperties");
+_Static_assert(offsetof(VkPhysicalDevicePropertiesBuf, vendorID) == 8 &&
+               offsetof(VkPhysicalDevicePropertiesBuf, deviceID) == 12 &&
+               offsetof(VkPhysicalDevicePropertiesBuf, deviceType) == 16 &&
+               offsetof(VkPhysicalDevicePropertiesBuf, deviceName) == 20, "VkPhysicalDeviceProperties field offsets");
 
 typedef struct VkQueueFamilyProperties {
     VkFlags queueFlags;
@@ -803,10 +810,20 @@ static int test_egl_device_gles(const char *expect_renderer)
         return 3;
     }
 
-    EGLDeviceEXT devices[16];
+    EGLDeviceEXT devices[256];
     EGLint num_devices = 0;
-    if (!p_eglQueryDevicesEXT(16, devices, &num_devices) || num_devices <= 0) {
+    if (!p_eglQueryDevicesEXT(0, NULL, &num_devices) || num_devices <= 0) {
         fprintf(stderr, "eglQueryDevicesEXT failed or returned 0 devices\n");
+        printf("gles_result=FAIL renderer=%s\n", best_renderer);
+        return 3;
+    }
+    if (num_devices > 256) {
+        fprintf(stderr, "eglQueryDevicesEXT reports %d devices, probe holds 256: search would be incomplete\n", num_devices);
+        printf("gles_result=FAIL renderer=%s\n", best_renderer);
+        return 3;
+    }
+    if (!p_eglQueryDevicesEXT(num_devices, devices, &num_devices) || num_devices <= 0) {
+        fprintf(stderr, "eglQueryDevicesEXT failed on the second query\n");
         printf("gles_result=FAIL renderer=%s\n", best_renderer);
         return 3;
     }
@@ -920,17 +937,25 @@ static int test_vulkan(const char *expect_renderer)
         return 1;
     }
 
-    VkPhysicalDevice devs[16];
-    uint32_t cap = dev_count > 16 ? 16 : dev_count;
+    VkPhysicalDevice devs[256];
+    if (dev_count > 256) {
+        fprintf(stderr, "vkEnumeratePhysicalDevices reports %u devices, probe holds 256: search would be incomplete\n", dev_count);
+        p_vkDestroyInstance(inst, NULL);
+        printf("vk_result=FAIL device=none\n");
+        return 1;
+    }
+    uint32_t cap = dev_count;
     vres = p_vkEnumeratePhysicalDevices(inst, &cap, devs);
-    if (vres != VK_SUCCESS && vres != VK_INCOMPLETE) {
-        fprintf(stderr, "vkEnumeratePhysicalDevices failed: %d\n", (int)vres);
+    if (vres != VK_SUCCESS) {  /* VK_INCOMPLETE means the list changed under us: not a "no match" result */
+        fprintf(stderr, "vkEnumeratePhysicalDevices failed or incomplete: %d\n", (int)vres);
         p_vkDestroyInstance(inst, NULL);
         printf("vk_result=FAIL device=none\n");
         return 1;
     }
 
     VkPhysicalDevice chosen = NULL;
+    int gfx_qfam = -1;
+    int name_matched = 0, qfam_truncated = 0;
     for (uint32_t i = 0; i < cap; i++) {
         VkPhysicalDevicePropertiesBuf props;
         memset(&props, 0, sizeof(props));
@@ -940,47 +965,42 @@ static int test_vulkan(const char *expect_renderer)
                i, props.deviceName, props.vendorID, props.deviceID, props.deviceType);
         if (i == 0 && props.deviceName[0] != '\0')
             snprintf(reported_name, sizeof(reported_name), "%s", props.deviceName);
-        if (!chosen) {
-            if (!expect_renderer || strstr(props.deviceName, expect_renderer) != NULL) {
+        if (chosen || (expect_renderer && strstr(props.deviceName, expect_renderer) == NULL))
+            continue;
+        name_matched = 1;
+        /* judge each name-matching candidate on graphics support: compute-only devices are skipped */
+        uint32_t qcount = 0;
+        p_vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qcount, NULL);
+        if (qcount == 0)
+            continue;
+        if (qcount > 64) {
+            qfam_truncated = 1;
+            continue;
+        }
+        VkQueueFamilyProperties qprops[64];
+        memset(qprops, 0, sizeof(qprops));
+        p_vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qcount, qprops);
+        for (uint32_t q = 0; q < qcount; q++) {
+            if ((qprops[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) && qprops[q].queueCount > 0) {
                 chosen = devs[i];
+                gfx_qfam = (int)q;
                 snprintf(reported_name, sizeof(reported_name), "%s", props.deviceName);
+                break;
             }
         }
     }
 
     if (!chosen) {
-        fprintf(stderr, "no Vulkan physical device matched expect_renderer=%s\n",
-                expect_renderer ? expect_renderer : "(any)");
+        if (qfam_truncated)
+            fprintf(stderr, "a candidate exposes more than 64 queue families: search incomplete\n");
+        else if (name_matched)
+            fprintf(stderr, "no VK_QUEUE_GRAPHICS_BIT queue family found on any matching device\n");
+        else
+            fprintf(stderr, "no Vulkan physical device matched expect_renderer=%s\n",
+                    expect_renderer ? expect_renderer : "(any)");
         p_vkDestroyInstance(inst, NULL);
         printf("vk_result=FAIL device=%s\n", reported_name);
-        return 9;
-    }
-
-    uint32_t qcount = 0;
-    p_vkGetPhysicalDeviceQueueFamilyProperties(chosen, &qcount, NULL);
-    if (qcount == 0) {
-        fprintf(stderr, "vkGetPhysicalDeviceQueueFamilyProperties returned 0\n");
-        p_vkDestroyInstance(inst, NULL);
-        printf("vk_result=FAIL device=%s\n", reported_name);
-        return 1;
-    }
-    if (qcount > 16) qcount = 16;
-    VkQueueFamilyProperties qprops[16];
-    memset(qprops, 0, sizeof(qprops));
-    p_vkGetPhysicalDeviceQueueFamilyProperties(chosen, &qcount, qprops);
-
-    int gfx_qfam = -1;
-    for (uint32_t i = 0; i < qcount; i++) {
-        if ((qprops[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && qprops[i].queueCount > 0) {
-            gfx_qfam = (int)i;
-            break;
-        }
-    }
-    if (gfx_qfam < 0) {
-        fprintf(stderr, "no VK_QUEUE_GRAPHICS_BIT queue family found\n");
-        p_vkDestroyInstance(inst, NULL);
-        printf("vk_result=FAIL device=%s\n", reported_name);
-        return 1;
+        return (name_matched || qfam_truncated) ? 1 : 9;
     }
 
     float qprio = 1.0f;
@@ -1352,9 +1372,14 @@ static int test_vulkan(const char *expect_renderer)
     si.pCommandBuffers = &cmd;
     vres = p_vkQueueSubmit(queue, 1, &si, fence);
     if (vres != VK_SUCCESS) {
-        if (vres == VK_ERROR_DEVICE_LOST)
-            work_pending = 1;
         fprintf(stderr, "vkQueueSubmit failed: %d\n", (int)vres);
+        if (vres == VK_ERROR_DEVICE_LOST) {
+            /* the submit error alone is not proof the work finished: bounded fence check decides if teardown is safe */
+            work_pending = 1;
+            VkResult wr = p_vkWaitForFences(dev, 1, &fence, 1, 5000000000ULL);
+            if (wr == VK_SUCCESS || wr == VK_ERROR_DEVICE_LOST)
+                work_pending = 0;
+        }
         goto cleanup;
     }
     work_pending = 1;
@@ -1425,13 +1450,13 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--expect-renderer") == 0) {
             if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
-                fprintf(stderr, "usage: %s [drm_render_node] [--egl-device] [--only-gles|--only-vk] [--expect-renderer <substring>]\n", argv[0]);
+                fprintf(stderr, "usage: %s [drm_render_node (GBM GLES only)] [--egl-device] [--only-gles|--only-vk] [--expect-renderer <substring>]\n", argv[0]);
                 return 2;
             }
             expect_renderer = argv[++i];
         } else if (strncmp(argv[i], "--expect-renderer=", 18) == 0) {
             if (argv[i][18] == '\0') {
-                fprintf(stderr, "usage: %s [drm_render_node] [--egl-device] [--only-gles|--only-vk] [--expect-renderer <substring>]\n", argv[0]);
+                fprintf(stderr, "usage: %s [drm_render_node (GBM GLES only)] [--egl-device] [--only-gles|--only-vk] [--expect-renderer <substring>]\n", argv[0]);
                 return 2;
             }
             expect_renderer = argv[i] + 18;
@@ -1455,6 +1480,10 @@ int main(int argc, char **argv)
         }
     }
 
+    if (pos > 0 && (!run_gles || use_egl_device)) {
+        fprintf(stderr, "the positional render node applies only to the GBM GLES path; it cannot be honored with --only-vk or --egl-device\n");
+        return 2;
+    }
     int gles_rc = 0;
     int vk_rc = 0;
     if (run_gles) {
