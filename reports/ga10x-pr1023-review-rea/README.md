@@ -58,8 +58,8 @@ the VRAM copy exists. With no VRAM in use the GPU suspends.
   (`$0xbebc200` ns at d73876) before idle is indicated.
 - The 500 ms autosuspend in `nv.c` is in `nv_pci_tegra_pm_init`, Tegra only `[S]`.
 
-This driver uses a 1000 ms autosuspend delay, counted from probe or from the last refused suspend or failed open. It is
-a debounce, not a stock value. The effect is at most one more second in D0. A refused suspend (busy lock, VRAM in use, lease held) is retried on the
+This driver uses a 1000 ms autosuspend delay, counted from probe, or from the last refused suspend,
+failed open, diagnostic open or PCI error recovery. It is a debounce, not a stock value. The effect is at most one more second in D0. A refused suspend (busy lock, VRAM in use, lease held) is retried on the
 same delay, where stock re-checks every 5 s.
 
 ## Fine and coarse

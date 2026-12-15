@@ -7668,6 +7668,19 @@ mod tests {
             ],
             2,
         );
+        let diagnostic = include_str!("../../../../kernel-open/nvidia/gpu_owner.c")
+            .split_once("static int open_gpu(struct inode")
+            .unwrap()
+            .1;
+        assert_glue_order(
+            diagnostic,
+            [
+                "open_gpu_locked(owner)",
+                "nv_rs_gpu_owner_unlock_diagnostic_open(owner)",
+                "pm_request_autosuspend(device->parent)",
+            ],
+            2,
+        );
         // The worker boots inside its power reference, and that boot parks before it returns.
         let worker = include_str!("../../kernel/adapter_start.rs")
             .split_once("lease.with_open_power(|| {")
