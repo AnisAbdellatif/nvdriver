@@ -1745,6 +1745,19 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual((qemu_ran, steps), (False, []))
         self.assertEqual(drivers, {b: "nouveau" for b in bdfs})
 
+    def test_a_rust_module_rebuilt_after_staging_is_refused_before_any_lock_or_unbind(self) -> None:
+        live = {**vfio.ignored_inputs(Path(tempfile.mkdtemp())), vfio.LIVE_RUST_MODULE: "0" * 64}  # not the staged b"KO"
+        err = io.StringIO()
+        with mock.patch.object(vfio, "ignored_inputs", lambda *a: live), contextlib.redirect_stderr(err):
+            rc, report, drivers, qemu_ran, steps = self._run()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("is not the live", err.getvalue())
+        self.assertEqual((qemu_ran, steps), (False, []))
+        live[vfio.LIVE_RUST_MODULE] = hashlib.sha256(b"KO").hexdigest()  # the same module: the run goes on
+        with mock.patch.object(vfio, "ignored_inputs", lambda *a: live):
+            rc, report, *_ = self._run()
+        self.assertEqual((rc, report["passed"]), (0, True))
+
     def test_an_empty_option_value_is_refused_not_read_as_not_given(self) -> None:
         for argv in (("--cmd", ""), ("--expect-stock-version", ""), ("--romfile", ""), ("--home-mount", ""),
                      ("--out-dir", ""), ("--driver", "stock", "--stock-kmods-dir", ""), ("--extra-blk", ":/mnt")):
@@ -1967,11 +1980,12 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertFalse(qemu_ran)
         self.assertEqual((steps, drivers), ([], {b: "nouveau" for b in self.BDFS}))  # nothing locked, unbound or started
         d = {"head": "h", "diff_sha256": "d", "untracked_sha256": "u"}
-        seq = iter([{"x": "a"}, {"x": "b"}])  # recorded for the config, then read again after the guest exited
+        ko = {vfio.LIVE_RUST_MODULE: hashlib.sha256(b"KO").hexdigest()}  # the staged module is the live one
+        seq = iter([{"x": "a", **ko}, {"x": "b", **ko}])  # recorded for the config, then read again after the guest exited
         with mock.patch.object(vfio, "ignored_inputs", lambda *a: next(seq)):
             rc, report, _, _, _ = self._run(trees=iter([d, d]))
         self.assertEqual((report["state"], report["passed"], report["ignored_inputs_unchanged"]), ("failed", False, False))
-        self.assertEqual(report["ignored_inputs_after"], {"x": "b"})
+        self.assertEqual(report["ignored_inputs_after"], {"x": "b", **ko})
         self.assertIn("not fingerprinted", report["provenance_note"])
 
     def test_a_failed_directory_lookup_is_unknown_not_absent(self) -> None:
