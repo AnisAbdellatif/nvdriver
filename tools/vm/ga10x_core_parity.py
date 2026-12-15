@@ -768,7 +768,8 @@ def check_ipc(g):
         c.call("cuEventRecord", ev, None)
         cp = run_child(["ipc", "--mem-handle", bytes(mh.reserved).hex(), "--evt-handle", bytes(eh.reserved).hex()])
         if cp.returncode != 0 or "IPC_CHILD_OK" not in cp.stdout:
-            raise RuntimeError(f"IPC child failed rc={cp.returncode}: {tail(cp)}")
+            kind = "IPC check INCONCLUSIVE (timing, not an ordering bug)" if "INCONCLUSIVE" in tail(cp) else "IPC child failed"
+            raise RuntimeError(f"{kind} rc={cp.returncode}: {tail(cp)}")
         got = list(struct.unpack(f"<{n}I", g.d2h(d, n * 4)))
         if got != [i * 7 + 3 + IPC_PRE_INCS + 1 for i in range(n)]:
             raise RuntimeError("parent did not observe the child's write through the IPC mapping")
@@ -1374,7 +1375,10 @@ def child_main(args):
             c.lib.cuIpcOpenEventHandle.argtypes = [ctypes.POINTER(ctypes.c_void_p), IpcHandle]
             c.call("cuIpcOpenEventHandle", ctypes.byref(ev), eh)
             # the wait only proves ordering if the event is still pending when we get here
-            if c.raw("cuEventQuery", ev) == 0:
+            qrc = c.raw("cuEventQuery", ev)
+            if qrc not in (0, 600):  # 600 = CUDA_ERROR_NOT_READY, the expected "still pending"
+                raise CudaError("cuEventQuery", qrc, "event query failed")
+            if qrc == 0:
                 raise RuntimeError("child: INCONCLUSIVE, imported event already complete before the wait (child start outlasted IPC_SPIN_CYCLES); raise it")
             c.call("cuEventSynchronize", ev)  # must order this process after the parent's queued increments
             want = [i * 7 + 3 + IPC_PRE_INCS for i in range(n)]
