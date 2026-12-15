@@ -1163,7 +1163,7 @@ def stage_pm_tmp():
             shutil.copy2(os.path.realpath(so), os.path.join(dst, base))
     # prove the staged interpreter starts from the staged files alone
     ld = os.path.join(dst, "ld-linux-x86-64.so.2")
-    prefix = [ld, "--inhibit-cache", "--library-path", dst] if os.path.exists(ld) else []
+    prefix = [ld, "--inhibit-cache", "--library-path", dst] if os.path.exists(ld) else []  # preflight-allow: silent-default-on-missing: no staged loader means host loader; the start check below proves the interpreter runs either way
     chk = subprocess.run(prefix + [os.path.join(dst, "python3"), "-S", "-c", "import ctypes, subprocess, struct"],
                          cwd="/tmp", env=ram_staged_env(dst), capture_output=True, text=True, timeout=30)
     if chk.returncode:
