@@ -28,7 +28,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "target/vm-vfio"
@@ -666,57 +666,53 @@ def stage_host_kmod(kind: str, src: Path, dst_ko: Path) -> None:
         raise ValueError(f"unsupported kmod kind: {kind}")
 
 
-def paths_alias(a: Path, b: Path) -> bool:
-    """True when `a` and `b` name the same file: same resolved path, or (when both exist)
-    the same inode through a hard link."""
-    if a.resolve() == b.resolve():
-        return True
-    try:
-        return a.exists() and b.exists() and a.samefile(b)
-    except OSError:
-        return False
+# Every file this tool writes (serial log, JSON report) carries this marker in its first bytes.
+# One rule replaces any deny-list of inputs: an output is created fresh, or overwrites only a
+# regular, unlinked file that already carries the marker, i.e. one this tool produced.
+OUTPUT_MARKER = "nv-rs-vfio-tool-output"
 
 
-def protected_input_paths(
-    out_dir: Path,
-    initramfs_path: Path,
-    romfile: Optional[str],
-    stock_kmods_dir: Optional[str],
-    extra_blk: Sequence[str],
-) -> List[Path]:
-    """Host files the run reads or hands to QEMU; no output (log/report) may alias them."""
-    prot = [VMLINUZ, initramfs_path, out_dir / "pr3-ssdt.aml", ROOT / "kernel-open/nvidia_rs.ko"]
-    # Module dirs the guest reads (default repo dir and any explicit one): every candidate name
-    # is listed even when absent, so a log can neither clobber nor create the module.
-    kdirs = [ROOT / "target/stock-580-kmods"] + ([Path(stock_kmods_dir)] if stock_kmods_dir else [])
-    for kdir in kdirs:
-        for name in ("nvidia.ko", "nvidia-uvm.ko"):
-            prot += [kdir / f"{name}{suffix}" for suffix in ("", ".zst", ".xz", ".gz")]
-    # Workload binaries/scripts the guest runs from /repo.
-    prot += [
-        ROOT / "target/hardware-hello/cuda-parity-suite",
-        ROOT / "target/hardware-hello/native_hello.sm70.cubin",
-        ROOT / "tools/vm/ga10x_cuda_smoke.py",
-    ]
-    if romfile:
-        prot.append(Path(romfile))
-    prot += [Path(spec.partition(":")[0]) for spec in extra_blk]
-    return prot
-
-
-def output_path_violation(out: Path, protected: Sequence[Path], generated_dirs: Sequence[Path]) -> Optional[str]:
-    """Reason `out` must not be used as an output file, or None. Containment in a generated
-    directory (guest root rebuilt every run, cached kernel/initramfs trees) is checked lexically
-    as well as after symlink resolution, because a rebuild replaces symlinks inside it."""
-    hit = next((q for q in protected if paths_alias(out, q)), None)
-    if hit is not None:
-        return f"would overwrite {hit} (boot input / module / ROM / disk image)"
-    lex = Path(os.path.abspath(out))
-    for gd in generated_dirs:
-        for root in (Path(os.path.abspath(gd)), gd.resolve()):
-            if lex.is_relative_to(root) or out.resolve().is_relative_to(root):
-                return f"lies inside generated directory {gd} (rebuilt or reused by the runner)"
+def output_refusal(path: Path) -> Optional[str]:
+    """Why `path` may not be written as a tool output, or None when it is new or our own."""
+    if not os.path.lexists(path):
+        return None
+    if path.is_symlink() or not path.is_file():
+        return "exists and is not a regular file"
+    if path.stat().st_nlink > 1:
+        return "is hard-linked elsewhere"
+    with path.open("rb") as fh:
+        if OUTPUT_MARKER.encode() not in fh.read(512):
+            return "exists and was not produced by this tool (move or delete it first)"
     return None
+
+
+def path_inside(path: Path, root: Path) -> bool:
+    """Lexical or symlink-resolved containment (a rebuild of `root` replaces symlinks in it)."""
+    for r in (Path(os.path.abspath(root)), root.resolve()):
+        if Path(os.path.abspath(path)).is_relative_to(r) or path.resolve().is_relative_to(r):
+            return True
+    return False
+
+
+def parse_suite_summaries(text: str) -> List[Dict[str, Any]]:
+    """Every `{...}` line of `text` that parses as a JSON object with a `passed` key, in order."""
+    found: List[Dict[str, Any]] = []
+    for line in text.splitlines():
+        t = line.strip()
+        if not (t.startswith("{") and t.endswith("}")):
+            continue
+        try:
+            obj = json.loads(t)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and "passed" in obj:
+            found.append(obj)
+    return found
+
+
+def suites_passed(summaries: Sequence[Dict[str, Any]]) -> bool:
+    """True when there is no summary or every summary says `passed` is exactly true."""
+    return all(j.get("passed") is True for j in summaries)
 
 
 def build_vfio_device_arg(
@@ -1316,6 +1312,7 @@ def run_qemu_streaming(
     timed_out = False
     deadline = time.monotonic() + timeout
     with log_out.open("wb", buffering=0) as log_f:
+        log_f.write(f"# {OUTPUT_MARKER}\n".encode())
         proc = subprocess.Popen(
             list(cmd),
             stdout=subprocess.PIPE,
@@ -1745,15 +1742,16 @@ def main() -> int:
     initramfs_path = out_dir / "initramfs.cpio.gz"
     log_out = Path(args.log_out) if args.log_out else ROOT / f"reports/vfio-guest-{tag}.log"
     report_out = Path(args.report_out) if args.report_out else ROOT / f"reports/vfio-guest-{tag}.json"
-    if paths_alias(log_out, report_out):
+    if log_out.resolve() == report_out.resolve():
         ap.error("--log-out and --report-out must name different files")
-    protected = protected_input_paths(
-        out_dir, initramfs_path, args.romfile, args.stock_kmods_dir, args.extra_blk,
-    )
     for opt, out in (("--log-out", log_out), ("--report-out", report_out)):
-        msg = output_path_violation(out, protected, [out_dir / "root", ROOT / "target/vm", OUT, ROOT / "target/stock-580.178.04"])
-        if msg:
-            ap.error(f"{opt} {out}: {msg}")
+        why = output_refusal(out)
+        if why is None and path_inside(out, out_dir / "root"):
+            why = f"lies inside the guest root {out_dir / 'root'}, which is rebuilt on every run"
+        if why:
+            ap.error(f"{opt} {out}: {why}")
+    if args.stock_kmods_dir and path_inside(Path(args.stock_kmods_dir), out_dir / "root"):
+        ap.error(f"--stock-kmods-dir {args.stock_kmods_dir} lies inside the guest root, which is rebuilt before it is read")
     log_out.parent.mkdir(parents=True, exist_ok=True)
     report_out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1825,29 +1823,24 @@ def main() -> int:
     out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout))
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
     run_rc = None
-    suite_json = None
-    suite_all_passed = True
     for line in out.splitlines():
-        s = line.strip()
-        if "NV_RS_VFIO_RUN_END rc=" in s:
-            tail = s.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()[0]
+        s_ = line.strip()
+        if "NV_RS_VFIO_RUN_END rc=" in s_:
+            tail = s_.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()[0]
             try:
                 run_rc = int(tail)
             except ValueError:
                 pass
-        elif s.startswith("{") and s.endswith("}") and '"passed":' in s:
-            try:
-                suite_json = json.loads(s)
-                suite_all_passed = suite_all_passed and suite_json.get("passed") is True
-            except json.JSONDecodeError:
-                pass
+    summaries = parse_suite_summaries(out)
+    suite_json = summaries[-1] if summaries else None
 
     clean_unload = check_clean_unload(out, args.driver)
     rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
     passed = (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
-        suite_json is None or suite_all_passed
+        suites_passed(summaries)
     )
     report = {
+        "_nv_rs_output": "run_vfio_guest",
         "passed": passed,
         "bdf": bdfs[0] if len(bdfs) == 1 else ",".join(bdfs),
         "bdfs": bdfs,

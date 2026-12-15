@@ -717,38 +717,40 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             vfio.vfio_slot_device_args("0000:01:00.1", ["0000:01:00.2"], "rp0")
 
-    def test_paths_alias_detects_hard_links_and_symlinks(self) -> None:
+    def test_output_refusal_only_allows_fresh_or_own_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
-            (p / "a").write_text("x")
-            os.link(p / "a", p / "hard")
-            (p / "sym").symlink_to(p / "a")
-            (p / "other").write_text("x")
-            self.assertTrue(vfio.paths_alias(p / "hard", p / "a"))
-            self.assertTrue(vfio.paths_alias(p / "sym", p / "a"))
-            self.assertFalse(vfio.paths_alias(p / "other", p / "a"))
-            self.assertFalse(vfio.paths_alias(p / "new", p / "a"))
+            self.assertIsNone(vfio.output_refusal(p / "new.log"))
+            own = p / "own.log"
+            own.write_text(f"# {vfio.OUTPUT_MARKER}\nserial\n")
+            self.assertIsNone(vfio.output_refusal(own))
+            foreign = p / "nvidia.ko"
+            foreign.write_bytes(b"\x7fELF module")
+            self.assertIn("not produced", vfio.output_refusal(foreign) or "")
+            os.link(own, p / "hard.log")
+            self.assertIn("hard-linked", vfio.output_refusal(own) or "")
+            (p / "sym.log").symlink_to(foreign)
+            self.assertIn("not a regular", vfio.output_refusal(p / "sym.log") or "")
+            self.assertIn("not a regular", vfio.output_refusal(p) or "")
 
-    def test_output_guard_covers_modules_disks_and_rebuilt_root(self) -> None:
+    def test_path_inside_is_lexical_and_resolved(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
-            mods = p / "mods"
-            mods.mkdir()
-            (mods / "nvidia.ko.zst").write_bytes(b"z")
-            (p / "d.img").write_bytes(b"i")
-            out_dir = p / "out"
-            (out_dir / "root").mkdir(parents=True)
-            ext = p / "external"
-            ext.mkdir()
-            (out_dir / "root/bin").symlink_to(ext)
-            prot = vfio.protected_input_paths(out_dir, out_dir / "initramfs.cpio.gz", None, str(mods), [f"{p / 'd.img'}:/mnt/x"])
-            for bad in (mods / "nvidia.ko.zst", p / "d.img"):
-                self.assertIn("would overwrite", vfio.output_path_violation(bad, prot, [out_dir / "root"]) or "")
-            # Lexically inside the rebuilt root even though the symlink resolves outside.
-            self.assertIn("generated directory", vfio.output_path_violation(out_dir / "root/bin/serial.log", prot, [out_dir / "root"]) or "")
-            self.assertIn("would overwrite", vfio.output_path_violation(mods / "nvidia.ko", prot, [out_dir / "root"]) or "")
-            self.assertIn("would overwrite", vfio.output_path_violation(vfio.ROOT / "tools/vm/ga10x_cuda_smoke.py", prot, []) or "")
-            self.assertIsNone(vfio.output_path_violation(p / "ok.log", prot, [out_dir / "root"]))
+            (p / "root").mkdir()
+            (p / "ext").mkdir()
+            (p / "root/bin").symlink_to(p / "ext")
+            self.assertTrue(vfio.path_inside(p / "root/bin/serial.log", p / "root"))
+            self.assertTrue(vfio.path_inside(p / "ext/x", p / "ext"))
+            self.assertFalse(vfio.path_inside(p / "ok.log", p / "root"))
+
+    def test_suite_summaries_accept_whitespace_and_require_every_passed_true(self) -> None:
+        text = 'noise\n{"passed": false}\n{ "passed" : true }\n{not json}\n{"other": 1}\n'
+        got = vfio.parse_suite_summaries(text)
+        self.assertEqual(len(got), 2)
+        self.assertFalse(vfio.suites_passed(got))
+        self.assertTrue(vfio.suites_passed([]))
+        self.assertTrue(vfio.suites_passed([{"passed": True}, {"passed": True}]))
+        self.assertFalse(vfio.suites_passed([{"passed": None}]))
 
 
 class StockLoadBlockTests(unittest.TestCase):
@@ -798,9 +800,21 @@ class StageBusyboxTests(unittest.TestCase):
                 vfio.stage_busybox(self.fs)
                 self.assertEqual((self.fs / "bin/busybox").read_bytes(), (tools / "busybox").read_bytes())
 
+    def _dynamic_elf(self) -> Path:
+        """A dynamically linked system binary (the interpreter itself may be static)."""
+        for cand in ("/bin/sh", "/usr/bin/env", "/bin/ls"):
+            real = Path(cand).resolve()
+            if not real.is_file():
+                continue
+            ldd = subprocess.run(["ldd", str(real)], capture_output=True, env={"LC_ALL": "C"}, check=False)
+            if b"not a dynamic" not in ldd.stdout + ldd.stderr:
+                src = Path(self.fs.parent) / "fake-busybox"
+                shutil.copy2(real, src)
+                return src
+        self.skipTest("no dynamically linked system binary available")
+
     def test_dynamic_binary_stages_elf_interpreter_and_libraries(self) -> None:
-        src = Path(self.fs.parent) / "fake-busybox"
-        shutil.copy2(sys.executable, src)
+        src = self._dynamic_elf()
 
         vfio.stage_busybox(self.fs, src=src)
 
@@ -815,8 +829,7 @@ class StageBusyboxTests(unittest.TestCase):
     def test_staging_works_through_the_lib_symlinks(self) -> None:
         # fs/lib is a symlink into usr/lib; creating the parent through it used to raise
         # FileExistsError and abort the build.
-        src = Path(self.fs.parent) / "fake-busybox"
-        shutil.copy2(sys.executable, src)
+        src = self._dynamic_elf()
 
         vfio.stage_busybox(self.fs, src=src)
 
