@@ -251,6 +251,9 @@ fi
 
 Q=timestamp,power.draw,power.limit,power.max_limit,clocks.sm,clocks.mem,pstate,temperature.gpu,utilization.gpu,clocks_throttle_reasons.active
 echo "t_epoch,ac,bat_status,bat_w,$Q" > "$OUT/samples.csv" || { echo "cannot write samples.csv" >&2; exit 1; }
+# AC was read long before the load started: unplugged since then means the transition cannot be timed against the load.
+# Last thing before the prompt (nothing slow in between), so an unplug after the prompt is never refused.
+[ "$(cat "$AC/online")" = 1 ] || { echo "AC went offline before logging started; replug and rerun" >&2; sync; exit 1; }
 echo "logging to $OUT for ${DUR}s -- UNPLUG NOW (after the load ramps up), replug at the end"
 check_load() { # mid-run: an already failed load ends the run; the result that counts is read after the final report
   [ -n "$LOAD_UNIT" ] || return 0
@@ -262,8 +265,6 @@ check_load() { # mid-run: an already failed load ends the run; the result that c
 # recorded; a later transition or a load seen finished never changes this (set once, never cleared)
 AC_SEEN=0 LOADED_AFTER_AC=0
 note_load_running() { [ "$AC_SEEN" != 1 ] || LOADED_AFTER_AC=1; }
-# AC was read long before the load started: unplugged since then means the transition cannot be timed against the load
-[ "$(cat "$AC/online")" = 1 ] || { echo "AC went offline before logging started; replug and rerun" >&2; exit 1; }
 END=$(( $(date +%s) + DUR )); prev=1
 while [ "$(date +%s)" -lt "$END" ]; do
   check_load

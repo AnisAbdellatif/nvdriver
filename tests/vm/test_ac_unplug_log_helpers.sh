@@ -160,7 +160,7 @@ if unplug:
         time.sleep(unplug); open(f"{t}/ps/ACAD/online", "w").write("0")
     threading.Thread(target=pull, daemon=True).start()
 open(f"{t}/ps/ACAD/online", "w").write("1")
-p = subprocess.Popen(["bash", src, "-d", "6", "-i", "0.5", "-P", "--", "sh", "-c", load], env=env,
+p = subprocess.Popen(["bash", src, "-d", os.environ.get("E2E_D", "6"), "-i", os.environ.get("E2E_I", "0.5"), "-P", "--", "sh", "-c", load], env=env,
                      stdout=open(f"{t}/e2e.out", "w"), stderr=subprocess.STDOUT, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
 if sig:
     time.sleep(float(after)); p.send_signal(getattr(signal, "SIG" + sig))
@@ -188,6 +188,14 @@ o=$(ov 1.5 "$LD sleep 4"); grep -q "AC 1 -> 0" <<<"$o" || fail "unplug then end:
 grep -q "unverified" <<<"$o" && fail "unplug then end (load still running after it) flagged"
 ov 0 "$LD sleep 1; printf 0 > $T/ps/ACAD/online" | grep -q "not seen running after the first AC transition" || fail "same interval not flagged"
 [ "$(units_left "$(base_of)")" = 0 ] || fail "units left after a normal run"
+# F1: AC offline before the prompt is refused and the prompt is never printed; an unplug right after the prompt is accepted
+e2e "$LD printf 0 > $T/ps/ACAD/online; sleep 5"; rc=$?
+[ $rc -eq 1 ] && grep -q 'AC went offline before logging started' "$T/e2e.out" && ! grep -q 'UNPLUG NOW' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "offline-before-prompt not refused (rc=$rc) or prompt printed"; }
+o=$(ov 0.01 "$LD sleep 4")
+grep -q "AC 1 -> 0" <<<"$o" && grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "unplug right after the prompt was refused or not recorded"; }
+# F3: transition recorded in the LAST sample iteration; only the final wait loop sees the load running after it
+o=$(E2E_D=3 E2E_I=2 ov 1 "$LD sleep 6"); grep -q "AC 1 -> 0" <<<"$o" || fail "final-loop case: no transition recorded"
+grep -q "unverified" <<<"$o" && fail "final wait loop did not count the load running after the transition"
 e2e 'echo pci_bus_id=0000:01:00.0; exit 3'; rc=$?
 [ $rc -eq 1 ] && ! grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "failed load gave rc=$rc or printed done"; }
 [ "$(units_left "$(base_of)")" = 0 ] || fail "units left after a failed load"
