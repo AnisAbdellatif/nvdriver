@@ -214,7 +214,7 @@ e2e 'echo pci_bus_id=0000:01:00.0; exit 3'; rc=$?
 [ $rc -eq 1 ] && ! grep -q '^done:' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "failed load gave rc=$rc or printed done"; }
 [ "$(units_left "$(base_of)")" = 0 ] || fail "units left after a failed load"
 for sg in INT:130 TERM:143; do
-  SIG=${sg%%:*} SIG_AFTER=3 e2e 'echo pci_bus_id=0000:01:00.0; sleep 30'; rc=$?
+  SIG=${sg%%:*} SIG_AFTER=3 e2e 'echo pci_bus_id=0000:01:00.0; echo load_ready=1; sleep 30'; rc=$?
   [ $rc -eq "${sg##*:}" ] || { cat "$T/e2e.out" >&2; fail "SIG${sg%%:*} gave rc=$rc, want ${sg##*:}"; }
   grep -q '^done:' "$T/e2e.out" && fail "done printed after SIG${sg%%:*}"
   [ "$(units_left "$(base_of)")" = 0 ] || fail "units left after SIG${sg%%:*}"
