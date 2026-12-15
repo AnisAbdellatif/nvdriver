@@ -223,7 +223,9 @@ class VfioParityDiffTests(unittest.TestCase):
 
         # When Rust emits no hwmon block at all, stock multi-GPU keys remain distinct.
         r_empty = "PASS smoke ok\n" + _smi_block("1530 MHz")
-        res_empty = _compare(ok, s_log, ok, r_empty)
+        res_empty = vdiff.compare_artifacts({**ok, "bdfs": ["0000:00:04.0", "0000:00:05.0"], "config": dict(_CFG), "stock": {"uvm_loaded": True}},
+                                            s_log, {**ok, "bdfs": ["0000:00:04.0", "0000:00:05.0"], "config": dict(_CFG)}, r_empty)
+        self.assertIn("hwmon.block.rust", [d["field"] for d in res_empty["strict_diffs"]])
         self.assertEqual(
             res_empty["hwmon_diff"]["missing_in_rust"],
             ["0000:00:04.0/power1_average", "0000:00:05.0/power1_average"],
@@ -1358,6 +1360,17 @@ class ReviewRoundTests(unittest.TestCase):
         res = _compare(self.OK, log, self.OK, log)
         self.assertFalse(res["passed"])
         self.assertIn("hwmon.timeouts.stock", [d["field"] for d in res["strict_diffs"]])
+
+    def test_the_probe_status_is_the_last_record_and_booleans_stay_strict(self) -> None:
+        log = "NV_PARITY_SMI_RC=0\nPASS a ok\n" + _smi_block("1 MHz") + _HW + "NV_PARITY_SMI_RC=3\n"  # a workload printed the first
+        res = _compare(self.OK, log, self.OK, log)
+        self.assertIn("smi.rc.stock", [d["field"] for d in res["strict_diffs"]])
+        strict, vol = vdiff.diff_nested({"verified": True}, {"verified": 1}, prefix="x", volatile_fields={"verified"})
+        self.assertEqual((len(strict), len(vol)), (1, 0))
+        strict, vol = vdiff.diff_nested({"t_ms": True}, {"t_ms": 2}, prefix="x", volatile_fields={"t_ms"})
+        self.assertEqual((len(strict), len(vol)), (1, 0))
+        strict, vol = vdiff.diff_nested({"t_ms": 10}, {"t_ms": 12}, prefix="x", volatile_fields={"t_ms"})
+        self.assertEqual((len(strict), len(vol)), (0, 1))
 
     def test_a_missing_hwmon_block_or_a_class_change_is_not_a_pass(self) -> None:
         with_hw = "PASS a ok\n" + _smi_block("1 MHz") + _HW

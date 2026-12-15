@@ -306,6 +306,8 @@ _SENTINEL_RE = re.compile(r"n/a|unknown|error|not supported|unavailable|\[.*\]",
 
 def _value_class(v: Any) -> tuple[str, str]:
     """('num', unit) for "<number>[ unit]", ('sentinel', '') for N/A / error markers, else ('text', '')."""
+    if isinstance(v, bool):
+        return ("bool", "")  # never numeric: true vs 2 is a change, not drift
     if isinstance(v, (int, float)):
         return ("num", "")
     text = str(v)
@@ -355,7 +357,7 @@ def diff_nested(
             s_sub, v_sub = diff_nested(s_item, r_item, prefix=f"{prefix}[{idx}]", volatile_fields=volatile)
             strict.extend(s_sub)
             vol_deltas.extend(v_sub)
-    elif stock != rust:
+    elif stock != rust or isinstance(stock, bool) != isinstance(rust, bool):  # True == 1 in Python
         entry = {"field": prefix, "stock": stock, "rust": rust}
         # Only value drift is exempt: both sides scalar and of the same class, where a reading is
         # numeric only if the whole value is "<number>[ unit]" ("41 C"), not merely contains digits.
@@ -557,12 +559,12 @@ def compare_artifacts(
     stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END, True))
     rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END, True))
     for arm, log in (("stock", stock_log), ("rust", rust_log)):
-        h = HWMON_TO_RE.search(log)
-        if h and int(h.group(1)) != 0:  # a hung read is dropped from the block: name it, never read it as a missing channel
-            block_strict.append({"field": f"hwmon.timeouts.{arm}", "problem": f"{h.group(1)} hwmon read(s) timed out in the guest"})
-        m = SMI_RC_RE.search(log)
-        if m and int(m.group(1)) != 0:  # nvidia-smi failed or timed out in the guest: say why the XML is empty
-            block_strict.append({"field": f"smi.rc.{arm}", "problem": f"nvidia-smi -q -x exited {m.group(1)} in the guest"})
+        h = next(iter(HWMON_TO_RE.findall(log)[-1:]), None)  # the probe runs after the workload: its record is the last
+        if h and int(h) != 0:  # a hung read is dropped from the block: name it, never read it as a missing channel
+            block_strict.append({"field": f"hwmon.timeouts.{arm}", "problem": f"{h} hwmon read(s) timed out in the guest"})
+        m = next(iter(SMI_RC_RE.findall(log)[-1:]), None)
+        if m and int(m) != 0:  # nvidia-smi failed or timed out in the guest: say why the XML is empty
+            block_strict.append({"field": f"smi.rc.{arm}", "problem": f"nvidia-smi -q -x exited {m} in the guest"})
 
     stock_wl = parse_workload_summary(stock_log)
     rust_wl = parse_workload_summary(rust_log)
@@ -825,7 +827,7 @@ def _runner_error(outcome: str, driver: str, proc: subprocess.Popen[str], runner
         text += "; the runner died in the hardware phase, so its QEMU or a host step may still be running"
         if isinstance(runner, dict) and runner.get("qemu_pidfile"):
             text += f" (QEMU's PID file: {runner['qemu_pidfile']})"
-        return rvg.QemuStillRunning(proc.pid, text, [rvg.live_child("runner", proc.pid, True)])
+        return rvg.QemuStillRunning(proc.pid, text, None)  # the runner is reaped: its PID is not a live child
     return RuntimeError(text)
 
 
