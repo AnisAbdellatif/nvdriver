@@ -133,6 +133,7 @@ unit_show() {
 # true when the unit's cgroup holds no process: systemd dropped it (empty ControlGroup, what it reports for a unit
 # whose processes are all gone), the directory is gone, or cgroup.events says populated 0; "?" (unread) is no proof
 CGROOT=/sys/fs/cgroup # fixed, never read from the caller (the host test assigns it after sourcing the function)
+# cgroup v2 only (CGROOT is the unified hierarchy); a missing dir counts as empty there
 cgroup_empty() {
   [ "$U_CG" != "?" ] || return 1
   [ -n "$U_CG" ] || return 0
