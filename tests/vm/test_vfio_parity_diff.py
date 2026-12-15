@@ -39,7 +39,9 @@ SAMPLE_SMI_XML = """<?xml version="1.0" ?>
       <gpu_temp>{temp}</gpu_temp>
     </temperature>
     <gpu_power_readings>
-      <power_draw>{power}</power_draw>
+      <power_draw>N/A</power_draw>
+      <average_power_draw>{power}</average_power_draw>
+      <instant_power_draw>N/A</instant_power_draw>
       <current_power_limit>115.00 W</current_power_limit>
     </gpu_power_readings>
   </gpu>
@@ -72,12 +74,28 @@ _CFG = {"cmd": "w", "tree": _TREE, "kernel_sha256": "k", "ignored_inputs": {"a":
         "home_mount_stat": None, "extra_blk_stat": []}
 
 
+def _no_host(cmd: str, td: str) -> str:
+    """The probe command reading `td`/hwmon* instead of the machine's /sys/class/hwmon."""
+    return cmd.replace("/sys/class/hwmon/hwmon*", f'"{td}"/hwmon*')
+
+
+_HW = f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\n"
+
+
+def _ca(s_rep, s_log, r_rep, r_log, **kw):
+    """compare_artifacts with a probe hwmon block added to a log that has none (a probe always prints one);
+    tests of a missing block call vdiff.compare_artifacts directly."""
+    def with_hw(log):
+        return log if vdiff.HWMON_START in log else log.rstrip("\n") + "\n" + _HW
+    return vdiff.compare_artifacts(s_rep, with_hw(s_log), r_rep, with_hw(r_log), **kw)
+
+
 def _compare(stock_report, stock_log, rust_report, rust_log):
     """compare_artifacts with the recorded experiment both arms of a real run carry."""
     def full(r):
         return {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), "stock": {"uvm_loaded": True}, **r}
     stock_report = {"stock": {"uvm_loaded": True}, **stock_report}
-    return vdiff.compare_artifacts(full(stock_report), stock_log, full(rust_report), rust_log)
+    return _ca(full(stock_report), stock_log, full(rust_report), rust_log)
 
 
 class VfioParityDiffTests(unittest.TestCase):
@@ -213,8 +231,9 @@ class VfioParityDiffTests(unittest.TestCase):
 
     def test_missing_smi_output_fails(self) -> None:
         ok = {"state": "passed", "passed": True, "elapsed_ms": 100.0}
-        for log in ("PASS smoke ok\n", "<nvidia_smi_log><attached_gpus>0</attached_gpus></nvidia_smi_log>",
-                    "<nvidia_smi_log><broken></nvidia_smi_log>"):
+        wrap = lambda body: f"PASS smoke ok\n{vdiff.SMI_XML_START}\n{body}\n{vdiff.SMI_XML_END}\n"  # noqa: E731
+        for log in ("PASS smoke ok\n", wrap(""), wrap("<nvidia_smi_log><attached_gpus>0</attached_gpus></nvidia_smi_log>"),
+                    wrap("<nvidia_smi_log><broken></nvidia_smi_log>")):
             with self.subTest(log=log):
                 res = _compare(ok, log, ok, log)
                 self.assertFalse(res["passed"])
@@ -241,7 +260,7 @@ class VfioParityDiffTests(unittest.TestCase):
                 stub.write_text("#!/bin/sh\nexit 0\n")
                 stub.chmod(0o755)
                 env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}"}
-                r = subprocess.run(["sh", "-c", cmd.replace("nvidia-smi -q -x", "true")], capture_output=True, text=True, check=False, env=env)
+                r = subprocess.run(["sh", "-c", _no_host(cmd.replace("nvidia-smi -q -x", "true"), td)], capture_output=True, text=True, check=False, env=env, timeout=60)
             self.assertIn(vdiff.HWMON_END, r.stdout)
 
     def test_failed_check_is_sticky(self) -> None:
@@ -367,9 +386,9 @@ class VfioParityDiffTests(unittest.TestCase):
             self.assertIn(why, json.dumps(res["strict_diffs"]))
         cfg = {**_CFG, "home_mount": "/h", "home_mount_stat": {"size": 1, "mtime_ns": 2}}
         full = lambda c: {"state": "passed", "passed": True, "bdfs": ["0000:01:00.0"], "config": c, "stock": {"uvm_loaded": True}}  # noqa: E731
-        res = vdiff.compare_artifacts(full(cfg), tele, full(cfg), tele, same_invocation=True)
+        res = _ca(full(cfg), tele, full(cfg), tele, same_invocation=True)
         self.assertTrue(res["passed"])  # one invocation: path, size and mtime equal
-        res = vdiff.compare_artifacts(full(cfg), tele, full({**cfg, "home_mount_stat": {"size": 1, "mtime_ns": 3}}), tele,
+        res = _ca(full(cfg), tele, full({**cfg, "home_mount_stat": {"size": 1, "mtime_ns": 3}}), tele,
                                       same_invocation=True)
         self.assertFalse(res["passed"])
         with tempfile.TemporaryDirectory() as td:
@@ -444,7 +463,7 @@ class VfioParityDiffTests(unittest.TestCase):
             stub.write_text("#!/bin/sh\nexit 0\n")
             stub.chmod(0o755)
             env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}"}
-            r = subprocess.run(["sh", "-c", cmd.replace("nvidia-smi -q -x", "true")], capture_output=True, text=True, check=False, env=env)
+            r = subprocess.run(["sh", "-c", _no_host(cmd.replace("nvidia-smi -q -x", "true"), td)], capture_output=True, text=True, check=False, env=env, timeout=60)
         self.assertIn(vdiff.HWMON_END, r.stdout)
         self.assertEqual(r.returncode, 7)
 
@@ -581,7 +600,7 @@ class VfioParityDiffTests(unittest.TestCase):
         def run(stock_rec, cmd="w"):
             cfg = {**_CFG, "cmd": cmd}
             rep = {"bdfs": ["0000:01:00.0"], "config": cfg, **ok}
-            return vdiff.compare_artifacts({**rep, "stock": stock_rec}, log, rep, log)
+            return _ca({**rep, "stock": stock_rec}, log, rep, log)
         self.assertTrue(run({"uvm_loaded": True})["passed"])
         suite = run({"uvm_loaded": False}, cmd=vdiff.build_guest_probe_command(vdiff.resolve_default_workload_cmd()))  # as recorded
         custom = run({"uvm_loaded": False})
@@ -644,6 +663,11 @@ class VfioParityDiffTests(unittest.TestCase):
                 with self.assertRaises(ProcessLookupError):  # the runner was its own session leader: its group is gone
                     os.killpg(pgid, 0)
             finally:
+                if pgid is None:  # the assertion above failed before the pid was read: kill the group anyway
+                    try:
+                        pgid = int((arm / "pid").read_text())
+                    except (OSError, ValueError):
+                        pass
                 if pgid:
                     try:
                         os.killpg(pgid, signal.SIGKILL)
@@ -950,7 +974,7 @@ class VfioParityDiffTests(unittest.TestCase):
                  "live_children": []}, False, 130, rvg.Interrupted, ""),
                 ("no report, other exit status", None, False, 1, RuntimeError, "no report"),
                 ("runner still alive after the wait", None, True, None, rvg.QemuStillRunning,
-                 "runner PID 7 is still running and holds the GPU lock"),
+                 "runner PID 7 is still running (it may hold the GPU lock and QEMU)"),
                 ("runner died in the hardware phase with only started", {"state": "started", "phase": "hardware",
                  "live_children": []}, False, -9, rvg.QemuStillRunning, "may still be running"),
                 ("runner died after listing its QEMU", {"state": "started", "phase": "hardware", "live_children": qemu99},
@@ -1051,7 +1075,7 @@ class VfioParityDiffTests(unittest.TestCase):
 
     def _cmp2(self, stock_log, rust_log, *, bdfs=("0000:01:00.0", "0000:02:00.0")):
         rep = {"state": "passed", "passed": True, "bdfs": list(bdfs), "config": dict(_CFG), "stock": {"uvm_loaded": True}}
-        return vdiff.compare_artifacts(dict(rep), stock_log, dict(rep), rust_log)
+        return _ca(dict(rep), stock_log, dict(rep), rust_log)
 
     def test_smi_gpus_are_matched_by_id_one_per_selected_card_and_only_from_the_probe_block(self) -> None:
         a, b = ("00000000:01:00.0", "A"), ("00000000:02:00.0", "B")
@@ -1089,15 +1113,15 @@ class VfioParityDiffTests(unittest.TestCase):
                     rep = {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), "stock": {"uvm_loaded": True}, **r}
                     (rep if where == "report" else rep["config"])["repo_rw"] = val
                     return rep
-                res = vdiff.compare_artifacts(full(ok), log, {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), "stock": {"uvm_loaded": True}, **ok}, log)
+                res = _ca(full(ok), log, {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), "stock": {"uvm_loaded": True}, **ok}, log)
                 self.assertFalse(res["passed"], (where, val))
                 self.assertTrue(any("repo_rw" in d["field"] for d in res["strict_diffs"]), (where, val))
         both = {"bdfs": ["0000:01:00.0"], "config": {**_CFG, "repo_rw": True}, "stock": {"uvm_loaded": True}, **ok}  # identical, so only the rule itself can refuse
-        res = vdiff.compare_artifacts(both, log, both, log)
+        res = _ca(both, log, both, log)
         self.assertFalse(res["passed"])
         self.assertTrue(any(d["field"].startswith("config.repo_rw.") for d in res["strict_diffs"]))
         clean = {"bdfs": ["0000:01:00.0"], "config": {**_CFG, "repo_rw": False}, "stock": {"uvm_loaded": True}, **ok}  # an explicit false is the old read-only run
-        self.assertTrue(vdiff.compare_artifacts(clean, log, clean, log)["passed"])
+        self.assertTrue(_ca(clean, log, clean, log)["passed"])
         with tempfile.TemporaryDirectory() as td:  # --compare-only goes through the same function
             p = Path(td)
             (s, _sl), (r, _rl) = self._pair(p)
@@ -1112,7 +1136,7 @@ class VfioParityDiffTests(unittest.TestCase):
         def cmp_with(**cfg):
             c = {**_CFG, **cfg}
             rep = {"bdfs": ["0000:01:00.0"], "config": c, "stock": {"uvm_loaded": True}, **ok}
-            return vdiff.compare_artifacts(dict(rep), log, dict(rep), log)
+            return _ca(dict(rep), log, dict(rep), log)
         self.assertTrue(cmp_with()["passed"])
         for k, bad in (("kernel_sha256", None), ("ignored_inputs", {"a": None}), ("host_userspace", {"/usr/bin/nvidia-smi": None}),
                        ("host_firmware", {"x": None}), ("guest_devices", []), ("cmd", ""), ("tree", {}), ("romfile", "/r.rom")):
@@ -1122,7 +1146,7 @@ class VfioParityDiffTests(unittest.TestCase):
         for k in ("kernel_sha256", "host_firmware", "guest_devices", "ignored_inputs", "host_userspace"):  # key absent in both
             c = {x: v for x, v in _CFG.items() if x != k}
             rep = {"bdfs": ["0000:01:00.0"], "config": c, "stock": {"uvm_loaded": True}, **ok}
-            self.assertFalse(vdiff.compare_artifacts(dict(rep), log, dict(rep), log)["passed"], k)
+            self.assertFalse(_ca(dict(rep), log, dict(rep), log)["passed"], k)
 
     def test_run_vfio_arm_forwards_every_experiment_flag_and_starts_its_own_session(self) -> None:
         seen = {}
@@ -1150,7 +1174,7 @@ class VfioParityDiffTests(unittest.TestCase):
             os.mkfifo(d / "report.json")
             (d / "real").write_text("{}")
             (d / "serial.log").symlink_to(d / "real")
-            sg.signal(sg.SIGALRM, lambda *a: (_ for _ in ()).throw(AssertionError("blocked on a FIFO")))
+            old = sg.signal(sg.SIGALRM, lambda *a: (_ for _ in ()).throw(AssertionError("blocked on a FIFO")))
             sg.alarm(10)
             try:
                 with self.assertRaises(OSError):
@@ -1162,6 +1186,7 @@ class VfioParityDiffTests(unittest.TestCase):
                     vdiff.read_run_dir(d)
             finally:
                 sg.alarm(0)
+                sg.signal(sg.SIGALRM, old)
 
     def test_compare_only_refuses_a_report_that_is_not_an_object(self) -> None:
         for junk in ("[]", "null", "7", '"x"', "[{}]"):
@@ -1250,7 +1275,7 @@ class VfioParityDiffTests(unittest.TestCase):
             stub.chmod(0o755)
             cmd = vdiff.build_guest_probe_command("true").replace("/sys/class/hwmon/hwmon*", f'"{td}"/hwmon*').replace("nvidia-smi -q -x", "true")
             env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}"}
-            r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env=env)
+            r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
             chans = vdiff.parse_hwmon_block(vdiff.extract_block(r.stdout, vdiff.HWMON_START, vdiff.HWMON_END) or "")
             (dev,) = chans.values()
             self.assertEqual(list(dev), ["temp2_input"])
@@ -1260,6 +1285,95 @@ def _smi_block(sm_clock: str) -> str:
     xml = SAMPLE_SMI_XML.format(driver_version="580.178.04", reserved="260 MiB", temp="41 C", power="12.50 W")
     xml = xml.replace("</gpu>", f"  <clocks><sm_clock>{sm_clock}</sm_clock></clocks>\n  </gpu>")
     return f"{vdiff.SMI_XML_START}\n{xml}\n{vdiff.SMI_XML_END}\n"
+
+
+class ReviewRoundTests(unittest.TestCase):
+    """Reviewer round of PR 1016: power fallbacks, volatile siblings, probe failure reasons, input refusals."""
+    _cli = VfioParityDiffTests._cli
+    _arm = VfioParityDiffTests._arm
+    _pair = VfioParityDiffTests._pair
+    _co = VfioParityDiffTests._co
+    OK = {"state": "passed", "passed": True}
+
+    def test_power_reading_falls_through_na_and_reads_the_dtd_tags(self) -> None:
+        self.assertEqual(vdiff._power_w({"power_draw": "N/A", "average_power_draw": "12.50 W"}), 12.5)
+        self.assertEqual(vdiff._power_w({"power_draw": "N/A", "average_power_draw": "N/A", "instant_power_draw": "9 W"}), 9.0)
+        self.assertIsNone(vdiff._power_w({"power_draw": "N/A", "average_power_draw": "N/A"}))
+        xml = SAMPLE_SMI_XML.format(driver_version="580", reserved="1 MiB", temp="1 C", power="1 W").replace(
+            "<average_power_draw>1 W</average_power_draw>", "<average_power_draw>N/A</average_power_draw>").replace(
+            "<instant_power_draw>N/A</instant_power_draw>", "<instant_power_draw>7.25 W</instant_power_draw>")
+        m = vdiff.extract_telemetry_metrics(vdiff.parse_nvidia_smi_xml(xml), {}, {}, "")
+        self.assertEqual(m["power_draw_w"], 7.25)
+
+    def test_module_and_memory_power_readings_are_volatile_siblings(self) -> None:
+        def log(state: str, w: str) -> str:
+            xml = SAMPLE_SMI_XML.format(driver_version="580.178.04", reserved="260 MiB", temp="41 C", power="12 W").replace(
+                "</gpu>", f"<module_power_readings><power_state>{state}</power_state><average_power_draw>{w}"
+                f"</average_power_draw><instant_power_draw>{w}</instant_power_draw></module_power_readings>"
+                f"<gpu_memory_power_readings><average_power_draw>{w}</average_power_draw>"
+                f"<instant_power_draw>{w}</instant_power_draw></gpu_memory_power_readings></gpu>")
+            return f"PASS a ok\n{vdiff.SMI_XML_START}\n{xml}\n{vdiff.SMI_XML_END}\n"
+        res = _compare(self.OK, log("P0", "30 W"), self.OK, log("P8", "11 W"))
+        self.assertTrue(res["passed"], res["strict_diffs"])
+        self.assertTrue(any(d["field"].startswith("module_power_readings") or "module_power_readings" in str(d)
+                            for d in res["volatile_deltas"]))
+        res = _compare(self.OK, log("P0", "30 W"), self.OK, log("garbage", "11 W"))
+        self.assertFalse(res["passed"])  # a non-P-state text is not a listed value
+
+    def test_probe_bounds_its_reads_and_records_why_smi_is_empty(self) -> None:
+        cmd = vdiff.build_guest_probe_command("true")
+        self.assertIn("timeout 30 nvidia-smi -q -x", cmd)
+        self.assertIn("timeout 5 cat", cmd)
+        with tempfile.TemporaryDirectory() as td:
+            stub = Path(td) / "dmesg"
+            stub.write_text("#!/bin/sh\nexit 0\n")
+            stub.chmod(0o755)
+            env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}"}
+            r = subprocess.run(["sh", "-c", _no_host(cmd.replace("nvidia-smi -q -x", "false"), td)], capture_output=True,
+                               text=True, env=env, timeout=60)
+        self.assertIn("NV_PARITY_SMI_RC=1", r.stdout)
+        self.assertNotIn("NV_PARITY_SMI_RC", vdiff.extract_block(r.stdout, vdiff.SMI_XML_START, vdiff.SMI_XML_END))
+        log = "PASS a ok\n" + _smi_block("1 MHz") + "NV_PARITY_SMI_RC=124\n"
+        res = _compare(self.OK, log, self.OK, log)
+        self.assertFalse(res["passed"])
+        self.assertTrue(any(d["field"] == "smi.rc.stock" and "124" in d["problem"] for d in res["strict_diffs"]))
+
+    def test_a_missing_hwmon_block_or_a_class_change_is_not_a_pass(self) -> None:
+        with_hw = "PASS a ok\n" + _smi_block("1 MHz") + _HW
+        no_hw = "PASS a ok\n" + _smi_block("1 MHz")
+        res = vdiff.compare_artifacts({**self.OK, "bdfs": ["0000:01:00.0"], "config": dict(_CFG), "stock": {"uvm_loaded": True}},
+                                      no_hw, {**self.OK, "bdfs": ["0000:01:00.0"], "config": dict(_CFG)}, with_hw)
+        self.assertFalse(res["passed"])
+        self.assertIn("hwmon.block.stock", [d["field"] for d in res["strict_diffs"]])
+        text = with_hw.replace("temp1_input=41000", "temp1_input=N/A")
+        res = _compare(self.OK, with_hw, self.OK, text)
+        self.assertFalse(res["passed"])
+        self.assertIn("hwmon.value_class", [d["field"] for d in res["strict_diffs"]])
+
+    def test_malformed_report_fields_are_refused_not_tracebacks(self) -> None:
+        for extra in ({"bdfs": 5}, {"bdfs": ["../../x"]}, {"bdfs": [7]}, {"bdfs": []}):
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td)
+                (s, _), (r, _) = self._pair(p, s=dict(report_extra=extra), r=dict(report_extra=extra))
+                msg = self._cli(self._co(s, r, "--out-dir", str(p / "o")))
+                self.assertIn("bdfs", msg)
+                self.assertNotIn("Traceback", msg)
+        self.assertIsNone(vdiff._diff("x", 1.0, 1))
+        self.assertIsNone(vdiff._diff(True, 1.0, 1))
+        res = _compare({**self.OK, "elapsed_ms": "slow"}, "PASS a ok\n" + _smi_block("1 MHz"), self.OK,
+                       "PASS a ok\n" + _smi_block("1 MHz"))
+        self.assertIsNone(res["perf_delta"]["elapsed_ms_diff"])
+        rep = {**self.OK, "bdfs": ["0000:01:00.0"], "config": {**_CFG, "cmd": ["x"]}, "stock": {"uvm_loaded": False}}
+        self.assertFalse(vdiff.uvm_problem(rep)[1] is None)
+
+    def test_cli_refuses_an_empty_cmd_bad_bdf_and_options_a_comparison_ignores(self) -> None:
+        self.assertIn("--cmd is empty", self._cli(["--cmd", ""]))
+        self.assertIn("--bdf", self._cli(["--bdf", "../../x", "--cmd", "true"]))
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (s, _), (r, _) = self._pair(p)
+            msg = self._cli(self._co(s, r, "--cmd", "true", "--acpi-pr3", "--out-dir", str(p / "o")))
+            self.assertIn("--cmd, --acpi-pr3", msg)
 
 
 class FinalRoundTests(unittest.TestCase):
@@ -1296,13 +1410,13 @@ class FinalRoundTests(unittest.TestCase):
     @staticmethod
     def _smi(gpus, driver="580.178.04"):
         body = "".join(f'<gpu id="{i}"><fb_memory_usage><reserved>{r}</reserved><total>8188 MiB</total></fb_memory_usage>'
-                       f"<gpu_power_readings><power_draw>{w}</power_draw></gpu_power_readings></gpu>" for i, r, w in gpus)
+                       f"<gpu_power_readings><power_draw>N/A</power_draw><average_power_draw>{w}</average_power_draw></gpu_power_readings></gpu>" for i, r, w in gpus)
         return f"{vdiff.SMI_XML_START}\n<nvidia_smi_log><driver_version>{driver}</driver_version>{body}</nvidia_smi_log>\n{vdiff.SMI_XML_END}\n"
 
     def _cmp(self, s_log, r_log, *, bdfs=("0000:01:00.0",), s_cfg=None, r_cfg=None):
         def rep(cfg):
             return {**self.OK, "bdfs": list(bdfs), "config": {**_CFG, **(cfg or {})}, "stock": {"uvm_loaded": True}}
-        return vdiff.compare_artifacts(rep(s_cfg), s_log, rep(r_cfg), r_log)
+        return _ca(rep(s_cfg), s_log, rep(r_cfg), r_log)
 
     def test_a_repeated_or_unpaired_probe_marker_is_refused_not_read(self) -> None:
         good = "PASS a ok\n" + self._smi([("g0", "1 MiB", "1 W")]) + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=1\n{vdiff.HWMON_END}\n"

@@ -3,8 +3,10 @@
 
 Runs the exact same workload inside disposable QEMU/KVM VFIO VMs on the same GPU
 under `--driver stock` and `--driver rust` via `tools/vm/run_vfio_guest.py`,
-collects `nvidia-smi -q -x`, `/sys/class/hwmon`, GSP/driver init latency, VRAM
-overhead, power, and workload results, and diffs every field into a JSON report.
+collects `nvidia-smi -q -x`, `/sys/class/hwmon`, VRAM overhead, power, and workload
+results, and diffs the fields into a JSON report. `gsp_init_ms` is read from the
+Rust driver's `ga10x: GSP-RM up` line only (first GPU, and only on the code path
+that prints it); no stock figure is compared.
 
 Supports `--compare-only` to diff previously captured VFIO guest logs/reports
 offline without touching any GPU.
@@ -28,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RUN_VFIO = ROOT / "tools/vm/run_vfio_guest.py"
 
 SMI_XML_START = "NV_PARITY_SMI_XML_START"
+SMI_RC_RE = re.compile(r"^NV_PARITY_SMI_RC=(\d+)\s*$", re.MULTILINE)
 SMI_XML_END = "NV_PARITY_SMI_XML_END"
 HWMON_START = "NV_PARITY_HWMON_START"
 HWMON_END = "NV_PARITY_HWMON_END"
@@ -49,6 +52,11 @@ VOLATILE_SMI_FIELDS = {
     "gpu_power_readings.instant_power_draw",
     "gpu_power_readings.average_power_draw",
     "power_readings.power_draw",
+    "gpu_memory_power_readings.average_power_draw",
+    "gpu_memory_power_readings.instant_power_draw",
+    "module_power_readings.power_state",
+    "module_power_readings.average_power_draw",
+    "module_power_readings.instant_power_draw",
     "utilization.gpu_util",
     "utilization.memory_util",
     "fb_memory_usage.reserved",
@@ -79,6 +87,7 @@ VOLATILE_VALUE_PATTERNS = {
     "performance_state": r"P(?:1[0-5]|[0-9])",
     "gpu_power_readings.power_state": r"P(?:1[0-5]|[0-9])",
     "power_readings.power_state": r"P(?:1[0-5]|[0-9])",
+    "module_power_readings.power_state": r"P(?:1[0-5]|[0-9])",
     "clocks_event_reasons": r"(?:Not )?Active",
     "clocks_throttle_reasons": r"(?:Not )?Active",
 }
@@ -220,6 +229,15 @@ def _parse_num_unit(val: Any) -> float | None:
     return float(m.group(1)) if m else None
 
 
+def _power_w(pwr: dict[str, Any]) -> float | None:
+    """First numeric power reading; a key that says N/A falls through to the next (the DTD has all three)."""
+    for key in ("power_draw", "average_power_draw", "instant_power_draw"):
+        v = _parse_num_unit(pwr.get(key))
+        if v is not None:
+            return v
+    return None
+
+
 def _gpu_hwmon(hwmon: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
     """Only the GPU driver's hwmon devices: nvdriver (rust) if any, else nvidia (stock). Other devices
     (CPU, NVMe) the probe also emits never decide channel naming."""
@@ -235,11 +253,13 @@ def _gpu_metrics(gpu: Any) -> dict[str, Any]:
     fb = _as_dict(gpu.get("fb_memory_usage"))
     pwr = _as_dict(gpu.get("gpu_power_readings")) or _as_dict(gpu.get("power_readings"))
     return {"reserved_vram_mib": _parse_num_unit(fb.get("reserved")), "total_vram_mib": _parse_num_unit(fb.get("total")),
-            "power_draw_w": _parse_num_unit(pwr.get("power_draw") or pwr.get("average_power_draw"))}
+            "power_draw_w": _power_w(pwr)}
 
 
-def _diff(a: float | None, b: float | None, digits: int) -> float | None:
-    return round(b - a, digits) if a is not None and b is not None else None
+def _diff(a: Any, b: Any, digits: int) -> float | None:
+    def num(x: Any) -> bool:
+        return isinstance(x, (int, float)) and not isinstance(x, bool)
+    return round(b - a, digits) if num(a) and num(b) else None
 
 
 def extract_telemetry_metrics(
@@ -269,7 +289,7 @@ def extract_telemetry_metrics(
         "gsp_init_ms": summary["gsp_init_ms"],
         "reserved_vram_mib": _parse_num_unit(fb.get("reserved")),
         "total_vram_mib": _parse_num_unit(fb.get("total")),
-        "power_draw_w": _parse_num_unit(pwr.get("power_draw") or pwr.get("average_power_draw")),
+        "power_draw_w": _power_w(pwr),
         "gpu_id": gpu0.get("gpu_id"),
         "per_gpu": {str(_as_dict(g).get("gpu_id")): _gpu_metrics(g) for g in gpus if _as_dict(g).get("gpu_id")},
         "hwmon_channels": sorted(nv_hwmon.keys()),
@@ -399,7 +419,7 @@ def build_guest_probe_command(workload_cmd: str) -> str:
         'dev_id=$(basename "$(readlink -f "$h/device" 2>/dev/null)" 2>/dev/null || basename "$h"); '
         'for f in "$h"/*_input "$h"/*_average "$h"/*_mhz "$h"/*_pct "$h"/*_cap; do '
         '[ -r "$f" ] || continue; '
-        'val=$(cat "$f" 2>/dev/null) || continue; '
+        'val=$(timeout 5 cat "$f" 2>/dev/null) || continue; '
         'echo "$hn@$dev_id:${f##*/}=$val"; '
         'done; '
         'done; '
@@ -407,8 +427,9 @@ def build_guest_probe_command(workload_cmd: str) -> str:
     )
     smi_probe = (
         f'echo "{SMI_XML_START}"; '
-        'nvidia-smi -q -x 2>/dev/null || true; '
-        f'echo "{SMI_XML_END}"'
+        'timeout 30 nvidia-smi -q -x 2>/dev/null && smi_rc=0 || smi_rc=$?; '
+        f'echo "{SMI_XML_END}"; '
+        'echo "NV_PARITY_SMI_RC=$smi_rc"'
     )
     # Newlines (not ';') delimit the workload so a trailing ';' or '# comment' cannot swallow the probes.
     # dmesg -n 1 + leading newline keep kernel console lines out of the captured XML/hwmon blocks.
@@ -493,7 +514,8 @@ def uvm_problem(stock_report: Any) -> tuple[bool | None, dict[str, Any] | None]:
     if loaded:
         return True, None
     cfg = stock_report.get("config")
-    cmd = (cfg.get("cmd") or "") if isinstance(cfg, dict) else ""
+    cmd = cfg.get("cmd") if isinstance(cfg, dict) else ""
+    cmd = cmd if isinstance(cmd, str) else ""  # a malformed field is just "not the default suite"
     if resolve_default_workload_cmd() in cmd:
         return False, {"field": "stock.uvm_loaded", "problem": "the default suite needs UVM and the stock arm ran without nvidia-uvm.ko: refused"}
     return False, {"field": "stock.uvm_loaded", "problem": (
@@ -519,16 +541,23 @@ def compare_artifacts(
     # scan the whole log (XML the workload printed earlier would stand in for the probe).
     block_strict: list[dict[str, Any]] = []
 
-    def block(arm: str, log: str, what: str, start: str, end: str) -> str:
+    def block(arm: str, log: str, what: str, start: str, end: str, required: bool = False) -> str:
         try:
-            return extract_block(log, start, end) or ""
+            got = extract_block(log, start, end)
+            if got is None and required:
+                block_strict.append({"field": f"{what}.block.{arm}", "problem": "the probe block is missing"})
+            return got or ""
         except ValueError as exc:  # treated as missing telemetry AND named
             block_strict.append({"field": f"{what}.block.{arm}", "problem": str(exc)})
             return ""
     stock_smi = parse_nvidia_smi_xml(block("stock", stock_log, "smi", SMI_XML_START, SMI_XML_END))
     rust_smi = parse_nvidia_smi_xml(block("rust", rust_log, "smi", SMI_XML_START, SMI_XML_END))
-    stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END))
-    rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END))
+    stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END, True))
+    rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END, True))
+    for arm, log in (("stock", stock_log), ("rust", rust_log)):
+        m = SMI_RC_RE.search(log)
+        if m and int(m.group(1)) != 0:  # nvidia-smi failed or timed out in the guest: say why the XML is empty
+            block_strict.append({"field": f"smi.rc.{arm}", "problem": f"nvidia-smi -q -x exited {m.group(1)} in the guest"})
 
     stock_wl = parse_workload_summary(stock_log)
     rust_wl = parse_workload_summary(rust_log)
@@ -622,6 +651,10 @@ def compare_artifacts(
     rust_metrics = extract_telemetry_metrics(rust_smi, rust_hwmon, rust_report, rust_log, prefix_gpu_id=r_prefix)
     missing_hw = sorted(set(stock_metrics["hwmon_channels"]) - set(rust_metrics["hwmon_channels"]))
     hwmon_strict = [{"field": "hwmon.missing_in_rust", "channels": missing_hw}] if missing_hw else []  # a gap, not telemetry
+    s_vals, r_vals = stock_metrics["hwmon_values"], rust_metrics["hwmon_values"]
+    odd = sorted(c for c in set(s_vals) & set(r_vals) if _value_class(s_vals[c]) != _value_class(r_vals[c]))
+    if odd:  # a numeric channel that reads as text or N/A in one arm is a difference, not telemetry
+        hwmon_strict.append({"field": "hwmon.value_class", "channels": odd})
 
     same_first_gpu = stock_metrics["gpu_id"] == rust_metrics["gpu_id"]
     verdict_strict = [{"field": f"report.{arm}", "problem": why} for arm, rep in (("stock", stock_report), ("rust", rust_report))
@@ -722,9 +755,10 @@ def _read_report(path: Path) -> dict[str, Any] | None:
     return rep if isinstance(rep, dict) else None
 
 def _stop_runner(proc: subprocess.Popen[str], signum: int) -> tuple[str, str]:
-    """Forward `signum` and wait the runner's worst-case stop time. The parent never KILLs the runner: it
-    holds the GPU lock and owns QEMU, so a runner that is still alive keeps both. Returns its (stdout,
-    stderr); raises QemuStillRunning naming the runner PID when it is still alive."""
+    """Forward `signum` and wait RUNNER_STOP_MAX_S (the runner's QEMU stop time, not a bound for a runner
+    stuck in a host step). The parent never KILLs the runner: it owns QEMU and, once it has locked the card,
+    the GPU lock, so a runner that is still alive keeps both. Returns its (stdout, stderr); raises
+    QemuStillRunning naming the runner PID when it is still alive."""
     rvg = _rvg()
     try:
         proc.send_signal(signum)
@@ -734,7 +768,7 @@ def _stop_runner(proc: subprocess.Popen[str], signum: int) -> tuple[str, str]:
         return proc.communicate(timeout=rvg.RUNNER_STOP_MAX_S)
     except subprocess.TimeoutExpired:
         raise rvg.QemuStillRunning(
-            proc.pid, f"runner PID {proc.pid} is still running and holds the GPU lock",
+            proc.pid, f"runner PID {proc.pid} is still running (it may hold the GPU lock and QEMU)",
             [rvg.live_child("runner", proc.pid, True)]) from None
 
 
@@ -936,12 +970,24 @@ def _main(argv: list[str] | None, flag: Any) -> int:
         v = s_rep.get("stock_module_version")
         return {"stock_module_version": v, "stock_version_override": v != BASELINE_STOCK_VERSION}
 
+    def bdf_ok(b: Any) -> bool:
+        return isinstance(b, str) and _rvg()._BDF_RE.fullmatch(b) is not None
+
+    if args.cmd == "":
+        ap.error("--cmd is empty; omit it for the default workload")
+    if args.bdf and not all(bdf_ok(b) for b in args.bdf):
+        ap.error(f"--bdf must be domain:bus:device.function, got {list(args.bdf)}")
     bdfs = list(args.bdf) if args.bdf else ["0000:b3:00.0"]
     phase: dict[str, bool] = {}
 
     if not args.compare_only and (args.stock_dir or args.rust_dir):
         ap.error("--stock-dir/--rust-dir require --compare-only")
     if args.compare_only:
+        ignored = [o for o, v in (("--cmd", args.cmd), ("--romfile", args.romfile), ("--stock-kmods-dir", args.stock_kmods_dir),
+                                  ("--modparams", args.modparams), ("--acpi-pr3", args.acpi_pr3),
+                                  ("--with-companions", args.with_companions), ("--rombar-off", args.rombar_off)) if v]
+        if ignored:
+            ap.error(f"{', '.join(ignored)} only apply to a live run; --compare-only reads the recorded reports")
         if not (args.stock_dir and args.rust_dir):
             ap.error("--compare-only requires --stock-dir and --rust-dir")
         s_dir, r_dir = Path(args.stock_dir), Path(args.rust_dir)
@@ -956,14 +1002,15 @@ def _main(argv: list[str] | None, flag: Any) -> int:
                 ap.error(f"{d}: cannot read report.json and serial.log ({exc})")
         (s_rep, s_logb), (r_rep, r_logb) = loaded
         for rep_, drv_ in ((s_rep, "stock"), (r_rep, "rust")):
-            if not isinstance(rep_, dict) or not rep_.get("bdfs"):
-                ap.error(f"{drv_} report carries no bdfs; use a run directory written by run_vfio_guest.py")
+            b_ = rep_.get("bdfs") if isinstance(rep_, dict) else None
+            if not isinstance(b_, list) or not b_ or not all(bdf_ok(b) for b in b_):
+                ap.error(f"{drv_} report carries no valid bdfs list; use a run directory written by run_vfio_guest.py")
         if s_rep["bdfs"] != r_rep["bdfs"]:
             ap.error(f"stock and rust reports cover different GPUs: {s_rep['bdfs']} vs {r_rep['bdfs']}")
         captured_bdfs = r_rep["bdfs"]
         if args.bdf and list(args.bdf) != captured_bdfs:
             ap.error(f"--bdf {list(args.bdf)} does not match the captured bdfs {captured_bdfs}")
-        bdfs = [str(b) for b in captured_bdfs]
+        bdfs = list(captured_bdfs)
         for rep_, logb_, drv_ in ((s_rep, s_logb, "stock"), (r_rep, r_logb, "rust")):
             try:
                 check_report_binding(rep_, logb_, drv_, args.allow_stock_version)
@@ -980,14 +1027,14 @@ def _main(argv: list[str] | None, flag: Any) -> int:
             ap.error(f"--romfile not found: {args.romfile}")
         if args.stock_kmods_dir and not Path(args.stock_kmods_dir).is_dir():
             ap.error(f"--stock-kmods-dir not a directory: {args.stock_kmods_dir}")
-        if not args.cmd and len(bdfs) > 1:
+        if args.cmd is None and len(bdfs) > 1:
             ap.error("the default workload exercises only the first GPU; pass --cmd for several --bdf")
         why = _rvg().root_refusal()
         if why:
             ap.error(why)
-        workload_cmd = args.cmd or resolve_default_workload_cmd()
+        workload_cmd = resolve_default_workload_cmd() if args.cmd is None else args.cmd
         probe_cmd = build_guest_probe_command(workload_cmd)
-        if not args.cmd and _rvg().USERSPACE_DIR in workload_cmd and not (ROOT / _rvg().USERSPACE_DIR).is_dir():
+        if args.cmd is None and _rvg().USERSPACE_DIR in workload_cmd and not (ROOT / _rvg().USERSPACE_DIR).is_dir():
             ap.error(f"the default workload needs {ROOT / _rvg().USERSPACE_DIR} (the stock 580.178.04 userspace libraries), "
                      "which is missing; install it there or pass --cmd")
 
@@ -1000,7 +1047,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
                     stock_kmods_dir=args.stock_kmods_dir if driver == "stock" else None, acpi_pr3=args.acpi_pr3,
                     with_companions=args.with_companions, modparams=args.modparams, arm_dir=run_dir / driver,
                     allow_stock_version=args.allow_stock_version if driver == "stock" else False, flag=flag, phase=phase,
-                    require_uvm=not args.cmd)
+                    require_uvm=args.cmd is None)
             (s_rep, s_log), (r_rep, r_log) = arms["stock"], arms["rust"]
             return {**compare_artifacts(s_rep, s_log, r_rep, r_log, same_invocation=True), **stock_fields(s_rep)}
 
