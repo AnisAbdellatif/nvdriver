@@ -867,9 +867,25 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             rom = p / "rom"
             rom.write_text("rom")
             base = dict(romfile=None, extra_blk=[], home_mount=None, stock_kmods_dir=None, bdf=["0000:01:00.0"])
+            (p / "bin").mkdir()
+            (p / "bin/qemu-system-x86_64").write_text("#!/bin/sh\n")
+            (p / "bin/qemu-system-x86_64").chmod(0o755)
+            (p / "kvm").write_text("")
             def run(**kw):
-                return vfio.validate_inputs(argparse.Namespace(**{**base, **kw}), sysroot)
+                with mock.patch.dict(os.environ, {"PATH": f"{p / 'bin'}:{os.environ['PATH']}"}), \
+                        mock.patch.object(vfio, "KVM_DEVICE", kw.pop("_kvm", p / "kvm")):
+                    return vfio.validate_inputs(argparse.Namespace(**{**base, **kw}), sysroot)
             self.assertIsNone(run(romfile=str(rom)))
+            self.assertIn("given twice", run(bdf=["0000:01:00.0", "0000:01:00.0"]))
+            self.assertIn("KVM", run(_kvm=p / "no-kvm"))
+            (p / "comma,dir").mkdir()
+            self.assertIn("comma", run(home_mount=str(p / "comma,dir")))
+            (p / "a,b.img").write_text("")
+            self.assertIn("comma", run(extra_blk=[str(p / "a,b.img") + ":/mnt"]))
+            with mock.patch.object(vfio, "ROOT", p / "comma,repo"):
+                self.assertIn("checkout path", run())
+            with mock.patch.dict(os.environ, {"PATH": str(p / "nothing")}), mock.patch.object(vfio, "KVM_DEVICE", p / "kvm"):
+                self.assertIn("qemu-system-x86_64", vfio.validate_inputs(argparse.Namespace(**base), sysroot))
             self.assertIn("--romfile", run(romfile=str(p / "gone")))
             self.assertIn("--romfile", run(romfile=str(p)))
             self.assertIn("--extra-blk", run(extra_blk=[str(p / "gone.img") + ":/mnt"]))
@@ -1300,7 +1316,8 @@ class MainEndToEndTests(unittest.TestCase):
     STUB_OK = STUB_HEAD + "print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')"
 
     def _run(self, *, fail_bind: str = "", signal_on_bind: str = "", bdfs=BDFS, stub: str = "", timeout: str = "30",
-             signal_after: float = 0.0, trees=None, extra_argv=(), stock_module: bool = False):
+             signal_after: float = 0.0, trees=None, extra_argv=(), stock_module: bool = False,
+             taint: str = "0"):
         td = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, td, True)
         sysfs, repo, ran = td / "sys", td / "repo", td / "qemu-ran"
@@ -1314,7 +1331,7 @@ class MainEndToEndTests(unittest.TestCase):
             (d / "driver").symlink_to(sysfs / "bus/pci/drivers/nouveau")
         (repo / "kernel-open").mkdir(parents=True)
         (repo / "kernel-open/nvidia_rs.ko").write_bytes(b"KO")
-        (td / "taint").write_text("0\n")
+        (td / "taint").write_text(taint + "\n")
         flag = vfio.SignalFlag()
         steps: list = []
         self.calls = calls = {"host_fds": [], "qemu_build": None}
@@ -1344,6 +1361,7 @@ class MainEndToEndTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         def fake_initramfs(guest_cmd, extra, driver, work, initramfs_path, vmlinuz_path, *a, rust_ko=None, **k):
+            calls["initramfs"] = {"args": (guest_cmd, extra, driver, *a), **k}
             vmlinuz_path.write_bytes(b"K")
             initramfs_path.write_bytes(b"I")
             if driver == "rust" and not (rust_ko is not None and rust_ko.read_bytes() == b"KO"):
@@ -1362,13 +1380,18 @@ class MainEndToEndTests(unittest.TestCase):
             return [sys.executable, "-c", stub, str(ran), str(run_dir / "report.json"),
                     *[str(sysfs / "bus/pci/devices" / b) for b in bdfs]]
         out = io.StringIO()
+        (td / "bin").mkdir()
+        (td / "bin/qemu-system-x86_64").write_text("#!/bin/sh\nexit 0\n")
+        (td / "bin/qemu-system-x86_64").chmod(0o755)
+        (td / "kvm").write_text("")
         with mock.patch.object(vfio, "ROOT", repo), mock.patch.object(vfio.os, "geteuid", return_value=0), \
+                mock.patch.object(vfio, "KVM_DEVICE", td / "kvm"), mock.patch.object(vfio, "HOST_FIRMWARE_DIRS", ("nonexistent/fw",)), \
                 mock.patch.object(vfio, "sh", fake_sh), mock.patch.object(vfio, "build_initramfs", fake_initramfs), \
                 mock.patch.object(vfio, "tree_identity", (lambda *a: next(trees)) if trees else (lambda *a: {"head": "h", "diff_sha256": "d", "untracked_sha256": "u"})), \
                 mock.patch.object(vfio, "build_qemu_cmd", fake_qemu), mock.patch.object(vfio, "ensure_all_vfio_bound", ens), \
                 mock.patch.object(vfio, "run_qemu_streaming", stream), mock.patch.object(vfio, "run_lifecycle", lifecycle), \
                 mock.patch.object(vfio, "module_version", lambda ko: "580.178.04"), \
-                mock.patch.dict(os.environ, {"NV_RS_VM_CPU": "host", "SUDO_UID": str(os.getuid())}), mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(os.environ, {"NV_RS_VM_CPU": "host", "SUDO_UID": str(os.getuid()), "PATH": f"{td / 'bin'}:{os.environ['PATH']}"}), mock.patch.object(sys, "argv", argv), \
                 contextlib.redirect_stdout(out):
             if signal_after:  # event driven: signal once the guest process has really started, not after a guessed delay
                 def _when_started() -> None:
@@ -1385,7 +1408,7 @@ class MainEndToEndTests(unittest.TestCase):
                 rc = 1  # re-raised to main(), which exits non-zero; the report is already published
             finally:
                 flag.restore()
-        report = json.loads((run_dir / "report.json").read_text())
+        report = json.loads((run_dir / "report.json").read_text()) if (run_dir / "report.json").exists() else None
         drivers = {b: vfio.bound_driver(b, sys_root=sysfs) for b in bdfs}
         calls.update(ensure=ens.call_args, stream=stream.call_args, lifecycle=lifecycle.call_args, sysfs=sysfs, td=td)
         return rc, report, drivers, ran.exists(), steps
@@ -1540,15 +1563,100 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
 
     def test_a_tree_unknown_on_both_sides_or_an_edited_ignored_dir_is_not_a_pass(self) -> None:
-        rc, report, _, _, _ = self._run(trees=iter(["unknown", "unknown"]))
-        self.assertEqual((report["state"], report["passed"], report["tree_unchanged"]), ("failed", False, False))
+        rc, report, drivers, qemu_ran, steps = self._run(trees=iter(["unknown", "unknown"]))  # known in prepare: refused there
+        self.assertNotEqual(rc, 0)
+        self.assertEqual((report["phase"], report["live_children"]), ("prepare", []))
+        self.assertFalse(qemu_ran)
+        self.assertEqual((steps, drivers), ([], {b: "nouveau" for b in self.BDFS}))  # nothing locked, unbound or started
         d = {"head": "h", "diff_sha256": "d", "untracked_sha256": "u"}
-        seq = iter([{"x": "a"}, {"x": "b"}])
+        seq = iter([{"x": "a"}, {"x": "b"}])  # recorded for the config, then read again after the guest exited
         with mock.patch.object(vfio, "ignored_inputs", lambda *a: next(seq)):
             rc, report, _, _, _ = self._run(trees=iter([d, d]))
         self.assertEqual((report["state"], report["passed"], report["ignored_inputs_unchanged"]), ("failed", False, False))
         self.assertEqual(report["ignored_inputs_after"], {"x": "b"})
         self.assertIn("not fingerprinted", report["provenance_note"])
+
+    def test_an_unreadable_identity_input_refuses_in_prepare_and_a_post_run_change_names_itself(self) -> None:
+        for name, bad in (("ignored_inputs", {"a": None}), ("host_userspace_digests", {"/usr/bin/nvidia-smi": None}),
+                          ("host_firmware_digests", {"/usr/lib/firmware/nvidia": None})):
+            with mock.patch.object(vfio, name, lambda *a, bad=bad: bad):
+                rc, report, drivers, qemu_ran, steps = self._run()
+            self.assertNotEqual(rc, 0, name)
+            self.assertEqual((report["phase"], qemu_ran, steps), ("prepare", False, []), name)
+        seq = iter([{"/usr/bin/nvidia-smi": "a"}, {"/usr/bin/nvidia-smi": "b"}])  # host userspace edited while the guest ran
+        with mock.patch.object(vfio, "host_userspace_digests", lambda *a: next(seq)):
+            _, report, _, _, _ = self._run()
+        self.assertEqual((report["state"], report["passed"], report["host_inputs_unchanged"]), ("failed", False, False))
+        self.assertEqual(report["inputs_changed_or_unknown"], ["host_inputs"])
+
+    def test_the_host_gpu_firmware_is_part_of_the_recorded_config(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fw = Path(td) / "usr/lib/firmware/nvidia/580.1"
+            fw.mkdir(parents=True)
+            (fw / "gsp.bin").write_bytes(b"A")
+            a = vfio.dir_digest("usr/lib/firmware/nvidia", Path(td))
+            (fw / "gsp.bin").write_bytes(b"B")
+            self.assertNotEqual(a, vfio.dir_digest("usr/lib/firmware/nvidia", Path(td)))
+            self.assertEqual(vfio.dir_digest("usr/lib/firmware/nvidia-rs", Path(td)), "absent")
+        _, report, _, _, _ = self._run()
+        self.assertIn("host_firmware", report["config"])
+
+    def test_digests_follow_links_to_files_and_directories_and_unreadable_means_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "a").mkdir()
+            (root / "b").mkdir()
+            (root / "a/lib.so").write_bytes(b"1")
+            (root / "inp").mkdir()
+            (root / "inp/f.so").symlink_to("../a/lib.so")
+            (root / "inp/d").symlink_to("../a")
+            h0 = vfio.dir_digest("inp", root)
+            (root / "a/lib.so").write_bytes(b"2")                       # edit behind both links
+            h1 = vfio.dir_digest("inp", root)
+            (root / "inp/d").unlink()
+            (root / "inp/d").symlink_to("../b")                         # retarget a directory link
+            h2 = vfio.dir_digest("inp", root)
+            self.assertEqual(len({h0, h1, h2}), 3)
+            (root / "inp/f.so").unlink()
+            (root / "inp/loop").symlink_to(".")                         # a link back to its own directory ends
+            self.assertIsInstance(vfio.dir_digest("inp", root), str)
+            if os.geteuid() != 0:
+                (root / "inp/secret").write_text("x")
+                (root / "inp/secret").chmod(0)
+                try:
+                    self.assertIsNone(vfio.dir_digest("inp", root))      # unknown, not a constant
+                finally:
+                    (root / "inp/secret").chmod(0o600)
+        self.assertFalse(vfio.all_known_and_equal({"a": None}, {"a": None}))
+        self.assertFalse(vfio.all_known_and_equal({"a": {"b": None}}, {"a": {"b": None}}))
+        self.assertTrue(vfio.all_known_and_equal({"a": {"b": "x"}}, {"a": {"b": "x"}}))
+        self.assertFalse(vfio.all_known_and_equal({"a": "x"}, {"a": "y"}))
+
+    def test_host_refusals_run_in_prepare_before_anything_is_locked_or_unbound(self) -> None:
+        for kw, why in ((dict(taint="128"), "oops taint"),
+                        (dict(extra_argv=("--bdf", "0000:09:00.0")), "no such PCI device"),   # validate_inputs is called
+                        (dict(extra_argv=("--acpi-pr3",)), "single --bdf")):
+            rc, report, drivers, qemu_ran, steps = self._run(**kw)
+            self.assertNotEqual(rc, 0, why)
+            self.assertIsNone(report, why)  # refused before even the run directory is created
+            self.assertEqual((qemu_ran, steps), (False, []), why)
+            self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS}, why)
+
+    def test_home_mount_covering_the_run_directory_is_refused_in_main(self) -> None:
+        rc, report, drivers, qemu_ran, steps = self._run(extra_argv=("--home-mount", "/tmp"))  # the run dir is under /tmp
+        self.assertNotEqual(rc, 0)
+        self.assertEqual((report, qemu_ran, steps), (None, False, []))  # refused before even the run directory exists
+        self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
+
+    def test_require_uvm_and_rmmod_reach_the_stock_verdict_and_staging(self) -> None:
+        self._run(stock_module=True, extra_argv=("--driver", "stock", "--require-uvm"))
+        self.assertIs(self.calls["initramfs"]["require_uvm"], True)
+        self._run(stock_module=True, extra_argv=("--driver", "stock"))
+        self.assertIs(self.calls["initramfs"]["require_uvm"], False)
+        # a stock run whose rmmod never reported OK is not a pass (clean_unload ignores rmmod for stock)
+        rc, report, _, _, _ = self._run(stock_module=True, extra_argv=("--driver", "stock"),
+                                        stub=self.STUB_HEAD + "print('NV_RS_VFIO_RUN_END rc=0')")
+        self.assertEqual((report["state"], report["passed"], report["rmmod_ok"]), ("failed", False, False))
 
     def test_a_timeout_stops_qemu_and_is_not_a_verdict(self) -> None:
         rc, report, _, ran, _ = self._run(stub=self.STUB_HEAD + "time.sleep(60)", timeout="1")
@@ -2174,6 +2282,24 @@ class RunDirectoryDesignTests(unittest.TestCase):
                     vfio.make_out_dir(str(p / "sib/run"), "t", ["/"])
                 d = vfio.make_out_dir(str(p / "sib/run"), "t", [str(models)])  # allowed sibling
                 self.assertTrue(d.is_dir())
+
+    def test_a_sticky_world_writable_directory_is_not_a_trusted_stock_source_itself(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "drop"
+            d.mkdir()
+            os.chmod(d, 0o1777)  # sticky: nobody can replace entries, but anybody can ADD nvidia.ko
+            self.assertIsNone(vfio.trusted_dir_problem(d))          # fine as an ancestor
+            self.assertIn("writable", vfio.trusted_dir_problem(d, leaf_strict=True))
+            (d / "nvidia.ko").write_bytes(b"x")
+            with self.assertRaisesRegex(ValueError, "not a trusted directory"):
+                vfio.stage_stock_modules(d, "k", Path(td) / "dst")
+            (d / "sub").mkdir()
+            self.assertIsNone(vfio.trusted_dir_problem(d / "sub", leaf_strict=True))  # a sticky ANCESTOR is still fine
+
+    def test_make_out_dir_checks_the_ancestry_of_the_default_base(self) -> None:
+        with mock.patch.object(vfio, "trusted_dir_problem", lambda *a, **k: "/var/tmp is owned by uid 4242"):
+            with self.assertRaisesRegex(ValueError, "untrusted"):
+                vfio.make_out_dir(None, "t")
 
     def test_trusted_dir_problem_names_untrusted_owners_and_replaceable_ancestors(self) -> None:
         with tempfile.TemporaryDirectory() as td:

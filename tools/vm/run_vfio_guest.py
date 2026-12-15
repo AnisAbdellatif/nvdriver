@@ -114,10 +114,11 @@ def _present(dir_fd: int, name: str) -> bool:
         return False
     return True
 
-def trusted_dir_problem(path: Path) -> Optional[str]:
+def trusted_dir_problem(path: Path, leaf_strict: bool = False) -> Optional[str]:
     """None when every component of the resolved `path` (itself and each ancestor up to /) belongs to root, the
     effective user or the invoking sudo user and cannot be replaced by anyone else: a group/other-writable
     component is accepted only with the sticky bit. Otherwise the reason."""
+    leaf = Path(os.path.realpath(path))
     ok_uids = {0, os.geteuid()}
     if os.environ.get("SUDO_UID", "").isdigit():
         ok_uids.add(int(os.environ["SUDO_UID"]))
@@ -129,7 +130,7 @@ def trusted_dir_problem(path: Path) -> Optional[str]:
             return f"{cur}: {exc.strerror}"
         if st.st_uid not in ok_uids:
             return f"{cur} is owned by uid {st.st_uid}"
-        if st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+        if st.st_mode & 0o022 and (leaf_strict and cur == leaf or not st.st_mode & stat.S_ISVTX):
             return f"{cur} is group/other-writable without the sticky bit"
         if cur.parent == cur:
             return None
@@ -141,7 +142,7 @@ def open_trusted_dir(path: Path) -> int:
     works through the returned fd, never through the name again. FileNotFoundError when it does not exist."""
     real = Path(os.path.realpath(path))
     fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    problem = trusted_dir_problem(real)
+    problem = trusted_dir_problem(real, leaf_strict=True)  # the directory itself must not let others add files
     if problem:
         os.close(fd)
         raise ValueError(f"{path}: not a trusted directory ({problem})")
@@ -805,9 +806,6 @@ def stage_host_kmod(kind: str, src: Path, dst_ko: Path) -> None:
         raise ValueError(f"unsupported kmod kind: {kind}")
 
 
-# Every file this tool writes (serial log, JSON report) carries this marker in its first bytes.
-# One rule replaces any deny-list of inputs: an output is created fresh, or overwrites only a
-# regular, unlinked file that already carries the marker, i.e. one this tool produced.
 def lock_pci(bdf: str, sys_root: Path = Path("/sys")) -> int:
     """Exclusive non-blocking flock on a read-only fd of the device's sysfs directory.
 
@@ -867,7 +865,7 @@ def lock_all(bdfs: Iterable[str], sys_root: Path = Path("/sys")) -> List[int]:
 
 FINAL_STATES = ("passed", "failed")
 # Worst case for the runner to stop QEMU (TERM wait + KILL wait) plus slack to publish and clean up.
-# A parent that forwards a signal waits longer than this before it KILLs the runner.
+# A parent that forwards a signal waits this long for the runner; it never KILLs it (the runner owns QEMU and the lock).
 QEMU_TERM_WAIT_S = 5.0
 QEMU_KILL_WAIT_S = 5.0
 RUNNER_STOP_MAX_S = QEMU_TERM_WAIT_S + QEMU_KILL_WAIT_S + 10.0
@@ -1023,20 +1021,48 @@ def file_sha256(path: Optional[str]) -> Optional[str]:
         return None
 
 
-def _hash_files(root: Path, names: Sequence[str]) -> str:
-    """One digest over `names` (relative to root, sorted): name, kind, exec bit and content (a symlink by its
-    target). An unreadable or missing file hashes as "unreadable" (it still differs from a readable one)."""
+def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -> str:
+    """One digest over `names` (relative to root, sorted): name, kind, exec bit and content. A symlink is hashed
+    by its target text AND by what it resolves to (a file's bytes, a directory's whole tree), so retargeting it
+    or editing the file behind it changes the digest. A file that cannot be read raises ValueError: the digest
+    is unknown, never a constant that two different unreadable files share."""
+    seen = _seen if _seen is not None else set()
     d = hashlib.sha256()
     for name in sorted(names):
         p = root / name
         d.update(os.fsencode(name) + b"\0")
         if p.is_symlink():
             d.update(b"L" + os.fsencode(os.readlink(p)))
+            real = os.path.realpath(p)
+            if os.path.isdir(real):
+                if real in seen:
+                    d.update(b"loop")
+                else:
+                    seen.add(real)
+                    d.update(b"D" + _hash_files(Path(real), _walk_names(Path(real)), seen).encode())
+            elif os.path.exists(real):
+                h = file_sha256(real)
+                if h is None:
+                    raise ValueError(f"{p}: cannot read what the link resolves to")
+                d.update(b"T" + h.encode())
+            else:
+                d.update(b"dangling")
         else:
             x = b"x" if p.exists() and os.stat(p).st_mode & 0o111 else b"-"
-            d.update(b"F" + x + (file_sha256(str(p)) or "unreadable").encode())
+            h = file_sha256(str(p))
+            if h is None:
+                raise ValueError(f"{p}: unreadable")
+            d.update(b"F" + x + h.encode())
         d.update(b"\n")
     return d.hexdigest()
+
+def _walk_names(top: Path) -> List[str]:
+    """Every file and every symlink (also one to a directory) below `top`, relative to it."""
+    out: List[str] = []
+    for dp, dns, fs in os.walk(top):
+        out += [os.path.relpath(os.path.join(dp, n), top) for n in fs]
+        out += [os.path.relpath(os.path.join(dp, n), top) for n in dns if os.path.islink(os.path.join(dp, n))]
+    return out
 
 # `git rev-parse --local-env-vars`: an inherited GIT_DIR (e.g. from a git hook) would make git read another repository.
 GIT_LOCAL_ENV = ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
@@ -1054,7 +1080,7 @@ def tree_identity(repo: Optional[Path] = None) -> Any:
     HEAD`; one over the content and exec bit of every tracked file as it is on disk (so skip-worktree or
     filemode settings cannot hide an edit); one over the sorted untracked, non-ignored files. Git never takes
     optional locks (no index rewrite as root). Any failure, or an unreadable untracked file, gives "unknown",
-    which the parity comparison refuses."""
+    which no run passes."""
     repo = repo or ROOT
     def git(*a: str) -> bytes:
         r = sh(git_cmd(repo, *a, extra=("-c", "core.filemode=true")), timeout=120, binary=True)
@@ -1079,25 +1105,42 @@ USERSPACE_DIR = "target/stock-580.178.04/userspace"
 IGNORED_INPUT_DIRS = (USERSPACE_DIR, "target/hardware-hello")
 
 def dir_digest(rel: str, repo: Optional[Path] = None) -> str:
-    """"absent" or one digest over every file of `repo/rel` (contents and exec bits; links by target)."""
+    """"absent", None (a file below could not be read: unknown), or one digest over everything below `repo/rel`
+    (contents and exec bits; links by target text and by what they resolve to)."""
     d = (repo or ROOT) / rel
     if not d.is_dir():
         return "absent"
-    return _hash_files(d, [os.path.relpath(os.path.join(dp, f), d) for dp, _, fs in os.walk(d) for f in fs])
+    try:
+        return _hash_files(d, _walk_names(d))
+    except ValueError:
+        return None
 
-def ignored_inputs(repo: Optional[Path] = None) -> Dict[str, str]:
+def ignored_inputs(repo: Optional[Path] = None) -> Dict[str, Optional[str]]:
     return {rel: dir_digest(rel, repo) for rel in IGNORED_INPUT_DIRS}
 
 # Accepted limits (named in the report as `provenance_note`): an edit made and reverted between the two digests
 # is not seen; other git-ignored files a custom --cmd uses are not fingerprinted, so a pass is not proof that
 # two runs executed identical workloads unless the command only uses the digested directories.
-PROVENANCE_NOTE = ("tree and the two ignored workload directories are digested before the guest starts and after "
-                   "it exits; a change reverted in between is not seen and other git-ignored files used by a custom "
-                   "--cmd are not fingerprinted")
+PROVENANCE_NOTE = ("tree, the two ignored workload directories, the host nvidia userspace and the host GPU firmware "
+                   "are digested before the guest starts and after it exits; a change reverted in between is not seen, "
+                   "and other git-ignored files and other host /usr files (python, libc, /usr/local/cuda) used by a "
+                   "custom --cmd are not fingerprinted")
+
+def all_known_and_equal(before: Any, after: Any) -> bool:
+    """Equal, and no value anywhere (nested dicts included) is unknown (None)."""
+    def known(v: Any) -> bool:
+        return all(known(x) for x in v.values()) if isinstance(v, dict) else v is not None
+    return known(before) and known(after) and before == after
 
 def tree_known_and_equal(before: Any, after: Any) -> bool:
     """Two identities are the same experiment only when both were actually computed ("unknown" is not equal to "unknown")."""
     return isinstance(before, dict) and isinstance(after, dict) and before == after
+
+# The guest's /usr is the host's: request_firmware reads these, so they are part of the experiment.
+HOST_FIRMWARE_DIRS = ("usr/lib/firmware/nvidia", "usr/lib/firmware/nvidia-rs")
+
+def host_firmware_digests() -> Dict[str, Optional[str]]:
+    return {"/" + rel: dir_digest(rel, Path("/")) for rel in HOST_FIRMWARE_DIRS}
 
 HOST_USERSPACE_GLOBS = ("/usr/bin/nvidia-smi", "/usr/lib/x86_64-linux-gnu/libnvidia-*.so*",
                         "/usr/lib/x86_64-linux-gnu/libcuda*.so*")
@@ -1294,6 +1337,9 @@ def module_version(ko: Path) -> Optional[str]:
     return v[0] if r.returncode == 0 and v else None
 
 
+KVM_DEVICE = Path("/dev/kvm")
+
+
 def validate_inputs(args: Any, sys_root: Path = Path("/sys")) -> Optional[str]:
     """Phase A, before any lock, build or unbind: every input exists and is usable; first problem wins."""
     def readable(label: str, path: str, kinds: Tuple[str, ...]) -> Optional[str]:
@@ -1317,6 +1363,16 @@ def validate_inputs(args: Any, sys_root: Path = Path("/sys")) -> Optional[str]:
         checks.append(readable("--stock-kmods-dir", args.stock_kmods_dir, ("dir",)))
         if resolve_host_kmod(Path(args.stock_kmods_dir), "nvidia.ko") is None:
             checks.append(f"--stock-kmods-dir {args.stock_kmods_dir} does not contain nvidia.ko (or .ko.zst/.xz/.gz)")
+    if len(set(args.bdf or [])) != len(args.bdf or []):
+        checks.append(f"--bdf given twice: {args.bdf}")
+    if not shutil.which("qemu-system-x86_64"):
+        checks.append("qemu-system-x86_64 not found in PATH")
+    if not KVM_DEVICE.exists():
+        checks.append(f"{KVM_DEVICE} not found (the guest needs KVM)")
+    for label, path in (("the checkout path", str(ROOT)), ("--home-mount", args.home_mount or ""),
+                        *(("--extra-blk", e.partition(":")[0]) for e in args.extra_blk)):
+        if "," in path:  # QEMU option strings are comma separated
+            checks.append(f"{label} {path!r} contains a comma, which QEMU would read as an option separator")
     for bdf in args.bdf or []:
         if not (sys_root / "bus/pci/devices" / bdf).is_dir():
             checks.append(f"--bdf {bdf}: no such PCI device")
@@ -2616,10 +2672,19 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "tree": tree_identity(),
             "ignored_inputs": ignored_inputs(),
             "host_userspace": host_userspace_digests(),
+            "host_firmware": host_firmware_digests(),
             "home_mount_stat": path_stat(args.home_mount),
             "extra_blk_stat": [path_stat(e.partition(":")[0]) for e in args.extra_blk],
         },
     }
+
+    unknown = [k for k, v in (("tree", base["config"]["tree"]), ("ignored_inputs", base["config"]["ignored_inputs"]),
+                              ("host_userspace", base["config"]["host_userspace"]),
+                              ("host_firmware", base["config"]["host_firmware"]))
+               if not all_known_and_equal(v, v) or (k == "tree" and not isinstance(v, dict))]
+    if unknown:  # no run can pass with an unknown identity: stop before anything is locked or unbound
+        ap.error(f"the identity of {', '.join(unknown)} is unknown (git failed, or a file could not be read); "
+                 "such a run could not pass, so nothing was locked or unbound")
 
     # Last step of "prepare": from the next line on, the lock, the unbinds and QEMU may be touched.
     publish_json(report_out, {"run_id": run_id, **base, "phase": "hardware", "state": "started", "passed": False,
@@ -2665,8 +2730,12 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         tree_after = tree_identity()
         tree_unchanged = tree_known_and_equal(base["config"]["tree"], tree_after)
         ignored_after = ignored_inputs()
-        ignored_unchanged = ignored_after == base["config"]["ignored_inputs"]
-        tree_unchanged = tree_unchanged and ignored_unchanged
+        ignored_unchanged = all_known_and_equal(base["config"]["ignored_inputs"], ignored_after)
+        host_after = {"host_userspace": host_userspace_digests(), "host_firmware": host_firmware_digests()}
+        host_unchanged = all_known_and_equal({k: base["config"][k] for k in host_after}, host_after)
+        why_not = [n for n, ok in (("tree", tree_unchanged), ("ignored_inputs", ignored_unchanged),
+                                   ("host_inputs", host_unchanged)) if not ok]
+        tree_unchanged = tree_unchanged and ignored_unchanged and host_unchanged
         passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
             suites_passed(summaries)
         ) and tree_unchanged
@@ -2685,6 +2754,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "tree_after": tree_after,
             "ignored_inputs_after": ignored_after,
             "ignored_inputs_unchanged": ignored_unchanged,
+            "host_inputs_after": host_after,
+            "host_inputs_unchanged": host_unchanged,
+            "inputs_changed_or_unknown": why_not,  # which identity made the run not pass, when it did not
         }
 
     try:
