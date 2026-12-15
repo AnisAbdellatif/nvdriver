@@ -2411,7 +2411,8 @@ impl Backend for KernelUvmBackend {
     ) -> Result<NvStatus, Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             tree.unmap_range(base, length);
-            // Full limits: the caller keeps the memory's pin on a failure, and nothing can release it later.
+            // Full limits for the FB flush and the invalidate: the caller keeps the memory's pin on a failure, and
+            // nothing can release it later. The L2 evict after them waits only 10 ms once one has timed out.
             if let Err(st) = tree.flush_tlb_checked() {
                 tree.tlb_rollback_pending = true;
                 return Ok(st);

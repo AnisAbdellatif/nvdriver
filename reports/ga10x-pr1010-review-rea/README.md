@@ -163,7 +163,9 @@ Every call in `uvm_node.rs` that reaches changed code and can affect a managed r
   register (`STUCK_RETRY_US`, the rule L2 already had) until one completes. Not a stock limit. The invalidate is written
   only after the previous one finished, so the short wait can skip it; every other caller keeps the full limits, because
   some free their pages whatever the result. The unmap of a UVM external mapping keeps them too: after a failure
-  its memory stays pinned and nothing tries the unmap again.
+  its memory stays pinned and nothing tries the unmap again. The L2 evict is the exception for all of them: after one
+  timed out the next waits 10 ms, so an external unmap whose evict then takes longer leaves its memory pinned for good. A
+  full 4 s for each of up to 16384 unmaps on a dead GPU would be worse.
 - A register that reads as a bus-loss or PRI-fault word does not count as idle in the FB flush and L2 waits: the wait runs
   to its limit and fails, and the memory is kept. Stock only tests the busy bits, so this is stricter than stock.
   Exception: the FB flush (`0x70000`) on MMU v3 tests only the busy bits, as on master. Stock does not use that register
