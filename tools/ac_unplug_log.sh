@@ -40,13 +40,18 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
 cd "$(dirname "$0")/.." || exit 1
 # Health gate from AGENTS.md section 2: nothing opens /dev/nvidia* on a sick driver. Called before every GPU access.
+# The same check also lives in tools/gpu_load.py (it runs before CUDA opens the device, in its own process, and must
+# work when started on its own) and tools/dev_health.sh (the wider VM/dev gate with other thread names and stricter
+# reporting). It is kept as three small copies on purpose: each tool must refuse on its own when launched alone, and
+# sharing one file would make the safety gate depend on a second file being present and current. Keep them in step.
 # true when /proc is mounted with any hidepid value other than 0/off (arg: a mounts file, for the host test)
 proc_hides_tasks() {
   awk '$2=="/proc" && $3=="proc" {n=split($4,o,","); for(i=1;i<=n;i++) if (o[i] ~ /^hidepid=/ && o[i] !~ /^hidepid=(0|off)$/) f=1} END {exit !f}' "${1:-/proc/self/mounts}"
 }
 health_gate() {
   local taint procs
-  taint=$(cat /proc/sys/kernel/tainted 2>/dev/null) || { echo "failed to read /proc/sys/kernel/tainted: stop" >&2; return 1; }
+  taint=$(cat "${AC_UNPLUG_TAINT:-/proc/sys/kernel/tainted}" 2>/dev/null) || { echo "failed to read /proc/sys/kernel/tainted: stop" >&2; return 1; } # AC_UNPLUG_TAINT: test hook
+  case $taint in ''|*[!0-9]*) echo "non-numeric kernel taint '$taint': stop" >&2; return 1;; esac
   if [ $((taint & 128)) -ne 0 ]; then echo "kernel oops taint ($taint): stop" >&2; return 1; fi
   if [ "$(id -u)" -ne 0 ] && proc_hides_tasks; then
     echo "/proc is mounted with hidepid: other users' tasks are hidden, the D-state gate cannot pass (mount /proc without hidepid): stop" >&2; return 1

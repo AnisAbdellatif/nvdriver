@@ -183,6 +183,22 @@ e2e 'echo pci_bus_id=0000:01:00.0; echo load_ready=1; sleep 2'; rc=$?
 D=$(ls -d "$T"/out/*/ | tail -1); [ "$(wc -l < "$D/samples.csv")" -ge 3 ] || fail "no samples recorded"
 grep -q 'identity verified' "$D/before.txt" || fail "identity not recorded"
 grep -q "no AC transition was observed" "$D/events.txt" || fail "no-transition run not flagged"
+# health gate: a non-numeric or empty taint value is refused with a message (never reaches bash arithmetic), oops taint is refused
+for tv in abc "" "1 2" 0x80; do
+  printf '%s' "$tv" > "$T/taint"; AC_UNPLUG_TAINT=$T/taint e2e 'true'; rc=$?
+  [ $rc -eq 1 ] && grep -q "non-numeric kernel taint" "$T/e2e.out" && ! grep -q 'UNPLUG NOW' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "taint '$tv' not refused (rc=$rc)"; }
+done
+printf 128 > "$T/taint"; AC_UNPLUG_TAINT=$T/taint e2e 'true'; rc=$?
+[ $rc -eq 1 ] && grep -q "kernel oops taint (128)" "$T/e2e.out" || fail "oops taint not refused (rc=$rc)"
+printf 4 > "$T/taint"; AC_UNPLUG_TAINT=$T/taint E2E_D=2 e2e 'echo pci_bus_id=0000:01:00.0; echo load_ready=1'; [ $? -eq 0 ] || fail "non-oops taint refused"
+# battery power: missing -> NA, 0 -> 0.000, 42000000 -> 42.000 (column 4 of samples.csv)
+bw() { rm -f "$T/ps/BAT1/power_now" "$T/ps/BAT1/current_now" "$T/ps/BAT1/voltage_now"; [ -z "$1" ] || printf %s "$1" > "$T/ps/BAT1/power_now"
+  E2E_D=2 e2e 'echo pci_bus_id=0000:01:00.0; echo load_ready=1' || fail "battery run ($1) did not finish"
+  awk -F, 'NR==2 {print $4}' "$T/out"/*/samples.csv; }
+[ "$(bw '')" = NA ] || fail "missing battery power not NA"
+[ "$(bw 0)" = 0.000 ] || fail "battery power 0 not 0.000"
+[ "$(bw 42000000)" = 42.000 ] || fail "battery power 42000000 not 42.000"
+printf 15000000 > "$T/ps/BAT1/power_now"
 # overlap evidence: the load must be seen running AFTER the first AC transition; a later unplug or the same interval never counts
 # ov prints the events plus the run's status; every positive case goes through okrun, so a failed run cannot pass
 ov() { UNPLUG_AT=$1 e2e "$2"; local rc=$?; D=$(ls -d "$T"/out/*/ | tail -1); [ -f "$D/events.txt" ] && cat "$D/events.txt"; echo "OV_RC=$rc"; echo "OV_DONE=$(grep -c '^done:' "$T/e2e.out")"; }
