@@ -512,6 +512,43 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertFalse(bad["passed"])
         self.assertIn("smi.driver_version", [d["field"] for d in bad["strict_diffs"]])
 
+    def test_cuda_version_and_missing_driver_version_are_not_equal_by_default(self) -> None:
+        ok = {"state": "passed", "passed": True}
+        a = "PASS a\n" + self._smi_tele()
+        res = _compare(ok, a, ok, a.replace("<cuda_version>12.9", "<cuda_version>13.0"))
+        self.assertFalse(res["passed"])
+        self.assertIn("smi.cuda_version", [d["field"] for d in res["strict_diffs"]])
+        gone = a.replace("<driver_version>580.178.04</driver_version>", "")
+        res = _compare(ok, gone, ok, gone)  # missing in both arms is unknown, not equal
+        self.assertFalse(res["passed"])
+        self.assertIn("smi.driver_version.stock", [d["field"] for d in res["strict_diffs"]])
+
+    def test_power_state_timestamp_and_pstate_range_value_lists(self) -> None:
+        for path_dict in ({"gpu_power_readings": {"power_state": "P%s"}}, {"power_readings": {"power_state": "P%s"}}):
+            def mk(n):
+                return {k: {kk: vv % n for kk, vv in v.items()} for k, v in path_dict.items()}
+            self.assertEqual(vdiff.diff_nested(mk("0"), mk("8"))[0], [])
+            self.assertTrue(vdiff.diff_nested(mk("0"), mk("garbage"))[0])
+        for bad in ("P16", "P32", "P99"):  # only P0..P15 exist
+            self.assertTrue(vdiff.diff_nested({"performance_state": "P0"}, {"performance_state": bad})[0], bad)
+        self.assertTrue(vdiff.diff_nested({"timestamp": "Sun Dec 6 18:00:00 2026"}, {"timestamp": "whenever"})[0])
+        self.assertEqual(vdiff.diff_nested({"timestamp": "Sun Dec 6 18:00:00 2026"}, {"timestamp": "Mon Dec 7 09:10:11 2026"})[0], [])
+
+    def test_detail_key_is_part_of_the_signature_and_the_runner_note_is_shown(self) -> None:
+        self.assertNotEqual(vdiff._detail_signature("elapsed_ms=5"), vdiff._detail_signature("duration_ms=5"))
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as td:
+            stub = Path(td) / "runner.py"
+            stub.write_text("print('NOTE: nvidia-uvm.ko is not in the chosen stock module directory')\n")
+            err = io.StringIO()
+            with mock.patch.object(vdiff, "RUN_VFIO", stub), contextlib.redirect_stderr(err):
+                with self.assertRaises(RuntimeError):  # no report: the run fails, but the note was already shown
+                    vdiff.run_vfio_arm("stock", ["0000:01:00.0"], "w", timeout=5, rombar_off=False, romfile=None,
+                                       stock_kmods_dir=None, acpi_pr3=False, with_companions=False, modparams="",
+                                       arm_dir=Path(td) / "arm")
+        self.assertIn("NOTE: nvidia-uvm.ko", err.getvalue())
+
     def test_volatile_text_must_be_on_the_fields_value_list(self) -> None:
         vol = {"performance_state", "clocks_event_reasons"}
         for stock, rust in (("P0", "P8"), ("P12", "P0")):
@@ -546,7 +583,7 @@ class VfioParityDiffTests(unittest.TestCase):
             rep = {"bdfs": ["0000:01:00.0"], "config": cfg, **ok}
             return vdiff.compare_artifacts({**rep, "stock": stock_rec}, log, rep, log)
         self.assertTrue(run({"uvm_loaded": True})["passed"])
-        suite = run({"uvm_loaded": False}, cmd=vdiff.resolve_default_workload_cmd())
+        suite = run({"uvm_loaded": False}, cmd=vdiff.build_guest_probe_command(vdiff.resolve_default_workload_cmd()))  # as recorded
         custom = run({"uvm_loaded": False})
         for res, word in ((suite, "default suite"), (custom, "WITHOUT UVM")):
             self.assertFalse(res["passed"])

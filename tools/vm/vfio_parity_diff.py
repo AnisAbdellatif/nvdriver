@@ -76,9 +76,9 @@ VOLATILE_SMI_FIELDS = {
 # listed in the output (`volatile_deltas`, `volatile_check_details`).
 VOLATILE_VALUE_PATTERNS = {
     "timestamp": r"\w{3} \w{3}\s+\d{1,2} \d{2}:\d{2}:\d{2} \d{4}",
-    "performance_state": r"P\d{1,2}",
-    "gpu_power_readings.power_state": r"P\d{1,2}",
-    "power_readings.power_state": r"P\d{1,2}",
+    "performance_state": r"P(?:1[0-5]|[0-9])",
+    "gpu_power_readings.power_state": r"P(?:1[0-5]|[0-9])",
+    "power_readings.power_state": r"P(?:1[0-5]|[0-9])",
     "clocks_event_reasons": r"(?:Not )?Active",
     "clocks_throttle_reasons": r"(?:Not )?Active",
 }
@@ -514,6 +514,9 @@ def compare_artifacts(
             want = len(rep.get("bdfs") or [])
             if len(ids) != want or not want:  # one SMI GPU per selected card, in every arm
                 smi_strict.append({"field": f"smi.coverage.{arm}", "problem": f"{len(ids)} GPU(s) in nvidia-smi for {want} selected card(s)"})
+        for arm, smi in (("stock", stock_smi), ("rust", rust_smi)):
+            if not smi.get("driver_version"):  # "missing in both" must not read as "equal"
+                smi_strict.append({"field": f"smi.driver_version.{arm}", "problem": "nvidia-smi reported no driver_version"})
         if ids_ok:
             # The ids are guest PCI addresses; config.guest_devices (compared in config_problems) says both arms gave
             # the same slot to the same card, so GPUs are matched by id, not by their order in the XML.
