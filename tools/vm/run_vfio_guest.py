@@ -763,6 +763,9 @@ def ensure_all_vfio_bound(
                       if not (sys_root / "bus/pci/devices" / bdf / "iommu_group/devices" / aud).exists()}
     if expect_plans is not None and plans != expect_plans:
         raise RuntimeError("the binding plan changed after the PCI locks were taken; nothing was unbound")
+    if not (sys_root / "bus/pci/drivers/vfio-pci").exists() and any(
+            bound_driver(d, sys_root=sys_root) != "vfio-pci" for plan in plans for d in plan):
+        sh("modprobe vfio-pci")  # a failure here must leave every card on its host driver, so it comes before the first unbind
     for bindable in plans:
         for dev in bindable:
             if flag is not None:
@@ -782,11 +785,15 @@ def ensure_all_vfio_bound(
                             f"refusing to unbind separately grouped audio {dev} from host driver '{drv}' "
                             f"(acquired after preflight); bind {dev} to vfio-pci manually first or omit --pass-audio")
                     sh(f"echo {dev} > /sys/bus/pci/drivers/{drv}/unbind")
+                    if taint_file is not None:  # the unbind itself may have oopsed: no further write to this device
+                        check_oops_taint(taint_file, f"writing driver_override of {dev}", record)
                 if not (sys_root / "bus/pci/drivers/vfio-pci").exists():
                     # The driver directory this bind writes to does not exist until the module is
                     # loaded, and a host that has never used passthrough will not have it loaded.
                     sh("modprobe vfio-pci")
                 sh(f"echo vfio-pci > /sys/bus/pci/devices/{dev}/driver_override")
+                if taint_file is not None:
+                    check_oops_taint(taint_file, f"binding {dev}", record)
                 try:
                     sh(f"echo {dev} > /sys/bus/pci/drivers/vfio-pci/bind")
                 except subprocess.CalledProcessError:
@@ -1171,7 +1178,7 @@ def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -
                 h = file_sha256(real)
                 if h is None:
                     raise ValueError(f"{p}: cannot read what the link resolves to")
-                d.update(b"T" + h.encode())
+                d.update(b"T" + (b"x" if mode & 0o111 else b"-") + h.encode())
             else:
                 d.update(b"dangling")
         else:
