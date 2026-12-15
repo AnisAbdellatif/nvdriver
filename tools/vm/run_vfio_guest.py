@@ -1083,7 +1083,7 @@ def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -
     for name in sorted(names):
         p = root / name
         d.update(os.fsencode(name) + b"\0")
-        if not os.path.lexists(p):  # a tracked file deleted from the checkout is a defined state, not an unknown
+        if not _lexists(p):  # a tracked file deleted from the checkout is a defined state, not an unknown
             d.update(b"absent")
         elif p.is_symlink():
             d.update(b"L" + os.fsencode(os.readlink(p)))
@@ -1178,11 +1178,24 @@ def dir_digest(rel: str, repo: Optional[Path] = None) -> str:
 
 LIVE_RUST_MODULE = "kernel-open/nvidia_rs.ko"  # git-ignored; a guest script (gb202_reload.sh) may insmod it from /repo
 
+def _lexists(p: Path) -> bool:
+    """False only for a path that is not there; any other lookup error (EACCES, EIO) propagates as unknown,
+    where os.path.lexists would have called the file absent."""
+    try:
+        os.lstat(p)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def ignored_inputs(repo: Optional[Path] = None) -> Dict[str, Optional[str]]:
     r = repo or ROOT
     mod = r / LIVE_RUST_MODULE
-    return {**{rel: dir_digest(rel, repo) for rel in IGNORED_INPUT_DIRS},
-            LIVE_RUST_MODULE: file_sha256(str(mod)) if os.path.lexists(mod) else "absent"}
+    try:
+        mod_digest = file_sha256(str(mod)) if _lexists(mod) else "absent"
+    except OSError:
+        mod_digest = None  # unknown, like an unreadable directory
+    return {**{rel: dir_digest(rel, repo) for rel in IGNORED_INPUT_DIRS}, LIVE_RUST_MODULE: mod_digest}
 
 # Accepted limits (named in the report as `provenance_note`): an edit made and reverted between the two digests
 # is not seen; other git-ignored files a custom --cmd uses are not fingerprinted, so a pass is not proof that

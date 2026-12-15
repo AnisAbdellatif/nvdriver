@@ -1741,6 +1741,19 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(report["ignored_inputs_after"], {"x": "b"})
         self.assertIn("not fingerprinted", report["provenance_note"])
 
+    def test_a_lookup_error_is_unknown_not_absent(self) -> None:
+        real = os.lstat
+
+        def deny(p, *a, **k):
+            if str(p).endswith("nvidia_rs.ko"):
+                raise PermissionError(13, "denied")
+            return real(p, *a, **k)
+        with mock.patch.object(vfio.os, "lstat", deny):
+            self.assertIsNone(vfio.ignored_inputs()[vfio.LIVE_RUST_MODULE])
+            with self.assertRaises(PermissionError):
+                vfio._lexists(Path("/x/nvidia_rs.ko"))
+        self.assertFalse(vfio._lexists(Path("/nonexistent/x")))
+
     def test_an_unreadable_identity_input_refuses_in_prepare_and_a_post_run_change_names_itself(self) -> None:
         for name, bad in (("ignored_inputs", {"a": None}), ("host_userspace_digests", {"/usr/bin/nvidia-smi": None}),
                           ("host_firmware_digests", {"/usr/lib/firmware/nvidia": None})):
