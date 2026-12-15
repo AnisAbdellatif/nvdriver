@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -76,7 +77,7 @@ _CFG = {"cmd": "w", "tree": _TREE, "kernel_sha256": "k", "ignored_inputs": {"a":
 
 def _no_host(cmd: str, td: str) -> str:
     """The probe command reading `td`/hwmon* instead of the machine's /sys/class/hwmon."""
-    return cmd.replace("/sys/class/hwmon/hwmon*", f'"{td}"/hwmon*')
+    return cmd.replace("/sys/class/hwmon/hwmon*", f"{shlex.quote(td)}/hwmon*")
 
 
 _HW = f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\n"
@@ -630,6 +631,35 @@ class VfioParityDiffTests(unittest.TestCase):
                                   {"state": "started", "phase": "hardware", "qemu_pidfile": "/var/tmp/x/qemu.pid"}, "")
         self.assertIn("/var/tmp/x/qemu.pid", str(err))
 
+    def test_an_arm_that_died_in_the_hardware_phase_leaves_the_parity_run_errored_with_or_without_a_signal(self) -> None:
+        rvg = vdiff._rvg()
+        dead = {"state": "started", "phase": "hardware", "qemu_pidfile": "/var/tmp/x/qemu.pid"}
+
+        def run(do_run, signum=None):
+            with tempfile.TemporaryDirectory() as td:
+                out = Path(td) / "parity.json"
+                flag = rvg.SignalFlag()
+                flag.signum = signum
+                try:
+                    rvg.run_lifecycle(out, "i", {}, do_run, flag=flag, phase={"guest": True}, tool="vfio_parity_diff")
+                except BaseException as exc:  # noqa: BLE001 - the exception type is part of what is checked
+                    return json.loads(out.read_text()), exc
+                return json.loads(out.read_text()), None
+
+        def arm_died():
+            raise vdiff._runner_error("live_unknown", "stock", mock.Mock(returncode=-9, pid=7), dead, "")
+        for signum in (None, 15):  # no PID is known either way: never `failed`, never `interrupted`
+            rep, exc = run(arm_died, signum)
+            self.assertEqual((rep["state"], rep["passed"], rep["live_children"]), ("errored", False, []), (signum, rep))
+            self.assertIn("/var/tmp/x/qemu.pid", rep["error"])  # the PID-file path stays in the report
+            self.assertIsInstance(exc, rvg.QemuStillRunning)
+
+        def confirmed():  # the runner confirmed that it stopped: that is still an interruption
+            raise rvg.Interrupted(15)
+        rep, exc = run(confirmed, 15)
+        self.assertEqual(rep["state"], "interrupted", rep)
+        self.assertIsInstance(exc, SystemExit)
+
     def test_an_unexpected_exception_leaves_no_runner_process_group_behind(self) -> None:
         import signal
         import time
@@ -1150,6 +1180,21 @@ class VfioParityDiffTests(unittest.TestCase):
             rep = {"bdfs": ["0000:01:00.0"], "config": c, "stock": {"uvm_loaded": True}, **ok}
             self.assertFalse(_ca(dict(rep), log, dict(rep), log)["passed"], k)
 
+    def test_arms_that_differ_in_pass_audio_are_not_the_same_experiment(self) -> None:
+        log = "PASS a ok\n" + _smi_block("1 MHz")
+        mk = lambda audio: {"bdfs": ["0000:01:00.0"], "config": {**_CFG, "pass_audio": audio}, "stock": {"uvm_loaded": True},  # noqa: E731
+                            "state": "passed", "passed": True}
+        self.assertTrue(_ca(mk(True), log, mk(True), log)["passed"])
+        res = _ca(mk(True), log, mk(False), log)
+        self.assertFalse(res["passed"])
+        self.assertIn("config.pass_audio", [d["field"] for d in res["strict_diffs"]])
+
+    def test_a_failed_check_is_never_masked_by_a_later_pass_of_the_same_name_in_either_order(self) -> None:
+        for order in (("FAIL cuda_vec_add GPU0", "PASS cuda_vec_add GPU1"), ("PASS cuda_vec_add GPU0", "FAIL cuda_vec_add GPU1")):
+            log = "\n".join(order) + "\n" + _smi_block("1 MHz")  # equal SMI data, both reports say passed
+            res = _compare({"state": "passed", "passed": True}, log, {"state": "passed", "passed": True}, log)
+            self.assertFalse(res["passed"], order)
+
     def test_run_vfio_arm_forwards_every_experiment_flag_and_starts_its_own_session(self) -> None:
         seen = {}
 
@@ -1158,10 +1203,10 @@ class VfioParityDiffTests(unittest.TestCase):
             raise OSError("stop here")
         with mock.patch.object(vdiff.subprocess, "Popen", pop), self.assertRaises(OSError):
             vdiff.run_vfio_arm("stock", ["0000:01:00.0", "0000:02:00.0"], "WL", timeout=7, rombar_off=True, romfile="/r.rom",
-                               stock_kmods_dir="/k", acpi_pr3=True, with_companions=True, modparams="a=1",
+                               stock_kmods_dir="/k", acpi_pr3=True, with_companions=True, modparams="a=1", pass_audio=True,
                                arm_dir=Path("/nonexistent/arm"))
         c = seen["cmd"]
-        for flag in ("--rombar-off", "--acpi-pr3", "--with-companions"):
+        for flag in ("--rombar-off", "--acpi-pr3", "--with-companions", "--pass-audio"):
             self.assertIn(flag, c)
         for flag, val in (("--romfile", "/r.rom"), ("--stock-kmods-dir", "/k"), ("--modparams", "a=1"), ("--timeout", "7"),
                           ("--cmd", "WL"), ("--driver", "stock")):
@@ -1275,7 +1320,7 @@ class VfioParityDiffTests(unittest.TestCase):
             stub = Path(td) / "dmesg"
             stub.write_text("#!/bin/sh\nexit 0\n")
             stub.chmod(0o755)
-            cmd = vdiff.build_guest_probe_command("true").replace("/sys/class/hwmon/hwmon*", f'"{td}"/hwmon*').replace("nvidia-smi -q -x", "true")
+            cmd = _no_host(vdiff.build_guest_probe_command("true").replace("nvidia-smi -q -x", "true"), td)
             env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}"}
             r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
             chans = vdiff.parse_hwmon_block(vdiff.extract_block(r.stdout, vdiff.HWMON_START, vdiff.HWMON_END) or "")
@@ -1341,25 +1386,46 @@ class ReviewRoundTests(unittest.TestCase):
         self.assertTrue(any(d["field"] == "smi.rc.stock" and "124" in d["problem"] for d in res["strict_diffs"]))
 
     def test_a_hung_hwmon_read_is_named_not_dropped(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            hw = Path(td) / "hwmon0"
-            hw.mkdir()
-            (hw / "name").write_text("nvdriver\n")
-            os.mkfifo(hw / "temp1_input")  # a read that blocks
-            (hw / "temp2_input").write_text("41000\n")
-            stub = Path(td) / "timeout"  # the real one would wait 5 s
-            stub.write_text('#!/bin/sh\ncase "$3" in *temp1_input) exit 124;; esac\nshift\nexec "$@"\n')
-            stub.chmod(0o755)
-            (Path(td) / "dmesg").write_text("#!/bin/sh\nexit 0\n")  # never change the host console log level
-            (Path(td) / "dmesg").chmod(0o755)
-            env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}"}
-            cmd = _no_host(vdiff.build_guest_probe_command("true").replace("nvidia-smi -q -x", "true"), td)
-            r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
-        self.assertIn("NV_PARITY_HWMON_TIMEOUTS=1", r.stdout)
+        # whatever a staged `timeout` returns for an expired read (124, 143 from a TERM, or 0 with nothing printed),
+        # a read that gave no complete value is counted; the quote in the directory name must not matter either
+        for how in ("exit 124", "exit 143", "exit 0"):
+            with self.subTest(how=how), tempfile.TemporaryDirectory(prefix='q"x') as td:
+                hw = Path(td) / "hwmon0"
+                hw.mkdir()
+                (hw / "name").write_text("nvdriver\n")
+                os.mkfifo(hw / "temp1_input")  # a read that blocks
+                (hw / "temp2_input").write_text("41000\n")
+                stub = Path(td) / "timeout"  # the real one would wait 5 s
+                stub.write_text(f'#!/bin/sh\ncase "$3" in *temp1_input) {how};; esac\nshift\nexec "$@"\n')
+                stub.chmod(0o755)
+                (Path(td) / "dmesg").write_text("#!/bin/sh\nexit 0\n")  # never change the host console log level
+                (Path(td) / "dmesg").chmod(0o755)
+                env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}"}
+                cmd = _no_host(vdiff.build_guest_probe_command("true").replace("nvidia-smi -q -x", "true"), td)
+                r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
+                self.assertIn("NV_PARITY_HWMON_TIMEOUTS=1", r.stdout, how)
+                self.assertIn("temp2_input=41000", r.stdout)  # the other channel is still captured
         log = "PASS a ok\n" + _smi_block("1 MHz") + _HW + "NV_PARITY_HWMON_TIMEOUTS=1\n"
         res = _compare(self.OK, log, self.OK, log)
         self.assertFalse(res["passed"])
         self.assertIn("hwmon.timeouts.stock", [d["field"] for d in res["strict_diffs"]])
+
+    def test_power_deltas_use_one_field_both_arms_report(self) -> None:
+        def xml(**p):
+            return {"gpus": [{"gpu_id": "g", "gpu_power_readings": p}]}
+        s_m = vdiff.extract_telemetry_metrics(xml(average_power_draw="12 W", instant_power_draw="20 W"), {}, {}, "")
+        r_m = vdiff.extract_telemetry_metrics(xml(average_power_draw="N/A", instant_power_draw="20 W"), {}, {}, "")
+        self.assertEqual((s_m["power_draw_w"], r_m["power_draw_w"]), (12.0, 20.0))  # each arm still shows its own reading
+        self.assertEqual(vdiff._power_diff(s_m["power_fields"], r_m["power_fields"]), 0.0)  # not +8 W: instantaneous vs instantaneous
+        self.assertIsNone(vdiff._power_diff({"average_power_draw": 12.0}, {"instant_power_draw": 20.0}))
+
+    def test_a_config_of_the_wrong_type_is_refused(self) -> None:
+        good = {"bdfs": ["0000:01:00.0"], "config": dict(_CFG)}
+        for k, bad in (("cmd", ["x"]), ("host_userspace", "unknown")):
+            rep = {**good, "config": {**_CFG, k: bad}}
+            probs = vdiff.config_problems(rep, rep)  # equal malformed values in both arms must not pass
+            self.assertIn(f"config.{k}.stock", [p["field"] for p in probs], k)
+        self.assertEqual(vdiff.config_problems(good, good), [])
 
     def test_the_probe_status_is_the_last_record_and_booleans_stay_strict(self) -> None:
         log = "NV_PARITY_SMI_RC=0\nPASS a ok\n" + _smi_block("1 MHz") + _HW + "NV_PARITY_SMI_RC=3\n"  # a workload printed the first

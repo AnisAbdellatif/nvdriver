@@ -2111,7 +2111,7 @@ class SignalPolicyTests(unittest.TestCase):
         import itertools
         hw = lambda c: c["phase"] == "hardware"  # noqa: E731
         rules = [  # ordered: first match wins; written independently of decide_state
-            (lambda c: c["live_children"], "errored"),
+            (lambda c: c["live_children"] or c["teardown_unconfirmed"], "errored"),
             (lambda c: c["signal_seen"], "interrupted"),
             (lambda c: c["raised"] and not (c["guest_started"] and hw(c)), "refused"),
             (lambda c: c["raised"], "errored"),
@@ -2120,7 +2120,7 @@ class SignalPolicyTests(unittest.TestCase):
             (lambda c: c["passed"], "passed"),
             (lambda c: True, "failed"),
         ]
-        keys = ("guest_started", "live_children", "signal_seen", "raised", "timed_out", "booted", "passed")
+        keys = ("guest_started", "live_children", "signal_seen", "raised", "timed_out", "booted", "passed", "teardown_unconfirmed")
         n = 0
         seen = set()
         for phase in ("prepare", "hardware"):
@@ -2130,11 +2130,11 @@ class SignalPolicyTests(unittest.TestCase):
                 self.assertEqual(vfio.decide_state(**c), want, c)
                 seen.add(want)
                 n += 1
-        self.assertEqual(n, 256)
+        self.assertEqual(n, 512)
         self.assertEqual(seen & set(vfio.FINAL_STATES), set(vfio.FINAL_STATES))
         # never a verdict with a live child or a signal; a prepare-phase run never reaches errored by exception
         for phase in ("prepare", "hardware"):
-            for kw in ({"live_children": True}, {"signal_seen": True}):
+            for kw in ({"live_children": True}, {"signal_seen": True}, {"teardown_unconfirmed": True}):
                 self.assertNotIn(vfio.decide_state(phase=phase, guest_started=True, **{"live_children": False, "signal_seen": False,
                                                    "raised": False, "passed": True, **kw}), vfio.FINAL_STATES)
         self.assertEqual(vfio.decide_state(phase="prepare", guest_started=True, live_children=False, signal_seen=False, raised=True), "refused")

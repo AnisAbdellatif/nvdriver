@@ -230,9 +230,19 @@ def _parse_num_unit(val: Any) -> float | None:
     return float(m.group(1)) if m else None
 
 
+POWER_KEYS = ("power_draw", "average_power_draw", "instant_power_draw")
+
+def _power_fields(pwr: dict[str, Any]) -> dict[str, float]:
+    """Every numeric power reading by its field name (a delta is taken from one field both arms report)."""
+    return {k: v for k in POWER_KEYS if (v := _parse_num_unit(pwr.get(k))) is not None}
+
+def _power_diff(a: dict[str, float], b: dict[str, float]) -> float | None:
+    """Delta of the first field both arms report; None when they share none (never average minus instantaneous)."""
+    return next((round(b[k] - a[k], 2) for k in POWER_KEYS if k in a and k in b), None)
+
 def _power_w(pwr: dict[str, Any]) -> float | None:
     """First numeric power reading; a key that says N/A falls through to the next (older drivers print only `power_draw`)."""
-    for key in ("power_draw", "average_power_draw", "instant_power_draw"):
+    for key in POWER_KEYS:
         v = _parse_num_unit(pwr.get(key))
         if v is not None:
             return v
@@ -254,7 +264,7 @@ def _gpu_metrics(gpu: Any) -> dict[str, Any]:
     fb = _as_dict(gpu.get("fb_memory_usage"))
     pwr = _as_dict(gpu.get("gpu_power_readings")) or _as_dict(gpu.get("power_readings"))
     return {"reserved_vram_mib": _parse_num_unit(fb.get("reserved")), "total_vram_mib": _parse_num_unit(fb.get("total")),
-            "power_draw_w": _power_w(pwr)}
+            "power_draw_w": _power_w(pwr), "power_fields": _power_fields(pwr)}
 
 
 def _diff(a: Any, b: Any, digits: int) -> float | None:
@@ -291,6 +301,7 @@ def extract_telemetry_metrics(
         "reserved_vram_mib": _parse_num_unit(fb.get("reserved")),
         "total_vram_mib": _parse_num_unit(fb.get("total")),
         "power_draw_w": _power_w(pwr),
+        "power_fields": _power_fields(pwr),
         "gpu_id": gpu0.get("gpu_id"),
         "per_gpu": {str(_as_dict(g).get("gpu_id")): _gpu_metrics(g) for g in gpus if _as_dict(g).get("gpu_id")},
         "hwmon_channels": sorted(nv_hwmon.keys()),
@@ -424,7 +435,7 @@ def build_guest_probe_command(workload_cmd: str) -> str:
         'dev_id=$(basename "$(readlink -f "$h/device" 2>/dev/null)" 2>/dev/null || basename "$h"); '
         'for f in "$h"/*_input "$h"/*_average "$h"/*_mhz "$h"/*_pct "$h"/*_cap; do '
         '[ -r "$f" ] || continue; '
-        'val=$(timeout 5 cat "$f" 2>/dev/null) || { [ $? = 124 ] && hw_to=$((hw_to+1)); continue; }; '
+        'val=$(timeout 5 cat "$f" 2>/dev/null); [ $? = 0 ] && [ -n "$val" ] || { hw_to=$((hw_to+1)); continue; }; '
         'echo "$hn@$dev_id:${f##*/}=$val"; '
         'done; '
         'done; '
@@ -490,9 +501,11 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             v = cfg.get(k)
             if v in (None, "", {}, []) or _has_unknown(v):
                 out.append({"field": f"config.{k}.{arm}", "problem": "missing or unknown in the recorded configuration"})
+        if not isinstance(cfg.get("cmd"), str) and cfg.get("cmd") is not None:  # the runner writes the command as one string
+            out.append({"field": f"config.cmd.{arm}", "problem": "not a string (the runner never writes this)"})
         if cfg.get("romfile") and not cfg.get("romfile_sha256"):
             out.append({"field": f"config.romfile_sha256.{arm}", "problem": "a ROM file was used but its hash is unknown"})
-        if not cfg.get("host_userspace") or _has_unknown(cfg.get("host_userspace")):
+        if not isinstance(cfg.get("host_userspace"), dict) or not cfg.get("host_userspace") or _has_unknown(cfg.get("host_userspace")):
             out.append({"field": f"config.host_userspace.{arm}", "problem": "missing, or a host userspace file could not be hashed"})
         tree = cfg.get("tree")
         if not isinstance(tree, dict) or not all(isinstance(tree.get(k), str) and tree.get(k) not in ("", "unknown") for k in TREE_FIELDS):
@@ -706,10 +719,13 @@ def compare_artifacts(
             "elapsed_ms_diff": _diff(stock_metrics["elapsed_ms"], rust_metrics["elapsed_ms"], 1),
             # The single-GPU figures compare the same card: the first GPU of each arm only when both carry one id.
             **{f"{k}_diff": (_diff(stock_metrics[k], rust_metrics[k], d) if same_first_gpu else None)
-               for k, d in (("reserved_vram_mib", 2), ("power_draw_w", 2))},
+               for k, d in (("reserved_vram_mib", 2),)},
+            "power_draw_w_diff": (_power_diff(stock_metrics["power_fields"], rust_metrics["power_fields"]) if same_first_gpu else None),
             # Every GPU by its id (the same id names the same card in both arms), not by position in the XML.
-            "per_gpu": {gid: {f"{k}_diff": _diff(stock_metrics["per_gpu"][gid][k], rust_metrics["per_gpu"][gid][k], 2)
-                              for k in ("reserved_vram_mib", "power_draw_w")}
+            "per_gpu": {gid: {"reserved_vram_mib_diff": _diff(stock_metrics["per_gpu"][gid]["reserved_vram_mib"],
+                                                              rust_metrics["per_gpu"][gid]["reserved_vram_mib"], 2),
+                              "power_draw_w_diff": _power_diff(stock_metrics["per_gpu"][gid]["power_fields"],
+                                                               rust_metrics["per_gpu"][gid]["power_fields"])}
                         for gid in sorted(set(stock_metrics["per_gpu"]) & set(rust_metrics["per_gpu"]))},
         },
         "strict_diffs": block_strict + smi_strict + suite_strict + evidence_strict + config_strict + hwmon_strict + verdict_strict,
@@ -849,6 +865,7 @@ def run_vfio_arm(
     acpi_pr3: bool,
     with_companions: bool,
     modparams: str,
+    pass_audio: bool = False,
     arm_dir: Path,
     allow_stock_version: bool = False,
     flag: Any = None,
@@ -881,6 +898,8 @@ def run_vfio_arm(
         cmd.append("--acpi-pr3")
     if with_companions:
         cmd.append("--with-companions")
+    if pass_audio:
+        cmd.append("--pass-audio")
     if modparams:
         cmd += ["--modparams", modparams]
 
@@ -966,6 +985,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
     ap.add_argument("--stock-kmods-dir", default=None)
     ap.add_argument("--acpi-pr3", action="store_true")
     ap.add_argument("--with-companions", action="store_true")
+    ap.add_argument("--pass-audio", action="store_true", help="also pass each GPU's NVIDIA HD Audio (.1) function (recorded as config.pass_audio, so both arms must agree)")
     ap.add_argument("--modparams", default="")
     ap.add_argument("--compare-only", action="store_true",
                     help="Diff two existing run directories (--stock-dir, --rust-dir) without running QEMU")
@@ -1000,7 +1020,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
     if args.compare_only:
         ignored = [o for o, v in (("--cmd", args.cmd), ("--romfile", args.romfile), ("--stock-kmods-dir", args.stock_kmods_dir),
                                   ("--modparams", args.modparams), ("--acpi-pr3", args.acpi_pr3),
-                                  ("--with-companions", args.with_companions), ("--rombar-off", args.rombar_off)) if v]
+                                  ("--with-companions", args.with_companions), ("--pass-audio", args.pass_audio), ("--rombar-off", args.rombar_off)) if v]
         if ignored:
             ap.error(f"{', '.join(ignored)} only apply to a live run; --compare-only reads the recorded reports")
         if not (args.stock_dir and args.rust_dir):
@@ -1060,7 +1080,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
                 arms[driver] = run_vfio_arm(
                     driver, bdfs, probe_cmd, timeout=args.timeout, rombar_off=args.rombar_off, romfile=args.romfile,
                     stock_kmods_dir=args.stock_kmods_dir if driver == "stock" else None, acpi_pr3=args.acpi_pr3,
-                    with_companions=args.with_companions, modparams=args.modparams, arm_dir=run_dir / driver,
+                    with_companions=args.with_companions, modparams=args.modparams, pass_audio=args.pass_audio, arm_dir=run_dir / driver,
                     allow_stock_version=args.allow_stock_version if driver == "stock" else False, flag=flag, phase=phase,
                     require_uvm=args.cmd is None)
             (s_rep, s_log), (r_rep, r_log) = arms["stock"], arms["rust"]
