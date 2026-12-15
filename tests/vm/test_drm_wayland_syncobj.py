@@ -420,7 +420,9 @@ typedef uint32_t u32; typedef uint64_t u64;
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((int)(intptr_t)(p))
-struct drm_file { int x; }; struct drm_device { int x; }; struct drm_gem_object { int x; };
+struct drm_file { void *filp; };
+#define NV_RS_KMS_ALLOC_FORCE_SYSMEM 2U
+ struct drm_device { int x; }; struct drm_gem_object { int x; };
 struct nv_rs_drm_device { int x; }; struct nv_rs_gem_object { struct drm_gem_object base; };
 struct drm_mode_create_dumb { u32 width, height, bpp, handle, pitch; u64 size; };
 static struct nv_rs_drm_device nvd; static struct nv_rs_gem_object gem;
@@ -2094,7 +2096,8 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
-                extract_function(source, "static void kms_release_entry_rm_handles("),
+                extract_function(source, "static bool kms_release_entry_rm_handles("),
+                extract_function(source, "static void kms_release_sysmem_pages("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
@@ -2224,6 +2227,7 @@ struct nv_rs_kms_mem_entry {
     u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle;
     bool exported;
+    void *sysmem_dma_sgt; void *sysmem_dma_dev;
 };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
@@ -2234,7 +2238,12 @@ struct nv_rs_kms_device {
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
+    bool gpu_left;
+    int retained_mem_lock;
+    struct list_head retained_mem_list;
 };
+#define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
 
 static int live_mem_handles = 0;
 static int live_ctx_handles = 0;
@@ -2304,6 +2313,8 @@ static u32 kms_rm_free_status(u32 h_root, u32 h_parent, u32 h_old) {
     return rm_free_status_rc;
 }
 static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) { (void)gpu_id; (void)token; }
+/* No case here maps system memory for scanout. */
+static void kms_release_sysmem_dma(struct nv_rs_kms_mem_entry *entry) { (void)entry; abort(); }
 """ + "\n" + funcs + r"""
 int run_tests(void) {
     struct nv_rs_kms_device dev;

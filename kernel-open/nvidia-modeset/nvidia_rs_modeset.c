@@ -1303,6 +1303,9 @@ static void kms_drop_register_access(struct nv_rs_kms_device *dev)
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		dev->heads[i].hw_dsc_enabled = false;
 		dev->heads[i].hw_detach_pending = false;
+		/* The audio disable of a close looks up the HDA function through the PCI device. */
+		dev->heads[i].hw_audio_active = false;
+		dev->heads[i].hw_audio_cleanup_mask = 0U;
 	}
 	dev->dsc_teardown_sink_mask = 0U;
 	dev->dsc_teardown_fec_mask = 0U;
@@ -2555,6 +2558,8 @@ err_free:
 		iounmap(dev->disp_bar0);
 	if (dev->disp_fe)
 		iounmap(dev->disp_fe);
+	ida_destroy(&dev->fb_slot_ida);
+	mutex_destroy(&dev->scanout_bind_lock);
 	kfree(dev->session_retention);
 	kfree(dev);
 	mutex_unlock(&nv_rs_kms_open_lock);

@@ -2400,6 +2400,20 @@ static inline void list_del_init(struct list_head *e) {{
     INIT_LIST_HEAD(e);
 }}
 static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
+static int retained_mem_frees;
+static inline void list_splice_init(struct list_head *from, struct list_head *to) {{
+    if (!from->next || from->next == from)      /* a device these tests build by hand has no list */
+        return;
+    from->prev->next = to->next; to->next->prev = from->prev;
+    from->next->prev = to; to->next = from->next;
+    INIT_LIST_HEAD(from);
+}}
+static void kms_release_retained_mem_list(struct list_head *l) {{
+    while (l->next && l->next != l) {{
+        list_del_init(l->next);
+        retained_mem_frees++;
+    }}
+}}
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define list_for_each_entry(pos, head, member) \\
     for (pos = container_of((head)->next, __typeof__(*pos), member); \\
@@ -2416,6 +2430,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
     struct list_head retiring_link;
+    struct list_head retained_mem_list;
     bool retiring;
     u64 seq;
     u32 gpu_id;
@@ -2439,6 +2454,8 @@ struct nv_rs_kms_head_state {{
     u32  hw_pending_cleanup_dpy_mask;
     u32  hw_dpy_id, hw_sor;
     bool hw_dsc_enabled;
+    bool hw_audio_active;
+    u32  hw_audio_cleanup_mask;
     bool crc_notifier_ready;
     u32  crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
@@ -2466,6 +2483,8 @@ struct nv_rs_kms_device {{
     struct list_head mem_list;
     int fb_slot_ida;
     int scanout_bind_lock;
+    int retained_mem_lock;
+    struct list_head retained_mem_list;
 }};
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
     (void)dev; (void)hs; (void)pre_modeset;
@@ -3095,6 +3114,20 @@ static inline void list_del_init(struct list_head *e) {{
     INIT_LIST_HEAD(e);
 }}
 static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
+static int retained_mem_frees;
+static inline void list_splice_init(struct list_head *from, struct list_head *to) {{
+    if (!from->next || from->next == from)      /* a device these tests build by hand has no list */
+        return;
+    from->prev->next = to->next; to->next->prev = from->prev;
+    from->next->prev = to; to->next = from->next;
+    INIT_LIST_HEAD(from);
+}}
+static void kms_release_retained_mem_list(struct list_head *l) {{
+    while (l->next && l->next != l) {{
+        list_del_init(l->next);
+        retained_mem_frees++;
+    }}
+}}
 #define container_of_var(ptr, var, member) ((typeof(var))((char *)(ptr) - ((char *)&(var)->member - (char *)(var))))
 #define list_for_each_entry(pos, head, member) \\
     for (pos = (typeof(pos))((char *)((head)->next) - ((char *)&((typeof(pos))0)->member - (char *)0)); \\
@@ -3140,6 +3173,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
     struct list_head retiring_link;
+    struct list_head retained_mem_list;
     bool retiring;
     u64 seq;
     u32 gpu_id;
@@ -3168,6 +3202,8 @@ struct nv_rs_kms_head_state {{
     int vblank_work;
     struct list_head vblank_waiters;
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
+    bool hw_audio_active;
+    u32 hw_audio_cleanup_mask;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
 }};
@@ -3189,6 +3225,8 @@ struct nv_rs_kms_device {{
     struct list_head mem_list;
     int fb_slot_ida;
     mutex_t scanout_bind_lock;
+    spinlock_t retained_mem_lock;
+    struct list_head retained_mem_list;
 }};
 
 static mutex_t nv_rs_kms_open_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3516,6 +3554,22 @@ int main(void) {{
     kms_close_device(unopened_dev);
     unopened_dev = NULL;
     assert(live_bufs == 0);
+    /* Scanout memory whose RM free was refused stays with the client: released when RM confirms the
+     * client free, not before. */
+    struct nv_rs_kms_mem_entry refused_mem;
+    parked_bufs = retained_mem_frees = 0;
+    assert(kms_open_device(0x10U, &unopened_dev) == 0);
+    list_add_tail(&refused_mem.link, &unopened_dev->retained_mem_list);
+    mock_free_client_st = 0xffffU;
+    kms_close_device(unopened_dev);
+    unopened_dev = NULL;
+    assert(retained_mem_frees == 0 && !list_empty(&nv_rs_retained_session_list));
+    mock_free_client_st = 0U;
+    assert(kms_open_device(0x10U, &unopened_dev) == 0 && retained_mem_frees == 1);
+    live_bufs -= parked_bufs;
+    kms_close_device(unopened_dev);
+    unopened_dev = NULL;
+    assert(live_bufs == 0);
     /* Without GSP-RM no GPU has Core: published without scanout. */
     mock_gsp = mock_core_ok = false;
     assert(kms_open_device(0x10U, &unopened_dev) == 0 && !unopened_dev->hw_channels_ready);
@@ -3830,27 +3884,35 @@ typedef uint64_t u64;
 #define __iomem
 #define __force
 #define NV_KMS_H_DEVICE 0x00080001U
-struct memory {{ bool is_vidmem; u64 bar1_cookie, bar1_phys, vram_token, sysmem_pin_token; void *kmap_addr; void **pages; u32 page_count, rm_ctxdma_handle, rm_mem_handle; }};
-struct nv_rs_kms_mem_entry {{ struct memory mem; }};
-struct nv_rs_kms_device {{ u32 gpu_id, h_client; bool gpu_left; }};
+struct memory {{ bool is_vidmem; u64 bar1_cookie, bar1_phys, vram_token, sysmem_pin_token; void *kmap_addr; void **pages; u32 page_count, rm_ctxdma_handle, rm_mem_handle; int bar1_lock; }};
+struct list_head {{ int unused; }};
+struct nv_rs_kms_mem_entry {{ struct memory mem; struct list_head link; void *sysmem_dma_sgt; u32 unconfirmed_ctxdma_handle, fb_slot; }};
+struct nv_rs_kms_device {{ u32 gpu_id, h_client; bool gpu_left; int retained_mem_lock, fb_slot_ida; struct list_head retained_mem_list; }};
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+#define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
+#define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
+#define INIT_LIST_HEAD(l) ((void)(l))
+#define list_add_tail(n, l) abort()
+#define ida_free(i, n) ((void)(i), (void)(n))
 static int zaps, unmaps, vram_frees, rm_frees;
 static void kms_zap_mem_bar1_revokers(struct memory *m) {{ (void)m; zaps++; }}
 static void iounmap(void *p) {{ (void)p; }}
 static void vunmap(void *p) {{ (void)p; }}
-static void put_page(void *p) {{ (void)p; }}
-static void kvfree(void *p) {{ free(p); }}
 static void kfree(void *p) {{ free(p); }}
 static void nv_rs_modeset_bar1_unmap(u32 g, u64 c) {{ (void)g; (void)c; unmaps++; }}
 static void nv_rs_modeset_vram_free(u32 g, u64 t) {{ (void)g; (void)t; vram_frees++; }}
-static void nv_rs_rmapi_os_release_kms_pages(u64 t) {{ (void)t; }}
-static void kms_rm_free(u32 c, u32 p, u32 o) {{ (void)c; (void)p; (void)o; rm_frees++; }}
+static bool kms_rm_free_confirmed(u32 c, u32 p, u32 o) {{ (void)c; (void)p; (void)o; rm_frees++; return true; }}
+static void kms_release_sysmem_dma(struct nv_rs_kms_mem_entry *e) {{ (void)e; abort(); }}
+static void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) {{ (void)e; abort(); }}
 static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *e) {{ (void)e; }}
+{extract_function(source, "static bool kms_release_entry_rm_handles(")}
 {extract_function(source, "static void kms_free_memory_entry(")}
 int main(void) {{
     for (int left = 0; left < 2; left++) {{
         struct nv_rs_kms_device dev = {{ .gpu_id = 1U, .h_client = 2U, .gpu_left = left }};
         struct nv_rs_kms_mem_entry *e = calloc(1, sizeof(*e));
-        e->mem = (struct memory){{ .is_vidmem = true, .bar1_cookie = 3U, .vram_token = 4U, .rm_mem_handle = 5U }};
+        e->mem = (struct memory){{ .is_vidmem = true, .bar1_cookie = 3U, .bar1_phys = 6U, .vram_token = 4U, .rm_mem_handle = 5U }};
         zaps = unmaps = vram_frees = rm_frees = 0;
         kms_free_memory_entry(&dev, e);
         assert(zaps == 1 && rm_frees == 1);

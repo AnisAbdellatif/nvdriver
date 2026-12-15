@@ -18,6 +18,7 @@ python3 tests/offline/test_rmapi_attach_registers.py
 python3 tests/offline/test_rmapi_early_kernel_open_pm.py
 RUSTC="$RUSTC" python3 tests/vm/test_modeset_dp_dsc.py
 python3 tests/offline/test_modeset_core_notifier_bind.py
+python3 tests/modeset/test_drm_render_node_without_kms.py
 python3 tests/vm/test_drm_wayland_syncobj.py
 python3 tests/vm/test_nvkms_boot_displays.py
 cc -std=c11 -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -DCONFIG_VIDEO=1 -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-video"
