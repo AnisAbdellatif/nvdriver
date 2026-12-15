@@ -686,20 +686,20 @@ def protected_input_paths(
 ) -> List[Path]:
     """Host files the run reads or hands to QEMU; no output (log/report) may alias them."""
     prot = [VMLINUZ, initramfs_path, out_dir / "pr3-ssdt.aml", ROOT / "kernel-open/nvidia_rs.ko"]
-    # Default (non-staged) stock modules and workload binaries the guest reads from /repo.
-    for name in ("nvidia.ko", "nvidia-uvm.ko"):
-        prot.append(ROOT / "target/stock-580-kmods" / name)  # listed even if absent: a log must not create it
-        src = resolve_host_kmod(ROOT / "target/stock-580-kmods", name)
-        if src is not None:
-            prot.append(src)
-    prot += [ROOT / "target/hardware-hello/cuda-parity-suite", ROOT / "target/hardware-hello/native_hello.sm70.cubin"]
+    # Module dirs the guest reads (default repo dir and any explicit one): every candidate name
+    # is listed even when absent, so a log can neither clobber nor create the module.
+    kdirs = [ROOT / "target/stock-580-kmods"] + ([Path(stock_kmods_dir)] if stock_kmods_dir else [])
+    for kdir in kdirs:
+        for name in ("nvidia.ko", "nvidia-uvm.ko"):
+            prot += [kdir / f"{name}{suffix}" for suffix in ("", ".zst", ".xz", ".gz")]
+    # Workload binaries/scripts the guest runs from /repo.
+    prot += [
+        ROOT / "target/hardware-hello/cuda-parity-suite",
+        ROOT / "target/hardware-hello/native_hello.sm70.cubin",
+        ROOT / "tools/vm/ga10x_cuda_smoke.py",
+    ]
     if romfile:
         prot.append(Path(romfile))
-    if stock_kmods_dir:
-        for name in ("nvidia.ko", "nvidia-uvm.ko"):
-            src = resolve_host_kmod(Path(stock_kmods_dir), name)
-            if src is not None:
-                prot.append(src)
     prot += [Path(spec.partition(":")[0]) for spec in extra_blk]
     return prot
 
@@ -1751,7 +1751,7 @@ def main() -> int:
         out_dir, initramfs_path, args.romfile, args.stock_kmods_dir, args.extra_blk,
     )
     for opt, out in (("--log-out", log_out), ("--report-out", report_out)):
-        msg = output_path_violation(out, protected, [out_dir / "root", ROOT / "target/vm", OUT])
+        msg = output_path_violation(out, protected, [out_dir / "root", ROOT / "target/vm", OUT, ROOT / "target/stock-580.178.04"])
         if msg:
             ap.error(f"{opt} {out}: {msg}")
     log_out.parent.mkdir(parents=True, exist_ok=True)
