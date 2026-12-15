@@ -635,7 +635,7 @@ class VfioParityDiffTests(unittest.TestCase):
                 r, _ = self._arm(p, f"r{i}", "rust", config={**base, key: other})
                 self.assertIn("same experiment", self._cli(self._co(s, r, "--out-dir", str(p / "o"))), key)
     def test_comparison_with_no_recognised_workload_evidence_fails(self) -> None:
-        base = ("<nvidia_smi_log><driver_version>1</driver_version><gpu id=\"g0\"><x>1</x></gpu></nvidia_smi_log>\n"
+        base = (f"{vdiff.SMI_XML_START}\n<nvidia_smi_log><driver_version>1</driver_version><gpu id=\"g0\"><x>1</x></gpu></nvidia_smi_log>\n{vdiff.SMI_XML_END}\n"
                 f"{vdiff.HWMON_START}\nnvdriver:temp1_input=1\n{vdiff.HWMON_END}\n")
         ok = {"state": "passed", "passed": True}
         res = _compare(ok, base, ok, base)  # nothing but telemetry: proves nothing
@@ -851,11 +851,74 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertTrue(_compare(ok, base, ok, base)["passed"])
         other = _compare(ok, base, ok, log(' id="00000000:00:05.0"'))      # same child fields, different device
         self.assertFalse(other["passed"])
-        self.assertIn("smi.gpus[0].gpu_id", [d["field"] for d in other["strict_diffs"]])
+        self.assertTrue(any(d["field"].startswith("smi.gpus.00000000:00:0") for d in other["strict_diffs"]))
         for bad in (log(""), log(' id=""'), log(' id="00000000:00:04.0"', 2)):    # missing, empty, duplicated: refused even if equal
             res = _compare(ok, bad, ok, bad)
             self.assertFalse(res["passed"])
             self.assertTrue(any(d["field"].startswith("smi.gpu_id.") for d in res["strict_diffs"]))
+
+    @staticmethod
+    def _two_gpu_log(entries, *, before: str = "") -> str:
+        xml = "<nvidia_smi_log><driver_version>1</driver_version>" + "".join(
+            f'<gpu id="{i}"><product_name>{n}</product_name></gpu>' for i, n in entries) + "</nvidia_smi_log>"
+        return f"PASS a ok\n{before}{vdiff.SMI_XML_START}\n{xml}\n{vdiff.SMI_XML_END}\n"
+
+    def _cmp2(self, stock_log, rust_log, *, bdfs=("0000:01:00.0", "0000:02:00.0")):
+        rep = {"state": "passed", "passed": True, "bdfs": list(bdfs), "config": dict(_CFG)}
+        return vdiff.compare_artifacts(dict(rep), stock_log, dict(rep), rust_log)
+
+    def test_smi_gpus_are_matched_by_id_one_per_selected_card_and_only_from_the_probe_block(self) -> None:
+        a, b = ("00000000:01:00.0", "A"), ("00000000:02:00.0", "B")
+        base = self._two_gpu_log([a, b])
+        self.assertTrue(self._cmp2(base, base)["passed"])
+        reordered = self._two_gpu_log([b, a])  # same cards, XML order differs: still the same experiment
+        self.assertTrue(self._cmp2(base, reordered)["passed"])
+        swapped_names = self._two_gpu_log([("00000000:01:00.0", "B"), ("00000000:02:00.0", "A")])
+        self.assertFalse(self._cmp2(base, swapped_names)["passed"])  # ids pair up the cards: their contents differ
+        other_id = self._two_gpu_log([a, ("00000000:03:00.0", "B")])
+        res = self._cmp2(base, other_id)
+        self.assertFalse(res["passed"])
+        self.assertTrue(any(d["field"].startswith("smi.gpus.00000000:0") for d in res["strict_diffs"]))
+        one = self._two_gpu_log([a])  # one SMI GPU for two selected cards, in BOTH arms
+        res = self._cmp2(one, one)
+        self.assertFalse(res["passed"])
+        self.assertTrue({"smi.coverage.stock", "smi.coverage.rust"} <= {d["field"] for d in res["strict_diffs"]})
+        dup = self._two_gpu_log([a, a])
+        self.assertFalse(self._cmp2(dup, dup)["passed"])
+        # an empty probe block must not fall back to XML the workload printed earlier
+        printed = base.split(vdiff.SMI_XML_START)[1].split(vdiff.SMI_XML_END)[0]  # valid XML, but printed by the workload
+        empty = f"PASS a ok\n{printed}\n{vdiff.SMI_XML_START}\n{vdiff.SMI_XML_END}\n"
+        res = self._cmp2(empty, empty)
+        self.assertFalse(res["passed"])
+        self.assertTrue(any(d["field"] == "smi" for d in res["strict_diffs"]))
+        no_markers = self._two_gpu_log([a, b]).replace(vdiff.SMI_XML_START, "").replace(vdiff.SMI_XML_END, "")
+        self.assertFalse(self._cmp2(no_markers, no_markers)["passed"])
+
+    def test_a_report_with_repo_rw_present_and_not_false_is_refused_everywhere(self) -> None:
+        ok = {"state": "passed", "passed": True}
+        log = "PASS a ok\n" + _smi_block("1 MHz")
+        for where in ("report", "config"):
+            for val in (True, None, 0, "false", 1):
+                def full(r):
+                    rep = {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), **r}
+                    (rep if where == "report" else rep["config"])["repo_rw"] = val
+                    return rep
+                res = vdiff.compare_artifacts(full(ok), log, {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), **ok}, log)
+                self.assertFalse(res["passed"], (where, val))
+                self.assertTrue(any("repo_rw" in d["field"] for d in res["strict_diffs"]), (where, val))
+        both = {"bdfs": ["0000:01:00.0"], "config": {**_CFG, "repo_rw": True}, **ok}  # identical, so only the rule itself can refuse
+        res = vdiff.compare_artifacts(both, log, both, log)
+        self.assertFalse(res["passed"])
+        self.assertTrue(any(d["field"].startswith("config.repo_rw.") for d in res["strict_diffs"]))
+        clean = {"bdfs": ["0000:01:00.0"], "config": {**_CFG, "repo_rw": False}, **ok}  # an explicit false is the old read-only run
+        self.assertTrue(vdiff.compare_artifacts(clean, log, clean, log)["passed"])
+        with tempfile.TemporaryDirectory() as td:  # --compare-only goes through the same function
+            p = Path(td)
+            (s, _sl), (r, _rl) = self._pair(p)
+            rep = json.loads((s / "report.json").read_text())
+            rep["config"]["repo_rw"] = True
+            (s / "report.json").write_text(json.dumps(rep))
+            self.assertIn("repo_rw", self._cli(self._co(s, r, "--out-dir", str(p / "o"))))
 
     def test_compare_only_refuses_a_report_that_is_not_an_object(self) -> None:
         for junk in ("[]", "null", "7", '"x"', "[{}]"):

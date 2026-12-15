@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import uuid
@@ -277,7 +279,8 @@ def diff_nested(
 
     def is_vol(path: str) -> bool:
         # A volatile entry names a field or a whole subtree, matched on whole path segments.
-        dotted = f".{re.sub(r'\[\d+\]', '', path)}."  # list indices are not part of a field name
+        normalized = re.sub(r"\[\d+\]", "", path)  # list indices are not part of a field name
+        dotted = f".{normalized}."
         return any(f".{vf}." in dotted for vf in volatile)
 
     if isinstance(stock, dict) and isinstance(rust, dict):
@@ -401,7 +404,10 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
     for k in sorted(set(s_cfg) | set(r_cfg)):
         if s_cfg.get(k) != r_cfg.get(k):
             out.append({"field": f"config.{k}", "stock": s_cfg.get(k), "rust": r_cfg.get(k)})
-    for arm, cfg in (("stock", s_cfg), ("rust", r_cfg)):
+    for arm, rep, cfg in (("stock", stock_report, s_cfg), ("rust", rust_report, r_cfg)):
+        for where, holder in (("report", rep), ("config", cfg)):
+            if "repo_rw" in holder and holder["repo_rw"] is not False:  # an old runner exported the checkout writable
+                out.append({"field": f"{where}.repo_rw.{arm}", "problem": "the guest may have had a writable checkout (repo_rw present and not false)"})
         if not isinstance(cfg.get("tree"), dict):
             out.append({"field": f"config.tree.{arm}", "problem": "the checkout's identity is unknown (git failed or the report predates it)"})
         if (cfg.get("home_mount") or cfg.get("extra_blk")) and not same_invocation:
@@ -432,23 +438,40 @@ def compare_artifacts(
     same_invocation: bool = False,
 ) -> dict[str, Any]:
     """Compare stock vs rust VFIO guest reports and serial logs into a structured diff."""
-    stock_smi = parse_nvidia_smi_xml(extract_block(stock_log, SMI_XML_START, SMI_XML_END) or stock_log)
-    rust_smi = parse_nvidia_smi_xml(extract_block(rust_log, SMI_XML_START, SMI_XML_END) or rust_log)
+    # Only the dedicated probe block counts: an empty or missing probe is missing telemetry, never a reason to
+    # scan the whole log (XML the workload printed earlier would stand in for the probe).
+    stock_smi = parse_nvidia_smi_xml(extract_block(stock_log, SMI_XML_START, SMI_XML_END) or "")
+    rust_smi = parse_nvidia_smi_xml(extract_block(rust_log, SMI_XML_START, SMI_XML_END) or "")
     stock_hwmon = parse_hwmon_block(extract_block(stock_log, HWMON_START, HWMON_END) or "")
     rust_hwmon = parse_hwmon_block(extract_block(rust_log, HWMON_START, HWMON_END) or "")
 
     stock_wl = parse_workload_summary(stock_log)
     rust_wl = parse_workload_summary(rust_log)
 
+    smi_strict: list[dict[str, Any]] = []
+    smi_volatile: list[dict[str, Any]] = []
     if stock_smi and rust_smi:
-        smi_strict, smi_volatile = diff_nested(stock_smi, rust_smi, prefix="smi")
-        for arm, smi in (("stock", stock_smi), ("rust", rust_smi)):  # each GPU must be named, once
+        ids_ok = True
+        for arm, smi, rep in (("stock", stock_smi, stock_report), ("rust", rust_smi, rust_report)):
             ids = [g.get("gpu_id") for g in smi["gpus"]]
             if None in ids or "" in ids or len(set(ids)) != len(ids):
+                ids_ok = False
                 smi_strict.append({"field": f"smi.gpu_id.{arm}", "problem": f"GPU ids missing or duplicated: {ids}"})
+            want = len(rep.get("bdfs") or [])
+            if len(ids) != want or not want:  # one SMI GPU per selected card, in every arm
+                smi_strict.append({"field": f"smi.coverage.{arm}", "problem": f"{len(ids)} GPU(s) in nvidia-smi for {want} selected card(s)"})
+        if ids_ok:
+            # The ids are guest PCI addresses; config.guest_devices (compared in config_problems) says both arms gave
+            # the same slot to the same card, so GPUs are matched by id, not by their order in the XML.
+            def by_id(smi: dict[str, Any]) -> dict[str, Any]:
+                return {**smi, "gpus": {str(g["gpu_id"]).replace(".", "-"): g for g in smi["gpus"]}}
+            smi_strict_d, smi_volatile = diff_nested(by_id(stock_smi), by_id(rust_smi), prefix="smi")
+            smi_strict += smi_strict_d
+        else:
+            smi_strict_d, smi_volatile = diff_nested({**stock_smi, "gpus": None}, {**rust_smi, "gpus": None}, prefix="smi")
+            smi_strict += smi_strict_d
     else:
         smi_strict = [{"field": "smi", "stock": bool(stock_smi), "rust": bool(rust_smi)}]
-        smi_volatile = []
     suite_strict: list[dict[str, Any]] = []
     multi = len(stock_wl["suite_jsons"]) > 1 or len(rust_wl["suite_jsons"]) > 1
     if stock_wl["suite_json"] is not None or rust_wl["suite_json"] is not None:
@@ -579,9 +602,32 @@ def compare_artifacts(
     }
 
 
+def _read_in(dir_fd: int, name: str) -> bytes:
+    """Read the regular file `name` of an already-open directory: no link followed, no wait on a FIFO."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise OSError(f"{name}: not a regular file")
+        return fh.read()
+
+
+def read_run_dir(d: Path) -> tuple[bytes, bytes]:
+    """report.json and serial.log bytes of run directory `d`, both read through ONE open of the directory
+    (the name is never resolved twice). Raises OSError."""
+    dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        return _read_in(dfd, "report.json"), _read_in(dfd, "serial.log")
+    finally:
+        os.close(dfd)
+
+
 def _read_report(path: Path) -> dict[str, Any] | None:
     try:
-        rep = json.loads(path.read_text())
+        dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            rep = json.loads(_read_in(dfd, path.name))
+        finally:
+            os.close(dfd)
     except (OSError, ValueError):
         return None
     return rep if isinstance(rep, dict) else None
@@ -743,7 +789,10 @@ def run_vfio_arm(
                 f"run_vfio_guest.py ({driver}) produced no report in {arm_dir} "
                 f"(rc={proc.returncode}):\n{out_text}\n{err_text}")
         raise _runner_error(outcome, driver, proc, report, err_text)
-    log_bytes = log_out.read_bytes() if log_out.is_file() else b""
+    try:
+        _, log_bytes = read_run_dir(arm_dir)
+    except OSError:
+        log_bytes = b""
     try:
         check_report_binding(report, log_bytes, driver, allow_stock_version)
     except ValueError as exc:
@@ -781,7 +830,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
                     help=f"accept a stock baseline other than {BASELINE_STOCK_VERSION} (recorded in the report)")
     ap.add_argument("--out-dir", default=None, metavar="DIR",
                     help="this run's own directory: parity.json, and stock/ and rust/ run directories for a live run; "
-                    "it must not exist yet (default: a fresh target/vfio-guest-reports/<time>-parity-...)")
+                    "it must not exist yet, outside the checkout and every shared directory (default: a fresh mkdtemp under /var/tmp)")
     args = ap.parse_args(argv)
     flag.install()  # record-only; read at fixed points
 
@@ -803,7 +852,8 @@ def _main(argv: list[str] | None, flag: Any) -> int:
         loaded = []
         for d in (s_dir, r_dir):
             try:
-                loaded.append((json.loads((d / "report.json").read_text()), (d / "serial.log").read_bytes()))
+                rb, lb = read_run_dir(d)
+                loaded.append((json.loads(rb), lb))
             except (OSError, ValueError) as exc:
                 ap.error(f"{d}: cannot read report.json and serial.log ({exc})")
         (s_rep, s_logb), (r_rep, r_logb) = loaded
