@@ -21,11 +21,15 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
 cd "$(dirname "$0")/.." || exit 1
 # Health gate from AGENTS.md section 2: nothing opens /dev/nvidia* on a sick driver. Called before every GPU access.
+# true when /proc is mounted with any hidepid value other than 0/off (arg: a mounts file, for the host test)
+proc_hides_tasks() {
+  awk '$2=="/proc" && $3=="proc" {n=split($4,o,","); for(i=1;i<=n;i++) if (o[i] ~ /^hidepid=/ && o[i] !~ /^hidepid=(0|off)$/) f=1} END {exit !f}' "${1:-/proc/self/mounts}"
+}
 health_gate() {
   local taint procs
   taint=$(cat /proc/sys/kernel/tainted 2>/dev/null) || { echo "failed to read /proc/sys/kernel/tainted: stop" >&2; return 1; }
   if [ $((taint & 128)) -ne 0 ]; then echo "kernel oops taint ($taint): stop" >&2; return 1; fi
-  if [ "$(id -u)" -ne 0 ] && awk '$2=="/proc" && $3=="proc" {n=split($4,o,","); for(i=1;i<=n;i++) if (o[i] ~ /^hidepid=/ && o[i] !~ /^hidepid=(0|off)$/) f=1} END {exit !f}' /proc/self/mounts; then
+  if [ "$(id -u)" -ne 0 ] && proc_hides_tasks; then
     echo "/proc is mounted with hidepid: other users' tasks are hidden, the D-state gate cannot pass (run as root): stop" >&2; return 1
   fi
   procs=$(ps -eo stat,comm 2>/dev/null) || { echo "process list unavailable: stop" >&2; return 1; }
