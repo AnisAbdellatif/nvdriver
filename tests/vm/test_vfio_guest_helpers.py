@@ -3099,6 +3099,20 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 self.assertEqual(vfio.bound_driver("0000:27:00.0", sys_root=sysfs), "nouveau")
                 self.assertEqual(rec[-1]["after"], "nouveau")
 
+    def test_an_oops_before_the_first_module_load_stops_before_the_modprobe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td) / "sys"
+            sysfs.mkdir()
+            RunDirectoryDesignTests._two_gpus(self, sysfs)
+            (sysfs / "bus/pci/drivers/vfio-pci/bind").unlink()
+            (sysfs / "bus/pci/drivers/vfio-pci").rmdir()  # the module is not loaded: the early modprobe would run
+            taint = Path(td) / "tainted"
+            taint.write_text("128\n")
+            with mock.patch.object(vfio, "sh") as m:
+                with self.assertRaisesRegex(RuntimeError, "oops taint.*loading vfio-pci"):
+                    vfio.ensure_all_vfio_bound(["0000:26:00.0"], sys_root=sysfs, taint_file=taint)
+                m.assert_not_called()
+
     def test_a_modprobe_that_oopses_stops_before_the_unbind(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sysfs = Path(td) / "sys"
