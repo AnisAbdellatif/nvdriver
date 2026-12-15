@@ -369,25 +369,9 @@ def check_no_active_gpu_clients(
     nodes = target_gpu_dev_nodes(bdf, dev_root=dev_root, proc_root=proc_root, sys_root=sys_root)
     if not nodes:
         return
-    is_root = os.geteuid() == 0
-    if is_root:
-        cmd = ["fuser", "-v", *nodes]
-        clean_rc = 1
-    else:
-        # Run fuser as root so other users' GPU processes cannot be hidden by /proc permissions.
-        # Map fuser's exit code 1 ("no processes found") to sentinel 42 so a sudo failure (which
-        # also exits 1) can never be mistaken for an idle GPU.
-        cmd = [
-            "sudo",
-            "-n",
-            "--",
-            "sh",
-            "-c",
-            'fuser -v "$@"; rc=$?; if [ "$rc" -eq 0 ]; then exit 0; elif [ "$rc" -eq 1 ]; then exit 42; else exit "$rc"; fi',
-            "fuser-check",
-            *nodes,
-        ]
-        clean_rc = 42
+    # The live path runs as root (root_refusal), so fuser sees every process.
+    cmd = ["fuser", "-v", *nodes]
+    clean_rc = 1
     try:
         res = subprocess.run(
             cmd,
@@ -548,15 +532,15 @@ def ensure_all_vfio_bound(
             if drv == "vfio-pci":
                 continue
             if drv is not None:
-                sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
+                sh(f"echo {dev} > /sys/bus/pci/drivers/{drv}/unbind")
 
             if not (sys_root / "bus/pci/drivers/vfio-pci").exists():
                 # The driver directory this bind writes to does not exist until the module is
                 # loaded, and a host that has never used passthrough will not have it loaded.
-                sh("sudo -n modprobe vfio-pci")
-            sh(f"echo vfio-pci | sudo tee /sys/bus/pci/devices/{dev}/driver_override >/dev/null")
+                sh("modprobe vfio-pci")
+            sh(f"echo vfio-pci > /sys/bus/pci/devices/{dev}/driver_override")
             try:
-                sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
+                sh(f"echo {dev} > /sys/bus/pci/drivers/vfio-pci/bind")
             except subprocess.CalledProcessError:
                 # Writing driver_override can make the driver core bind the device on its own, in
                 # which case the explicit bind returns EBUSY even though the device is where we
@@ -761,7 +745,7 @@ def alias_refusal(outputs: Sequence[Tuple[str, Path]], inputs: Sequence[Path]) -
 def lock_pci(bdf: str, sys_root: Path = Path("/sys")) -> int:
     """Exclusive non-blocking flock on a read-only fd of the device's sysfs directory.
 
-    Host-wide (every checkout, user and sudo), creates nothing, reads nothing from the device.
+    Host-wide (every checkout and user), creates nothing, reads nothing from the device.
     The fd is returned open; hand it to QEMU (`pass_fds`) so the lock outlives a killed runner.
     """
     path = sys_root / "bus/pci/devices" / bdf
@@ -781,20 +765,52 @@ def lock_pci(bdf: str, sys_root: Path = Path("/sys")) -> int:
 #   absent       nobody     -- no run reached "started" for this path; nothing is known
 #   started      runner     -- published (valid JSON, passed=false) before the first unbind; a run is
 #                              or was in progress; never a result
-#   refused      runner     -- the run did not start the guest (bind/launch failed); `error` says why; no result
-#   interrupted  runner     -- SIGTERM/SIGINT/SIGHUP; QEMU stopped; log is partial; no result
+#   refused      runner     -- failed before the guest was started (bind/launch); `error` says why; no result
+#   errored      runner     -- an exception after the guest started, or QEMU could not be reaped (`error`
+#                              then names its PID and the workspace is kept); log is partial; no result
+#   interrupted  runner     -- SIGTERM/SIGINT/SIGHUP, published only after QEMU is confirmed gone; log is
+#                              partial; no result
+#   timed_out    runner     -- the guest hit --timeout and was stopped; log is partial; no result
 #   failed       runner     -- the guest ran to the end and a verdict condition was false
 #   passed       runner     -- the guest ran to the end and every condition held
 # Every publish replaces the previous report atomically, so an old passed=true cannot sit next to a
 # newer log, and an empty or half-written report cannot exist. Only passed/failed carry a verdict.
+# Signal policy: the first signal ends the run as `interrupted`; every later one is ignored until QEMU
+# is reaped (TERM, bounded wait, KILL, wait), the final state is published and the workspace removed.
 FINAL_STATES = ("passed", "failed")
-
+# Worst case for the runner to stop QEMU (TERM wait + KILL wait) plus slack to publish and clean up.
+# A parent that forwards a signal waits longer than this before it KILLs the runner.
+QEMU_TERM_WAIT_S = 5.0
+QEMU_KILL_WAIT_S = 5.0
+RUNNER_STOP_MAX_S = QEMU_TERM_WAIT_S + QEMU_KILL_WAIT_S + 10.0
 
 class Interrupted(BaseException):
-    def __init__(self, signum: int) -> None:
+    def __init__(self, signum: int, note: str = "") -> None:
         super().__init__(signum)
         self.signum = signum
+        self.note = note
 
+class QemuStillRunning(Exception):
+    """QEMU could not be confirmed gone: it may still hold the GPU and the PCI lock."""
+    def __init__(self, pid: int) -> None:
+        super().__init__(f"QEMU may still be running, PID {pid}")
+        self.pid = pid
+
+class Workspace:
+    """The private per-run directory; kept (never removed) while QEMU may still be using it."""
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.keep = False
+
+    def remove(self) -> None:
+        if not self.keep:
+            shutil.rmtree(self.path, ignore_errors=True)
+
+def root_refusal() -> Optional[str]:
+    if os.geteuid() == 0:
+        return None
+    return ("the live run must be root: sudo python3 tools/vm/run_vfio_guest.py ... "
+            "(--self-check works without root)")
 
 def publish_json(path: Path, obj: Dict[str, Any], tool: str = "run_vfio_guest") -> None:
     """Atomically replace `path` with `obj` (temp file in the same directory, fsync, os.replace).
@@ -833,37 +849,63 @@ def run_lifecycle(
     do_run: Any,
     handle_signals: bool = True,
     tool: str = "run_vfio_guest",
+    phase: Optional[Dict[str, bool]] = None,
+    workspace: Optional[Workspace] = None,
 ) -> Dict[str, Any]:
-    """started -> (passed|failed) | refused | interrupted, each published atomically.
+    """started -> passed|failed|timed_out | refused|errored | interrupted, each published atomically.
 
-    `do_run()` returns the final fields (must include `passed`). Raises only when nothing was
-    published as started (the previous report is then untouched and still its own run's).
+    `do_run()` returns the final fields (must include `passed`); it sets `phase["guest"]` once the
+    guest is started, which turns a later exception into `errored` instead of `refused`. The first
+    signal ends the run; later ones are ignored until the final state is published and the
+    workspace removed. Raises only when nothing was published as started.
     """
+    phase = phase if phase is not None else {}
     ident = {"run_id": run_id, **base}
     publish_json(report_out, {**ident, "state": "started", "passed": False}, tool)
     old: Dict[int, Any] = {}
+    got: List[int] = []
+    armed = [True]  # a signal raises only while the run is in progress; once an outcome is being published it just waits
     if handle_signals:
-        def _raise(signum: int, _frame: Any) -> None:
-            raise Interrupted(signum)
+        def _first_only(signum: int, _frame: Any) -> None:
+            if not got:
+                got.append(signum)
+                if armed[0]:
+                    raise Interrupted(signum)
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            old[sig] = signal.signal(sig, _raise)
+            old[sig] = signal.signal(sig, _first_only)
     try:
         try:
-            fields = do_run()
-        except Interrupted as exc:
-            publish_json(report_out, {**ident, "state": "interrupted", "passed": False,
-                                      "error": f"signal {exc.signum}"}, tool)
-            raise SystemExit(128 + exc.signum) from None
-        except Exception as exc:  # noqa: BLE001 -- the report must say why, then the error propagates
-            publish_json(report_out, {**ident, "state": "refused", "passed": False, "error": str(exc)}, tool)
-            raise
-        final = {**ident, **fields, "state": "passed" if fields.get("passed") else "failed"}
-        publish_json(report_out, final, tool)
+            try:
+                fields = do_run()
+                state = "passed" if fields.get("passed") else ("timed_out" if fields.get("timed_out") else "failed")
+                final = {**ident, **fields, "state": state}
+                publish_json(report_out, final, tool)
+                armed[0] = False
+            except QemuStillRunning as exc:
+                armed[0] = False
+                if workspace is not None:
+                    workspace.keep = True
+                publish_json(report_out, {**ident, "state": "errored", "passed": False, "error": str(exc)}, tool)
+                raise
+            except Interrupted as exc:
+                armed[0] = False
+                # do_run's stop path has confirmed QEMU gone (else QemuStillRunning replaced this).
+                note = f"; {exc.note}" if exc.note else ""
+                publish_json(report_out, {**ident, "state": "interrupted", "passed": False,
+                                          "error": f"signal {exc.signum}{note}"}, tool)
+                raise SystemExit(128 + exc.signum) from None
+            except Exception as exc:  # noqa: BLE001 -- the report must say why, then the error propagates
+                armed[0] = False
+                st = "errored" if phase.get("guest") else "refused"
+                publish_json(report_out, {**ident, "state": st, "passed": False, "error": str(exc)}, tool)
+                raise
+        finally:
+            if workspace is not None:
+                workspace.remove()
         return final
     finally:
         for sig, h in old.items():
             signal.signal(sig, h)
-
 
 def module_version(ko: Path) -> Optional[str]:
     """`modinfo -F version` of a staged (uncompressed) module file; None when absent/unreadable."""
@@ -875,25 +917,26 @@ def module_version(ko: Path) -> Optional[str]:
     return v[0] if r.returncode == 0 and v else None
 
 
-def stock_module_version(staged_dir: Optional[Path], work: Path, kver: str) -> str:
-    """Version of the stock nvidia.ko the guest will load, read from the module file (never a running driver)."""
-    if staged_dir is not None and (staged_dir / "nvidia.ko").is_file():
-        src_ko = staged_dir / "nvidia.ko"
-    else:
-        src_ko = None
-        for base in (Path(f"/usr/lib/modules/{kver}/updates/dkms"), ROOT / "target/stock-580-kmods"):
-            ko = resolve_host_kmod(base, "nvidia.ko")
-            if ko is not None:
-                (work / "probe").mkdir(exist_ok=True)
-                src_ko = stage_kmod(ko, work / "probe", "nvidia")
-                break
-    if src_ko is None:
-        raise ValueError("no stock nvidia.ko found to read a version from (dkms, target/stock-580-kmods)")
-    v = module_version(src_ko)
-    if not v:
-        raise ValueError(f"cannot read the stock module version from {src_ko} (modinfo missing or no version field)")
-    return v
+def stock_module_path(staged_dir: Optional[Path], work: Path, kver: str) -> Optional[Path]:
+    """The one stock nvidia.ko the guest loads: the staged (already decompressed) copy when
+    --stock-kmods-dir was given, else the first plain nvidia.ko the guest init script looks for."""
+    if staged_dir is not None:
+        ko = work / "root/kmods/stock/nvidia.ko"
+        return ko if ko.is_file() else None
+    for base in (Path(f"/usr/lib/modules/{kver}/updates/dkms"), ROOT / "target/stock-580-kmods"):
+        if (base / "nvidia.ko").is_file():
+            return base / "nvidia.ko"
+    return None
 
+def stock_module_version(staged_dir: Optional[Path], work: Path, kver: str) -> str:
+    """Version of the stock nvidia.ko the guest will load, read from that very file (never a running driver)."""
+    ko = stock_module_path(staged_dir, work, kver)
+    if ko is None:
+        raise ValueError("no stock nvidia.ko the guest can load (--stock-kmods-dir, dkms, target/stock-580-kmods)")
+    v = module_version(ko)
+    if not v:
+        raise ValueError(f"cannot read the stock module version from {ko} (modinfo missing or no version field)")
+    return v
 
 def validate_inputs(
     args: Any, outputs: Sequence[Tuple[str, Path]], sys_root: Path = Path("/sys")
@@ -1198,8 +1241,8 @@ def build_initramfs(
         # Same-directory temp file + rename: never write through a pre-placed link at VMLINUZ.
         fd_, tmp_ = tempfile.mkstemp(dir=VMLINUZ.parent, prefix=".vmlinuz.")
         try:
-            with os.fdopen(fd_, "wb") as tmp_f:
-                subprocess.run(["sudo", "-n", "cat", f"/boot/vmlinuz-{kver}"], stdout=tmp_f, check=True)
+            with os.fdopen(fd_, "wb") as tmp_f, open(f"/boot/vmlinuz-{kver}", "rb") as boot_f:
+                shutil.copyfileobj(boot_f, tmp_f)
             os.chmod(tmp_, 0o644)
             os.replace(tmp_, VMLINUZ)
         finally:
@@ -1498,10 +1541,14 @@ def build_qemu_cmd(
     acpi_ssdt: Optional[Path] = None,
     companions: Optional[Dict[str, List[str]]] = None,
     repo_rw: bool = False,
+    qemu: str = "qemu-system-x86_64",
 ) -> list[str]:
-    """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable."""
+    """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable.
+
+    QEMU is launched directly (the runner is root): it is our child, inherits the lock fds and
+    receives our signals."""
     qemu_cmd = [
-        "sudo", "-n", "qemu-system-x86_64",
+        qemu,
         "-machine", "q35,accel=kvm",
         "-cpu", cpu or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb),
         "-m", str(ram_mb),
@@ -1575,6 +1622,7 @@ def run_qemu_streaming(
     log_out.parent.mkdir(parents=True, exist_ok=True)
     chunks: List[bytes] = []
     timed_out = False
+    rc: Optional[int] = None
     deadline = time.monotonic() + timeout
     fd_ = log_fd if log_fd is not None else open_output(log_out)
     os.ftruncate(fd_, 0)  # the guest run starts now: only here does the old log go
@@ -1635,7 +1683,7 @@ def run_qemu_streaming(
                     proc.terminate()
                 except OSError:
                     pass
-                term_deadline = time.monotonic() + 5.0
+                term_deadline = time.monotonic() + QEMU_TERM_WAIT_S
                 while proc.poll() is None and time.monotonic() < term_deadline:
                     if drain_output:
                         if not _drain_available(
@@ -1655,7 +1703,7 @@ def run_qemu_streaming(
                 except OSError:
                     pass
                 try:
-                    proc.wait(timeout=5)
+                    proc.wait(timeout=QEMU_KILL_WAIT_S)
                 except subprocess.TimeoutExpired:
                     pass
             if drain_output:
@@ -1678,11 +1726,13 @@ def run_qemu_streaming(
                 elif proc.poll() is not None:
                     _drain_available(0.0)
                     break
+            rc = None if timed_out else proc.wait(timeout=5)
         finally:
             if proc.poll() is None:
                 _stop_and_drain(drain_output=False)
             proc.stdout.close()
-        rc = None if timed_out else proc.wait(timeout=5)
+            if proc.poll() is None:  # KILL did not take: report it, never claim QEMU is gone
+                raise QemuStillRunning(proc.pid)
     return b"".join(chunks).decode(errors="replace"), rc, timed_out
 
 
@@ -2011,6 +2061,9 @@ def main() -> int:
         ap.error("--stock-kmods-dir requires --driver stock")
     if args.self_check:
         return run_self_check()
+    why = root_refusal()
+    if why:
+        ap.error(why)
     bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
     args.bdf = bdfs
     if args.acpi_pr3 and len(bdfs) > 1:
@@ -2039,7 +2092,8 @@ def main() -> int:
     # shared with a concurrent run or readable by a later guest, and no path in it can be
     # redirected by a checkout writer. Only the log and report are published.
     out_dir = Path(tempfile.mkdtemp(prefix=f"nv-rs-vfio-{tag}-"))
-    atexit.register(shutil.rmtree, out_dir, ignore_errors=True)
+    workspace = Workspace(out_dir)
+    atexit.register(workspace.remove)
     initramfs_path = out_dir / "initramfs.cpio.gz"
     log_out.parent.mkdir(parents=True, exist_ok=True)
     report_out.parent.mkdir(parents=True, exist_ok=True)
@@ -2142,8 +2196,11 @@ def main() -> int:
         },
     }
 
+    phase: Dict[str, bool] = {}
+
     def do_run() -> Dict[str, Any]:
         ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
+        phase["guest"] = True
         t0 = time.monotonic()
         log_digest = hashlib.sha256()
         out, rc, timed_out = run_qemu_streaming(
@@ -2176,7 +2233,7 @@ def main() -> int:
             "log_sha256": log_digest.hexdigest(),
         }
 
-    report = run_lifecycle(report_out, run_id, base, do_run)
+    report = run_lifecycle(report_out, run_id, base, do_run, phase=phase, workspace=workspace)
     print(json.dumps(report, indent=2))
     return 0 if report["passed"] else 1
 

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from typing import Dict
 from pathlib import Path
 from unittest import mock
 
@@ -168,47 +169,16 @@ class TestVfioGuestHelpers(unittest.TestCase):
                         "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
                     )
 
-    def test_check_no_active_gpu_clients_requires_privileged_visibility_for_non_root(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            dev = root / "dev"
-            proc = root / "proc"
-            sysfs = root / "sys"
-            dev.mkdir()
-            (dev / "nvidia0").write_bytes(b"")
-            g0 = proc / "driver/nvidia/gpus/0000:01:00.0"
-            g0.mkdir(parents=True)
-            (g0 / "information").write_text("Device Minor: 0\n")
-
-            with mock.patch.object(vfio.os, "geteuid", return_value=1000):
-                # sudo -n auth failure exits 1 -> must NOT be mistaken for idle GPU!
-                sudo_denied = subprocess.CompletedProcess(
-                    ["sudo"], 1, "", "sudo: a password is required"
-                )
-                with mock.patch.object(vfio.subprocess, "run", return_value=sudo_denied) as mrun:
-                    with self.assertRaises(RuntimeError) as ctx:
-                        vfio.check_no_active_gpu_clients(
-                            "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
-                        )
-                    self.assertIn("complete GPU client visibility", str(ctx.exception))
-                    self.assertEqual(mrun.call_args.args[0][:2], ["sudo", "-n"])
-
-                # Privileged fuser finds active holder -> exit 0 -> RuntimeError.
-                sudo_busy = subprocess.CompletedProcess(["sudo"], 0, "1234", "nvidia0: 1234")
-                with mock.patch.object(vfio.subprocess, "run", return_value=sudo_busy):
-                    with self.assertRaises(RuntimeError) as ctx:
-                        vfio.check_no_active_gpu_clients(
-                            "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
-                        )
-                    self.assertIn("refusing to unbind", str(ctx.exception))
-
-                # Privileged fuser confirms zero holders -> sentinel exit 42 -> allowed.
-                sudo_idle = subprocess.CompletedProcess(["sudo"], 42, "", "")
-                with mock.patch.object(vfio.subprocess, "run", return_value=sudo_idle):
-                    vfio.check_no_active_gpu_clients(
-                        "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
-                    )
-
+    def test_fuser_runs_directly_and_live_run_requires_root(self) -> None:
+        with mock.patch.object(vfio.os, "geteuid", return_value=1000):
+            why = vfio.root_refusal()
+        self.assertIn("sudo python3 tools/vm/run_vfio_guest.py", why)
+        with mock.patch.object(vfio.os, "geteuid", return_value=0):
+            self.assertIsNone(vfio.root_refusal())
+        src = Path(vfio.__file__).read_text()
+        for gone in ('"sudo"', "sudo tee", "sudo -n"):
+            self.assertNotIn(gone, src)
+        self.assertEqual(vfio.build_qemu_cmd(["0000:01:00.0"], ram_mb=4096, hole64_gb=0, root=Path("/r"), extra_args=[], vmlinuz=Path("/k"), initramfs=Path("/i"), qemu="/x/qemu")[0], "/x/qemu")
 
 class BoundDriverTests(unittest.TestCase):
     """`ensure_vfio_bind` must cope with a host that has never loaded vfio-pci.
@@ -995,7 +965,10 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             fake.chmod(0o755)
             src = p / "k"
             src.mkdir()
-            (src / "nvidia.ko").write_bytes(b"x")
+            (src / "nvidia.ko.zst").write_bytes(b"compressed, not what the guest loads")
+            (p / "root/kmods/stock").mkdir(parents=True)
+            (p / "root/kmods/stock/nvidia.ko").write_bytes(b"x")  # the staged, decompressed copy
+            self.assertEqual(vfio.stock_module_path(src, p, "x"), p / "root/kmods/stock/nvidia.ko")
             old = os.environ["PATH"]
             os.environ["PATH"] = f"{p / 'bin'}:{old}"
             try:
@@ -1385,6 +1358,126 @@ class CodeRabbitShortWriteQuoteTests(unittest.TestCase):
         self.assertTrue(cpio)
         self.assertIn("'" + str(out / "root") + "'", cpio[0])
         self.assertIn("'" + str(out / "i r.gz") + "'", cpio[0])
+
+
+class SignalPolicyTests(unittest.TestCase):
+    """One signal policy: first signal -> interrupted, the rest ignored until QEMU is reaped,
+    the final state published and the workspace removed."""
+
+    def _run(self, td: Path, body: str, sigs, delay=1.0, stub_src="", wait=30):
+        import json
+        import time as _t
+        stub = td / "stub.py"
+        pidf = td / "pid"
+        stub.write_text("import os, signal, time\n" + stub_src +
+                        "open(%r, 'w').write(str(os.getpid()))\nprint(1, flush=True)\ntime.sleep(60)\n" % str(pidf))
+        ws = td / "ws"
+        ws.mkdir()
+        code = ("import sys, time; sys.path.insert(0, %r); import run_vfio_guest as v; from pathlib import Path\n"
+                "ws = v.Workspace(Path(%r)); ph = {}\n"
+                "def do_run():\n    ph['guest'] = True\n    return %s\n"
+                "v.run_lifecycle(Path(%r), 'idS', {}, do_run, phase=ph, workspace=ws)\n"
+                ) % (str(ROOT / "tools/vm"), str(ws), body % (str(stub), str(td / "l.log")), str(td / "r.json"))
+        proc = subprocess.Popen([sys.executable, "-c", code])
+        for _ in range(100):
+            if pidf.exists() and pidf.read_text():
+                break
+            _t.sleep(0.1)
+        child = int(pidf.read_text())
+        for sg in sigs:
+            proc.send_signal(sg)
+            _t.sleep(delay)
+        proc.wait(timeout=wait)
+        return json.loads((td / "r.json").read_text()), child, ws, proc.returncode
+
+    @staticmethod
+    def _alive(pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def test_second_signal_is_ignored_and_a_term_ignoring_child_is_killed_before_interrupted(self) -> None:
+        import signal as sg
+        with tempfile.TemporaryDirectory() as td:
+            rep, child, ws, rc = self._run(
+                Path(td), "v.run_qemu_streaming([sys.executable, %r], Path(%r), 60)",
+                [sg.SIGINT, sg.SIGINT], stub_src="signal.signal(signal.SIGTERM, signal.SIG_IGN)\n")
+            self.assertEqual((rep["state"], rc), ("interrupted", 130))
+            self.assertFalse(self._alive(child))
+            self.assertFalse(ws.exists())
+
+    def test_qemu_that_cannot_be_reaped_is_errored_with_its_pid_and_keeps_the_workspace(self) -> None:
+        import signal as sg
+        # direct: the lifecycle maps QemuStillRunning to errored, keeps the workspace, raises
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            ws = vfio.Workspace(p / "ws")
+            (p / "ws").mkdir()
+
+            def boom():
+                raise vfio.QemuStillRunning(4242)
+            with self.assertRaises(vfio.QemuStillRunning):
+                vfio.run_lifecycle(p / "r.json", "i", {}, boom, handle_signals=False, workspace=ws)
+            import json
+            rep = json.loads((p / "r.json").read_text())
+            self.assertEqual(rep["state"], "errored")
+            self.assertIn("PID 4242", rep["error"])
+            self.assertTrue((p / "ws").exists())
+
+    def test_streaming_raises_when_qemu_survives_kill(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.2), mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.2), \
+                    mock.patch.object(vfio.subprocess.Popen, "kill", lambda self: None), \
+                    mock.patch.object(vfio.subprocess.Popen, "terminate", lambda self: None):
+                with self.assertRaises(vfio.QemuStillRunning) as ctx:
+                    vfio.run_qemu_streaming([sys.executable, "-c", "import time; time.sleep(3)"], p / "l.log", 0.3)
+            os.kill(ctx.exception.pid, 9)
+
+    def test_states_errored_after_guest_start_refused_before_and_timed_out(self) -> None:
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+
+            def state(fn, ph):
+                try:
+                    vfio.run_lifecycle(p / "r.json", "i", {}, fn, handle_signals=False, phase=ph)
+                except RuntimeError:
+                    pass
+                return json.loads((p / "r.json").read_text())["state"]
+
+            def before():
+                raise RuntimeError("bind")
+
+            def after():
+                ph["guest"] = True
+                raise RuntimeError("enospc")
+            ph: Dict[str, bool] = {}
+            self.assertEqual(state(before, {}), "refused")
+            self.assertEqual(state(after, ph), "errored")
+            self.assertEqual(state(lambda: {"passed": False, "timed_out": True}, {}), "timed_out")
+            self.assertNotIn("timed_out", vfio.FINAL_STATES)
+
+    def test_signal_between_do_run_and_the_final_publish_is_interrupted(self) -> None:
+        import json
+        import signal as sg
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            real = vfio.publish_json
+
+            def pub(path, obj, tool="x"):
+                if obj.get("state") == "passed":
+                    os.kill(os.getpid(), sg.SIGTERM)
+                real(path, obj, tool)
+            old = sg.getsignal(sg.SIGTERM)
+            with mock.patch.object(vfio, "publish_json", pub):
+                with self.assertRaises(SystemExit) as ctx:
+                    vfio.run_lifecycle(p / "r.json", "i", {}, lambda: {"passed": True})
+            self.assertEqual(ctx.exception.code, 128 + sg.SIGTERM)
+            self.assertEqual(json.loads((p / "r.json").read_text())["state"], "interrupted")
+            self.assertEqual(sg.getsignal(sg.SIGTERM), old)
 
 
 if __name__ == "__main__":
