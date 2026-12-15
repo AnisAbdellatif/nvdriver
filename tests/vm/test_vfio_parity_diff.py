@@ -694,7 +694,8 @@ class VfioParityDiffTests(unittest.TestCase):
                         while not (arm / "up").exists() and time.monotonic() < deadline:
                             time.sleep(0.02)
                         raise ValueError("boom")
-            with mock.patch.object(vdiff, "RUN_VFIO", stub), self.assertRaises(vdiff._rvg().QemuStillRunning) as cm:
+            with mock.patch.object(vdiff, "RUN_VFIO", stub), \
+                    self.assertRaises(vdiff._rvg().QemuStillRunning) as cm:
                 vdiff.run_vfio_arm("rust", ["0000:01:00.0"], "w", timeout=5, rombar_off=False, romfile=None,
                                    stock_kmods_dir=None, acpi_pr3=False, with_companions=False, modparams="",
                                    arm_dir=arm, flag=Boom())
@@ -906,16 +907,20 @@ class VfioParityDiffTests(unittest.TestCase):
             self.assertIn("stock_module_version", self._cli(self._co(s2, r2, "--out-dir", str(p / "o"))))
 
     def test_every_recorded_input_must_match_between_the_arms(self) -> None:
-        base = {"cmd": "w", "modparams": "", "romfile_sha256": "a" * 64, "kernel_sha256": "b" * 64,
+        base = {"cmd": "w", "modparams": "", "romfile": True, "romfile_sha256": "a" * 64, "kernel_sha256": "b" * 64, "userspace": "f" * 64,
                 "tree": {**_TREE, "diff_sha256": "c" * 64}, "cpu_effective": "host", "hole64_gb": 64, "pcie_switch": False}
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             s, _ = self._arm(p, "s", "stock", config=base)
+            same, _ = self._arm(p, "same", "rust", config=base)
+            self.assertEqual(self._cli(self._co(s, same, "--out-dir", str(p / "o0"))), "")  # the baseline itself is valid
             for i, (key, other) in enumerate((("romfile_sha256", "d" * 64), ("kernel_sha256", "d" * 64),
-                                              ("tree", {**_TREE, "diff_sha256": "e" * 64}), ("userspace", "f" * 64), ("cpu_effective", "max"),
+                                              ("tree", {**_TREE, "diff_sha256": "e" * 64}), ("userspace", "e" * 64), ("cpu_effective", "max"),
                                               ("hole64_gb", 128), ("pcie_switch", True))):
                 r, _ = self._arm(p, f"r{i}", "rust", config={**base, key: other})
-                self.assertIn("same experiment", self._cli(self._co(s, r, "--out-dir", str(p / "o"))), key)
+                err = self._cli(self._co(s, r, "--out-dir", str(p / "o")))
+                self.assertIn("same experiment", err, key)
+                self.assertIn(f"'config.{key}'", err, key)  # the difference named, not some other problem with the baseline
     def test_comparison_with_no_recognised_workload_evidence_fails(self) -> None:
         base = (f"{vdiff.SMI_XML_START}\n<nvidia_smi_log><driver_version>580.178.04</driver_version><gpu id=\"g0\"><x>1</x></gpu></nvidia_smi_log>\n{vdiff.SMI_XML_END}\nNV_PARITY_SMI_RC=0\n"
                 f"{vdiff.HWMON_START}\nnvdriver:temp1_input=1\n{vdiff.HWMON_END}\nNV_PARITY_HWMON_TIMEOUTS=0\n")
@@ -1667,7 +1672,10 @@ class LastRoundTests(unittest.TestCase):
     def test_a_smoke_pass_marker_must_stand_alone(self) -> None:
         self.assertEqual(vdiff.parse_workload_summary("GA10X_CUDA_SMOKE_PASS=0\n")["checks"], {})
         self.assertEqual(vdiff.parse_workload_summary("GA10X_CUDA_SMOKE_PASS\n")["counts"]["pass"], 1)
-        self.assertEqual(vdiff.parse_workload_summary("GA10X_CUDA_SMOKE_PASS ok\n")["counts"]["pass"], 1)
+        for line in ("GA10X_CUDA_SMOKE_PASS ok", "GA10X_CUDA_SMOKE_PASS pending"):  # a suffix is not the bare marker
+            self.assertEqual(vdiff.parse_workload_summary(line + "\n")["checks"], {}, line)
+        for text in ("GA10X_CUDA_SMOKE_PASS   \r\n", "  GA10X_CUDA_SMOKE_PASS\t\n", "GA10X_CUDA_SMOKE_PASS"):  # serial log CR/blanks
+            self.assertEqual(vdiff.parse_workload_summary(text)["counts"]["pass"], 1, repr(text))
 
     def test_a_malformed_fail_line_is_a_failure_not_nothing(self) -> None:
         for line in ("FAIL mem/copy bad", "FAIL: copy", "FAIL"):
@@ -1769,6 +1777,7 @@ class LastRoundTests(unittest.TestCase):
                 "os.makedirs(d, exist_ok=True)\n"
                 "open(d + '/report.json', 'w').write(json.dumps({'state': 'errored', 'phase': 'hardware', 'passed': False,\n"
                 "    'live_children': [{'role': 'qemu', 'pid': 4242, 'holds_lock': True}]}))\n"
+                "open(d + '/pid', 'w').write(str(os.getpid()))\n"
                 "open(d + '/up', 'w').write('1')\n")
             arm = Path(td) / "arm"
 
@@ -1782,13 +1791,25 @@ class LastRoundTests(unittest.TestCase):
                         end = time.monotonic() + 10
                         while not (arm / "up").exists() and time.monotonic() < end:
                             time.sleep(0.02)
-                        time.sleep(0.5)  # the runner has exited by now
+                        pid = int((arm / "pid").read_text())
+                        while time.monotonic() < end:  # exited: gone, or a zombie waiting for the parent's wait()
+                            try:
+                                state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+                            except OSError:
+                                break
+                            if state in "ZX":
+                                break
+                            time.sleep(0.02)
+                        else:
+                            raise AssertionError("the runner stub did not exit")
                         raise ValueError("boom")
-            with mock.patch.object(vdiff, "RUN_VFIO", stub), self.assertRaises(vdiff._rvg().QemuStillRunning) as cm:
+            with mock.patch.object(vdiff, "RUN_VFIO", stub), mock.patch.object(vdiff, "_stop_runner", return_value=("", "")) as stop, \
+                    self.assertRaises(vdiff._rvg().QemuStillRunning) as cm:
                 vdiff.run_vfio_arm("rust", ["0000:01:00.0"], "w", timeout=5, rombar_off=False, romfile=None,
                                    stock_kmods_dir=None, acpi_pr3=False, with_companions=False, modparams="",
                                    arm_dir=arm, flag=Boom())
             self.assertEqual([k["pid"] for k in cm.exception.children], [4242])
+            stop.assert_not_called()  # the runner had exited: the already-exited branch ran, nothing was signalled
 
 
 if __name__ == "__main__":
