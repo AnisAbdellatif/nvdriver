@@ -7496,7 +7496,7 @@ mod tests {
     /// `pm_runtime_resume_and_get`) is a platform device, not the PCI runtime suspend.
     #[test]
     fn a_booted_gpu_holds_runtime_pm_while_runtime_suspend_forgets_heap_zero() {
-        const CALLS: [&str; 11] = [
+        const CALLS: [&str; 12] = [
             "pm_runtime_allow(",
             "pm_runtime_put(",
             "pm_runtime_put_sync(",
@@ -7508,8 +7508,9 @@ mod tests {
             "pm_runtime_mark_last_busy(",
             "pm_runtime_put_noidle(",
             "nv_rs_pci_power_put(",
+            "pm_request_autosuspend(",
         ];
-        const ALLOWED: [(&str, &str, usize); 17] = [
+        const ALLOWED: [(&str, &str, usize); 20] = [
             (
                 "kernel-open/nvidia/hwmon_adapter.c",
                 "pm_runtime_mark_last_busy(",
@@ -7524,7 +7525,7 @@ mod tests {
             (
                 "kernel-open/nvidia/pci_driver.c",
                 "pm_runtime_mark_last_busy(",
-                4,
+                5,
             ),
             (
                 "kernel-open/nvidia/pci_driver.c",
@@ -7565,6 +7566,22 @@ mod tests {
                 "kernel-open/nvidia/platform_driver.c",
                 "pm_runtime_put_sync(",
                 2,
+            ),
+            // The worker and the diagnostic open drop their power reference without an idle request.
+            (
+                "kernel-open/nvidia/gpu_owner.c",
+                "pm_request_autosuspend(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/gpu_owner.c",
+                "pm_runtime_mark_last_busy(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_request_autosuspend(",
+                1,
             ),
             // Six exits of the owner's start path, each after its own get.
             ("kernel-open/nvidia/gpu_owner.c", "nv_rs_pci_power_put(", 6),
@@ -7637,6 +7654,20 @@ mod tests {
         assert!(power.contains("pm_runtime_put_noidle(dev);"));
         let put = glue_fn(adapter, "void nv_rs_pci_power_put(");
         assert!(put.contains("pm_runtime_put_noidle(&p->pdev->dev);"));
+        let aer = include_str!("../../../../kernel-open/nvidia/pci_driver.c")
+            .split_once("static void nv_rs_aer_resume(")
+            .unwrap()
+            .1;
+        assert_glue_order(
+            aer,
+            [
+                "nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000)",
+                "nv_rs_gpu_owner_set_aer_recovering(owner, false);",
+                "pm_request_autosuspend(&pdev->dev);",
+                "PCIe AER resume complete",
+            ],
+            2,
+        );
         // The worker boots inside its power reference, and that boot parks before it returns.
         let worker = include_str!("../../kernel/adapter_start.rs")
             .split_once("lease.with_open_power(|| {")

@@ -5,10 +5,12 @@ disassembly (objdump; the REA bridge did not start in this session), `[S]` the 5
 (compiled into the stock module), `[N]` open-gpu-kernel-modules 580.95.05, used only to name things. Nothing here was
 observed on hardware. `nvp` is the RM private state; offsets are into it.
 
-## Scope: only a GPU that was never opened suspends
+## Scope: a GPU suspends only while no runtime worker runs
 The first open starts the runtime worker (`runtime_engines=1`, the default), which parks inside `GpuLease::with_open_power`
 (`adapter_start.rs`, `gpu.rs`) and so holds a runtime-PM usage reference and a lease until the worker stops: remove, shutdown,
-a PCI error (AER), or a boot that fails. A system suspend stops the worker, but resume starts it again. Until then the GPU stays in D0, with or without clients.
+a PCI error (AER), or a boot that fails. Until then the GPU stays in D0, with or without clients. A system suspend
+stops the worker, but a successful resume starts it again; after a failed one the GPU stays in D3hot until the next
+open retries.
 After one of those the session is gone, so an idle GPU may suspend again until the next open boots it. Stock 580 drops its reference on the last close
 and powers the GPU down again. Everything below, and every test of it, concerns a GPU before its first open, unless it
 says otherwise. Suspending after use needs: the reference dropped while the worker is parked, GSP-RM unloaded and

@@ -16,6 +16,7 @@
 #include <linux/preempt.h>
 #include <linux/spinlock.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
@@ -1601,6 +1602,9 @@ static int open_gpu(struct inode *inode, struct file *file)
         return -EBUSY;
     error = open_gpu_locked(owner);
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+    /* The power reference of this open ended without an idle request (nv_rs_pci_power_put). */
+    pm_runtime_mark_last_busy(device->parent);
+    pm_request_autosuspend(device->parent);
     return error;
 }
 
