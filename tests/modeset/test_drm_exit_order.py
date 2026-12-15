@@ -128,8 +128,7 @@ class DrmTeardownRetention(unittest.TestCase):
         self.assertIn("leaking drm device", body)
 
     def test_kms_ops_handoff_is_size_checked(self):
-        self.assertRegex(self.src, r"nv_rs_kms_get_ops\(&nv_kms, sizeof\(nv_kms\)\);\s*if \(ret\)\s*return ret;"
-                                   r"[^;]*if \(!nv_kms\.validate_commit\)\s*return -EINVAL;")
+        self.assertRegex(self.src, r"nv_rs_kms_get_ops_v2\(&nv_kms, NV_RS_KMS_ABI_VERSION,\s*sizeof\(nv_kms\),\s*sizeof\(struct nv_rs_kms_head_commit\)\);\s*if \(ret\)\s*return ret;")
 
 
 QUIESCE_HARNESS = r"""
@@ -363,7 +362,7 @@ struct list_head { struct list_head *next, *prev; };
 struct nv_rs_kms_memory { u32 page_count; u8 is_vidmem; u64 vram_token, bar1_phys, bar1_cookie;
                           u32 rm_mem_handle, rm_ctxdma_handle; u64 sysmem_pin_token; struct page **pages;
                           void *kmap_addr; };
-struct nv_rs_kms_mem_entry { struct nv_rs_kms_memory mem; };
+struct nv_rs_kms_mem_entry { struct nv_rs_kms_memory mem; u32 fb_slot, unconfirmed_ctxdma_handle; };
 struct nv_rs_kms_semsurf_waiter { struct list_head link; };
 struct nv_rs_kms_semsurf { int lock; struct list_head waiters; u32 rm_client, rm_max_mem_handle, rm_sem_mem_handle,
                            rm_semsurf_handle; u64 *values; };
@@ -383,7 +382,7 @@ struct nv_rs_kms_head_state { int vblank_work_lock, vblank_work; atomic_t hw_vbl
 static int queued, nv_rs_kms_wq_obj, *nv_rs_kms_wq = &nv_rs_kms_wq_obj;
 #define queue_delayed_work(wq, w, d) ((void)(wq), (void)(w), (void)(d), queued++)
 #define kms_vblank_delay_jiffies(hs) ((void)(hs), 1)
-struct nv_rs_kms_device { u32 gpu_id, h_client, num_heads; bool gpu_removed; struct nv_rs_kms_head_state heads[1]; };
+struct nv_rs_kms_device { u32 gpu_id, h_client, num_heads; bool gpu_removed; int fb_slot_ida; struct nv_rs_kms_head_state heads[1]; };
 static int locked, nv_rs_kms_lock;
 #define mutex_lock(m) ((void)(m), locked++)
 #define mutex_unlock(m) ((void)(m), locked--)
@@ -399,6 +398,9 @@ static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *e) { (void)e;
 static void nv_rs_modeset_bar1_unmap(u32 g, u64 c) { (void)g; (void)c; unmaps++; }
 static void nv_rs_modeset_vram_free(u32 g, u64 t) { (void)g; (void)t; vram_frees++; }
 static void kms_rm_free(u32 c, u32 p, u32 h) { (void)c; (void)p; (void)h; rm_frees++; }
+static bool kms_rm_free_confirmed(u32 c, u32 p, u32 h) { kms_rm_free(c, p, h); return true; }
+static int slots_freed;
+#define ida_free(i, n) ((void)(i), (void)(n), slots_freed++)
 static int kms_validate_mode_locked(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c,
                                     const struct nv_rs_kms_mode_timings *m, u32 f) {
     (void)d; (void)a; (void)b; (void)c; (void)m; (void)f; assert(locked == 1); validated++; return validate_rc;
@@ -406,12 +408,14 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *d, u32 a, u32 b, u3
 %s
 static struct nv_rs_kms_mem_entry *vid_entry(void) {
     struct nv_rs_kms_mem_entry *e = calloc(1, sizeof(*e));
+    e->fb_slot = 1;
     e->mem = (struct nv_rs_kms_memory){ .is_vidmem = 1, .vram_token = 5, .bar1_cookie = 6, .bar1_phys = 7,
                                         .rm_mem_handle = 8, .rm_ctxdma_handle = 9, .kmap_addr = e };
     return e;
 }
 static struct nv_rs_kms_mem_entry *sys_entry(void) {
     struct nv_rs_kms_mem_entry *e = calloc(1, sizeof(*e));
+    e->fb_slot = 1;
     e->mem = (struct nv_rs_kms_memory){ .page_count = 1, .pages = calloc(1, sizeof(struct page *)),
                                         .sysmem_pin_token = 3, .rm_mem_handle = 8, .rm_ctxdma_handle = 9 };
     e->mem.pages[0] = (struct page *)e;
@@ -430,7 +434,7 @@ int main(void) {
     kms_free_memory_entry(&dev, vid_entry());
     kms_free_memory_entry(&dev, sys_entry());
     kms_semsurf_destroy(&dev, semsurf());
-    assert(rm_frees == 0 && vram_frees == 0 && unmaps == 0);
+    assert(rm_frees == 0 && vram_frees == 0 && unmaps == 0 && slots_freed == 0);
     assert(zaps == 1 && iounmaps == 1 && puts == 1 && pin_releases == 1 && syncs == 2);
     assert(kms_validate_mode(&dev, 1, 0, 0, &mode, 0) == -ENODEV && validated == 0 && locked == 0);
     assert(kms_enable_vblank(&dev, 0) == -ENODEV && queued == 0 && dev.heads[0].vblank_enabled.v == 0);
@@ -439,7 +443,7 @@ int main(void) {
     kms_free_memory_entry(&dev, vid_entry());
     kms_free_memory_entry(&dev, sys_entry());
     kms_semsurf_destroy(&dev, semsurf());
-    assert(rm_frees == 2 + 2 + 3 && vram_frees == 1 && unmaps == 1);
+    assert(rm_frees == 2 + 2 + 3 && vram_frees == 1 && unmaps == 1 && slots_freed == 2);
     assert(kms_validate_mode(&dev, 1, 0, 0, &mode, 0) == 0 && validated == 1 && locked == 0);
     assert(kms_enable_vblank(&dev, 0) == 0 && queued == 1 && dev.heads[0].vblank_enabled.v == 1);
     /* A dark head keeps the configuration last accepted on it, and only that one; logged once. */
@@ -535,7 +539,7 @@ class GpuRemovalLeak(unittest.TestCase):
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                            input=REMOVED_IOCTL_HARNESS.replace("%s", body), text=True, check=True)
             subprocess.run([str(exe)], check=True)
-        ops = "\n".join(fn(sig) for sig in ("static void kms_free_memory_entry(", "static void kms_semsurf_destroy(",
+        ops = "\n".join(fn(sig) for sig in ("static void kms_release_entry_rm_handles(", "static void kms_free_memory_entry(", "static void kms_semsurf_destroy(",
                                              "static int kms_validate_commit_locked(",
                                              "static int kms_validate_commit(struct",
                                              "static int kms_validate_mode(struct", "static int kms_enable_vblank("))
@@ -548,6 +552,7 @@ class GpuRemovalLeak(unittest.TestCase):
         # The remaining RM-reaching ops refuse a removed session before any RM call.
         for sig, guard in (("static struct nv_rs_kms_memory *kms_alloc_memory(", "READ_ONCE(dev->gpu_removed)"),
                            ("static struct nv_rs_kms_memory *kms_import_memory_fd(", "READ_ONCE(dev->gpu_removed)"),
+                           ("static int kms_prepare_scanout(", "READ_ONCE(dev->gpu_removed)"),
                            ("static int kms_export_memory_fd(", "READ_ONCE(dev->gpu_removed)"),
                            ("static int kms_export_dmabuf_sgt_fd(", "READ_ONCE(dev->gpu_removed)"),
                            ("static struct nv_rs_kms_semsurf *kms_semsurf_import(", "!READ_ONCE(dev->gpu_removed)")):
@@ -781,7 +786,7 @@ class KmsCommitScanoutContract(unittest.TestCase):
 
     def test_cursor_only_update_waits_for_core_idle_before_caching(self):
         c = self.commit
-        fast = c[c.index("} else if (cursor_changed) {"):c.index("hw_hdmi_pkt_tries < 3U")]
+        fast = c[c.index("\t\tif (cursor_changed) {"):c.index("hw_hdmi_pkt_tries < 3U")]
         wait = fast.index("nvdisp_pb_wait_idle(core_ctrl")
         self.assertIn("kms_wait_core_idle_gsp(dev)", fast)
         self.assertIn("return -EBUSY", fast)
@@ -887,7 +892,7 @@ class KmsIdleQueryAndAbi(unittest.TestCase):
         self.assertRegex(self.hdr, r"int \(\*quiesce_scanout\)\(struct nv_rs_kms_device \*dev\);\n[^;]*"
                                    r"int \(\*validate_commit\)\(struct nv_rs_kms_device \*dev,\s*"
                                    r"const struct nv_rs_kms_head_commit \*commit\);\n\};")
-        self.assertIn("int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops, size_t ops_size);", self.hdr)
+        self.assertIn("int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,", self.hdr)
         self.assertRegex(self.src, r"ops_size != sizeof\(\*out_ops\)")
 
     def test_hdmi_packet_failure_is_logged_on_both_send_sites(self):
@@ -896,7 +901,7 @@ class KmsIdleQueryAndAbi(unittest.TestCase):
 class KmsCommitCacheContract(unittest.TestCase):
     def test_unconfirmed_cursor_core_update_invalidates_the_cache(self):
         c = func(MODESET.read_text(), "kms_hw_commit_head")
-        fast = c[c.index("} else if (cursor_changed)"):]
+        fast = c[c.index("\t\tif (cursor_changed) {"):]
         fail = fast[fast.index("kms_wait_core_idle_gsp(dev)"):fast.index("hs->hw_cursor_handle_id = cur_handle_id")]
         self.assertIn("hs->hw_cursor_handle_id = ~0ULL", fail)
         self.assertIn("hs->hw_cursor_w = ~0U", fail)
@@ -1203,6 +1208,7 @@ static int move_cursor(void *k, u32 head, s32 x, s32 y)
     return move_rc;
 }
 static int quiesce_scanout(void *k) { (void)k; quiesces++; return quiesce_rc; }
+#define nv_rs_fill_commit_audio_eld(conn, commit) ((void)(conn), (void)(commit))
 static struct { int (*commit_head)(void *, const struct nv_rs_kms_head_commit *); int (*quiesce_scanout)(void *);
                 int (*validate_commit)(void *, const struct nv_rs_kms_head_commit *);
                 int (*move_cursor)(void *, u32, s32, s32); }
