@@ -317,12 +317,26 @@ def _rvg() -> Any:
     return rvg
 
 
+def verdict_problem(report: Any) -> str | None:
+    """Why `report` carries no usable verdict, or None. `state` must be a final state, `passed` a real bool,
+    and the two must agree (passed <=> state "passed"); any other shape is refused, never read as truthy."""
+    if not isinstance(report, dict):
+        return "the report is not a JSON object"
+    state, passed = report.get("state"), report.get("passed")
+    if not isinstance(state, str) or state not in _rvg().FINAL_STATES:
+        return f"report state is {state!r}, not a final verdict (passed/failed): {report.get('error') or 'run not finished'}"
+    if type(passed) is not bool:
+        return f"report `passed` is {passed!r}, not a boolean"
+    if passed != (state == "passed"):
+        return f"report `passed` ({passed}) disagrees with its state {state!r}"
+    return None
+
+
 def check_report_binding(report: Any, log_bytes: bytes, driver: str, allow_stock_version: bool = False) -> None:
     """Refuse a report that is not this arm's: wrong/missing driver, or a log it was not derived from."""
     import hashlib
-    if isinstance(report, dict) and report.get("state") not in _rvg().FINAL_STATES:
-        raise ValueError(f"report state is {report.get('state')!r}, not a final verdict (passed/failed): "
-                         f"{report.get('error') or 'run not finished'}")
+    if isinstance(report, dict) and (why := verdict_problem(report)):
+        raise ValueError(why)
     if not isinstance(report, dict) or report.get("driver") != driver:
         raise ValueError(f"report does not declare driver={driver!r} (got {report.get('driver') if isinstance(report, dict) else None!r})")
     if driver == "stock" and not (isinstance(report.get("stock_module_version"), str) and report["stock_module_version"]):
@@ -492,9 +506,12 @@ def compare_artifacts(
     missing_hw = sorted(set(stock_metrics["hwmon_channels"]) - set(rust_metrics["hwmon_channels"]))
     hwmon_strict = [{"field": "hwmon.missing_in_rust", "channels": missing_hw}] if missing_hw else []  # a gap, not telemetry
 
+    verdict_strict = [{"field": f"report.{arm}", "problem": why} for arm, rep in (("stock", stock_report), ("rust", rust_report))
+                      if (why := verdict_problem(rep))]
     passed = (
-        bool(stock_report.get("passed"))
-        and bool(rust_report.get("passed"))
+        stock_report.get("passed") is True
+        and rust_report.get("passed") is True
+        and not verdict_strict
         and len(smi_strict) == 0
         and len(suite_strict) == 0
         and len(check_regressions) == 0
@@ -507,12 +524,12 @@ def compare_artifacts(
     return {
         "passed": passed,
         "stock": {
-            "passed": bool(stock_report.get("passed")),
+            "passed": stock_report.get("passed") is True,
             "clean_unload": stock_report.get("clean_unload"),
             "metrics": stock_metrics,
         },
         "rust": {
-            "passed": bool(rust_report.get("passed")),
+            "passed": rust_report.get("passed") is True,
             "clean_unload": rust_report.get("clean_unload"),
             "metrics": rust_metrics,
         },
@@ -533,7 +550,7 @@ def compare_artifacts(
                 else None
             ),
         },
-        "strict_diffs": smi_strict + suite_strict + evidence_strict + config_strict + hwmon_strict,
+        "strict_diffs": smi_strict + suite_strict + evidence_strict + config_strict + hwmon_strict + verdict_strict,
         "check_regressions": check_regressions,
         "not_exercised": not_exercised,
         "volatile_check_details": volatile_details,
@@ -600,7 +617,7 @@ def runner_outcome(report: Any, returncode: int | None, signum: int | None) -> s
     if isinstance(children, list) and children:
         return "live"
     if state in _rvg().FINAL_STATES:
-        return "final"
+        return "final" if verdict_problem(report) is None else "error"  # a verdict that contradicts itself is no verdict
     if state == "interrupted":
         return "interrupted"
     if state == "started" and phase == "hardware":
@@ -618,6 +635,8 @@ def _runner_error(outcome: str, driver: str, proc: subprocess.Popen[str], runner
         "" if isinstance(runner, dict) else " (no report for this run)")
     if isinstance(runner, dict) and runner.get("error"):
         text += f": {runner['error']}"
+    elif isinstance(runner, dict) and runner.get("state") in rvg.FINAL_STATES and (why := verdict_problem(runner)):
+        text += f": {why}"
     tail = (err_text or "").strip()
     text += f"\nrunner stderr: {tail}" if tail else ""
     if outcome == "live":

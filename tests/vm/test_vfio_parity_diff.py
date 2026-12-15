@@ -105,9 +105,9 @@ class VfioParityDiffTests(unittest.TestCase):
             vdiff.HWMON_END,
         ])
         res = _compare(
-            {"passed": True, "elapsed_ms": 4200.0, "clean_unload": True},
+            {"state": "passed", "passed": True, "elapsed_ms": 4200.0, "clean_unload": True},
             stock_log,
-            {"passed": True, "elapsed_ms": 4050.0, "clean_unload": True},
+            {"state": "passed", "passed": True, "elapsed_ms": 4050.0, "clean_unload": True},
             rust_log,
         )
         self.assertTrue(res["passed"])
@@ -134,9 +134,9 @@ class VfioParityDiffTests(unittest.TestCase):
             vdiff.SMI_XML_END,
         ])
         res = _compare(
-            {"passed": True, "elapsed_ms": 1000.0, "clean_unload": True},
+            {"state": "passed", "passed": True, "elapsed_ms": 1000.0, "clean_unload": True},
             stock_log,
-            {"passed": True, "elapsed_ms": 1000.0, "clean_unload": True},
+            {"state": "passed", "passed": True, "elapsed_ms": 1000.0, "clean_unload": True},
             rust_log,
         )
         self.assertFalse(res["passed"])
@@ -159,7 +159,7 @@ class VfioParityDiffTests(unittest.TestCase):
             + "nvdriver@0000:00:05.0:power1_average=14000000\n"
             + f"{vdiff.HWMON_END}\n"
         )
-        ok = {"passed": True, "elapsed_ms": 100.0}
+        ok = {"state": "passed", "passed": True, "elapsed_ms": 100.0}
         res = _compare(ok, s_log, ok, r_log)
         self.assertTrue(res["passed"])
         self.assertEqual(
@@ -170,7 +170,7 @@ class VfioParityDiffTests(unittest.TestCase):
     def test_other_hwmon_devices_do_not_change_channel_naming(self) -> None:
         def log(gpu: str, extra: str) -> str:
             return ("PASS smoke ok\n" + _smi_block("1530 MHz") + f"{vdiff.HWMON_START}\n{gpu}\n{extra}\n{vdiff.HWMON_END}\n")
-        ok = {"passed": True, "elapsed_ms": 100.0}
+        ok = {"state": "passed", "passed": True, "elapsed_ms": 100.0}
         s_log = log("nvidia@0000:00:04.0:power1_average=12500000", "coretemp@0000:00:18.3:temp1_input=40000")
         r_log = log("nvdriver:power1_average=11200000", "k10temp:temp1_input=41000")  # untagged GPU + a CPU device
         res = _compare(ok, s_log, ok, r_log)
@@ -192,7 +192,7 @@ class VfioParityDiffTests(unittest.TestCase):
             + "nvdriver@0000:00:04.0:power1_average=11200000\n"
             + f"{vdiff.HWMON_END}\n"
         )
-        ok = {"passed": True, "elapsed_ms": 100.0}
+        ok = {"state": "passed", "passed": True, "elapsed_ms": 100.0}
         res = _compare(ok, s_log, ok, r_log)
         self.assertEqual(
             res["hwmon_diff"]["value_diffs"],
@@ -210,7 +210,7 @@ class VfioParityDiffTests(unittest.TestCase):
         )
 
     def test_missing_smi_output_fails(self) -> None:
-        ok = {"passed": True, "elapsed_ms": 100.0}
+        ok = {"state": "passed", "passed": True, "elapsed_ms": 100.0}
         for log in ("PASS smoke ok\n", "<nvidia_smi_log><attached_gpus>0</attached_gpus></nvidia_smi_log>",
                     "<nvidia_smi_log><broken></nvidia_smi_log>"):
             with self.subTest(log=log):
@@ -311,30 +311,30 @@ class VfioParityDiffTests(unittest.TestCase):
         tele = _smi_block("1530 MHz")
         one = "PASS a\n" + tele
         three = "PASS a\nPASS b\nPASS c\n" + tele
-        res = _compare({"passed": True}, one, {"passed": True}, three)
+        res = _compare({"state": "passed", "passed": True}, one, {"state": "passed", "passed": True}, three)
         self.assertFalse(res["passed"])
         self.assertEqual(sorted(c["check"] for c in res["check_regressions"]), ["b", "c"])
-        res = _compare({"passed": True}, "SKIP a x\nPASS b\n" + tele, {"passed": True}, "PASS a\nPASS b\n" + tele)
+        res = _compare({"state": "passed", "passed": True}, "SKIP a x\nPASS b\n" + tele, {"state": "passed", "passed": True}, "PASS a\nPASS b\n" + tele)
         self.assertFalse(res["passed"])
         self.assertEqual([c["check"] for c in res["check_regressions"]], ["a"])
-        res = _compare({"passed": True}, "SKIP a x\nPASS b\n" + tele, {"passed": True}, "SKIP a x\nPASS b\n" + tele)
+        res = _compare({"state": "passed", "passed": True}, "SKIP a x\nPASS b\n" + tele, {"state": "passed", "passed": True}, "SKIP a x\nPASS b\n" + tele)
         self.assertTrue(res["passed"])
         self.assertEqual(res["not_exercised"], ["a"])
-        self.assertEqual(_compare({"passed": True}, "PASS a\n" + tele, {"passed": True}, "PASS a\n" + tele)["not_exercised"], [])
+        self.assertEqual(_compare({"state": "passed", "passed": True}, "PASS a\n" + tele, {"state": "passed", "passed": True}, "PASS a\n" + tele)["not_exercised"], [])
 
     def test_unknown_tree_and_unhashed_host_inputs_are_refused(self) -> None:
         tele = "PASS a\n" + _smi_block("1 MHz")
         for cfg, why in (({**_CFG, "tree": "unknown"}, "unknown"), (_CFG, None),
                          ({**_CFG, "home_mount": "/h", "home_mount_stat": {"size": 1, "mtime_ns": 2}}, "not hashed"),
                          ({**_CFG, "extra_blk": ["/d:/m"], "extra_blk_stat": [{"size": 1, "mtime_ns": 2}]}, "not hashed")):
-            res = _compare({"passed": True, "config": cfg}, tele, {"passed": True, "config": cfg}, tele)
+            res = _compare({"state": "passed", "passed": True, "config": cfg}, tele, {"state": "passed", "passed": True, "config": cfg}, tele)
             if why is None:
                 self.assertTrue(res["passed"])
                 continue
             self.assertFalse(res["passed"], cfg)
             self.assertIn(why, json.dumps(res["strict_diffs"]))
         cfg = {**_CFG, "home_mount": "/h", "home_mount_stat": {"size": 1, "mtime_ns": 2}}
-        full = lambda c: {"passed": True, "bdfs": ["0000:01:00.0"], "config": c}  # noqa: E731
+        full = lambda c: {"state": "passed", "passed": True, "bdfs": ["0000:01:00.0"], "config": c}  # noqa: E731
         res = vdiff.compare_artifacts(full(cfg), tele, full(cfg), tele, same_invocation=True)
         self.assertTrue(res["passed"])  # one invocation: path, size and mtime equal
         res = vdiff.compare_artifacts(full(cfg), tele, full({**cfg, "home_mount_stat": {"size": 1, "mtime_ns": 3}}), tele,
@@ -360,41 +360,41 @@ class VfioParityDiffTests(unittest.TestCase):
         smoke = ("VEC_ADD_D2D_EVENT: OK elapsed_ms={ms}\nATOMIC_SUM: OK count=16384\nPINNED_HOST_ASYNC: OK\n"
                  "UVM_MANAGED: OK count=1024\nCUDA_GRAPH: OK count=2048\nCUDA_VMM: OK gran_kib=2048\n"
                  "MULTIPROC_2X: OK [(1, 'OK'), (2, 'OK')]\nGA10X_CUDA_SMOKE_PASS\n")
-        ok = _compare({"passed": True}, smoke.format(ms="1.328") + tele, {"passed": True}, smoke.format(ms="2.001") + tele)
+        ok = _compare({"state": "passed", "passed": True}, smoke.format(ms="1.328") + tele, {"state": "passed", "passed": True}, smoke.format(ms="2.001") + tele)
         self.assertTrue(ok["passed"], ok["check_regressions"])
         self.assertEqual([d["check"] for d in ok["volatile_check_details"]], ["VEC_ADD_D2D_EVENT"])
         for mut in (("count=16384", "count=16383"), ("gran_kib=2048", "gran_kib=4096"), ("(2, 'OK')", "(2, 'BAD')")):
-            bad = _compare({"passed": True}, smoke.format(ms="1") + tele, {"passed": True},
+            bad = _compare({"state": "passed", "passed": True}, smoke.format(ms="1") + tele, {"state": "passed", "passed": True},
                            smoke.format(ms="1").replace(*mut) + tele)
             self.assertFalse(bad["passed"], mut)
             self.assertEqual(len(bad["check_regressions"]), 1)
         unit = "PASS clocks gpc 1530 MHz temp 41 C power 12.5 W digest deadbeef01 n 7\n"
-        self.assertTrue(_compare({"passed": True}, unit + tele, {"passed": True},
+        self.assertTrue(_compare({"state": "passed", "passed": True}, unit + tele, {"state": "passed", "passed": True},
                                  unit.replace("1530 MHz", "1380 MHz").replace("12.5 W", "11.0 W") + tele)["passed"])
         for mut in (("deadbeef01", "deadbeef02"), ("n 7", "n 8")):
-            self.assertFalse(_compare({"passed": True}, unit + tele, {"passed": True}, unit.replace(*mut) + tele)["passed"], mut)
+            self.assertFalse(_compare({"state": "passed", "passed": True}, unit + tele, {"state": "passed", "passed": True}, unit.replace(*mut) + tele)["passed"], mut)
 
     def test_device_identity_and_hwmon_gaps_decide_the_verdict(self) -> None:
         tele = _smi_block("1 MHz")
         dev = "DEVICE: NVIDIA GeForce RTX 4070 Laptop GPU sm_89 vram_mib=7621\nPASS a\n"
-        self.assertTrue(_compare({"passed": True}, dev + tele, {"passed": True}, dev + tele)["passed"])
+        self.assertTrue(_compare({"state": "passed", "passed": True}, dev + tele, {"state": "passed", "passed": True}, dev + tele)["passed"])
         for other in ("sm_86", "vram_mib=3000", "4060"):
             alt = dev.replace("sm_89", other) if other.startswith("sm") else dev.replace(
                 "vram_mib=7621", other) if other.startswith("vram") else dev.replace("4070", other)
-            res = _compare({"passed": True}, dev + tele, {"passed": True}, alt + tele)
+            res = _compare({"state": "passed", "passed": True}, dev + tele, {"state": "passed", "passed": True}, alt + tele)
             self.assertFalse(res["passed"], other)
         only_device = "DEVICE: x sm_89 vram_mib=1\n"
-        self.assertFalse(_compare({"passed": True}, only_device + tele, {"passed": True}, only_device + tele)["passed"])  # not evidence
+        self.assertFalse(_compare({"state": "passed", "passed": True}, only_device + tele, {"state": "passed", "passed": True}, only_device + tele)["passed"])  # not evidence
         hw = f"{vdiff.HWMON_START}\nnvidia:power1_average=12500000\nnvidia:temp1_input=41000\n{vdiff.HWMON_END}\n"
         hw_rust = f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\n"
-        res = _compare({"passed": True}, "PASS a\n" + tele + hw, {"passed": True}, "PASS a\n" + tele + hw_rust)
+        res = _compare({"state": "passed", "passed": True}, "PASS a\n" + tele + hw, {"state": "passed", "passed": True}, "PASS a\n" + tele + hw_rust)
         self.assertFalse(res["passed"])
         self.assertIn("hwmon.missing_in_rust", [d["field"] for d in res["strict_diffs"]])
 
     def test_sizes_and_percentages_are_not_volatile(self) -> None:
         tele = _smi_block("1 MHz")
         for a, b in (("PASS m 1024 MiB verified 100%\n", "PASS m 0 MiB verified 0%\n"),):
-            self.assertFalse(_compare({"passed": True}, a + tele, {"passed": True}, b + tele)["passed"])
+            self.assertFalse(_compare({"state": "passed", "passed": True}, a + tele, {"state": "passed", "passed": True}, b + tele)["passed"])
 
     def test_compare_inputs_without_compare_only_are_rejected(self) -> None:
         with mock.patch.object(vdiff, "run_vfio_arm") as arm:
@@ -470,7 +470,7 @@ class VfioParityDiffTests(unittest.TestCase):
         # Both arms carry the same valid telemetry and the SAME summaries, so only `suite_failed` can fail the result.
         base = ("PASS smoke ok\n" + _smi_block("1530 MHz")
                 + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\n")
-        ok = {"passed": True}
+        ok = {"state": "passed", "passed": True}
         for name, tail, want in (("all true", '{"passed": true}\n{"passed": true}\n', True),
                                  ("false then true", '{"passed": false}\n{"passed": true}\n', False),
                                  ("null", '{"passed": null}\n', False)):
@@ -637,7 +637,7 @@ class VfioParityDiffTests(unittest.TestCase):
     def test_comparison_with_no_recognised_workload_evidence_fails(self) -> None:
         base = ("<nvidia_smi_log><driver_version>1</driver_version><gpu><x>1</x></gpu></nvidia_smi_log>\n"
                 f"{vdiff.HWMON_START}\nnvdriver:temp1_input=1\n{vdiff.HWMON_END}\n")
-        ok = {"passed": True}
+        ok = {"state": "passed", "passed": True}
         res = _compare(ok, base, ok, base)  # nothing but telemetry: proves nothing
         self.assertFalse(res["passed"])
         self.assertTrue(any(d["field"].startswith("workload_evidence") for d in res["strict_diffs"]))
@@ -656,11 +656,11 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertEqual(bad["checks"]["GA10X_CUDA_SMOKE_FAIL"]["status"], "FAIL")
         tele = _smi_block("1530 MHz") + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\n"
         okt = ok + tele
-        self.assertTrue(_compare({"passed": True}, okt, {"passed": True}, okt)["passed"])
-        self.assertFalse(_compare({"passed": True}, okt, {"passed": True}, okt + "GA10X_CUDA_SMOKE_FAIL: x\n")["passed"])
+        self.assertTrue(_compare({"state": "passed", "passed": True}, okt, {"state": "passed", "passed": True}, okt)["passed"])
+        self.assertFalse(_compare({"state": "passed", "passed": True}, okt, {"state": "passed", "passed": True}, okt + "GA10X_CUDA_SMOKE_FAIL: x\n")["passed"])
 
     def test_stock_baseline_must_be_580_178_04_unless_overridden(self) -> None:
-        rep = {"state": "passed", "driver": "stock", "stock_module_version": "610.1", "log_sha256": __import__("hashlib").sha256(b"").hexdigest()}
+        rep = {"state": "passed", "passed": True, "driver": "stock", "stock_module_version": "610.1", "log_sha256": __import__("hashlib").sha256(b"").hexdigest()}
         with self.assertRaises(ValueError) as cm:
             vdiff.check_report_binding(rep, b"", "stock")
         self.assertIn("--allow-stock-version", str(cm.exception))
@@ -682,7 +682,7 @@ class VfioParityDiffTests(unittest.TestCase):
         for state, phase, kids, rc, sig in itertools.product(
                 (None, "started", "errored", "interrupted", "passed", "failed", "refused", "timed_out"),
                 (None, "prepare", "hardware"), ([], kid), (None, 0, 1, 130, -9), (None, 2)):
-            rep = None if state is None else {"state": state, "phase": phase, "live_children": kids}
+            rep = None if state is None else {"state": state, "passed": state == "passed", "phase": phase, "live_children": kids}
             if rep is None:
                 want = "interrupted" if sig is not None and rc == 128 + sig else "error"
             elif kids:
@@ -829,12 +829,40 @@ class VfioParityDiffTests(unittest.TestCase):
         tele = _smi_block("1530 MHz") + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\n"
         skip = "SKIP everything no cubin\n" + tele
         good = "PASS smoke ok\n" + tele
-        ok = {"passed": True}
+        ok = {"state": "passed", "passed": True}
         res = _compare(ok, skip, ok, skip)
         self.assertFalse(res["passed"])
         self.assertIn("nothing was exercised", json.dumps(res))
         self.assertFalse(_compare(ok, good, ok, skip)["passed"])
         self.assertTrue(_compare(ok, good, ok, good)["passed"])
+
+    def test_a_verdict_must_be_final_boolean_and_agree_with_its_state(self) -> None:
+        import hashlib
+        bad = [{"state": "failed", "passed": True}, {"state": "passed", "passed": False},   # both mismatch directions
+               {"state": "passed", "passed": "false"}, {"state": "passed", "passed": 1}, {"state": "failed", "passed": 0},
+               {"state": "passed"}, {"passed": True}, {"state": "failed"}, {"state": None, "passed": True},
+               {"state": 7, "passed": True}, {"state": ["passed"], "passed": True}]
+        good = {"state": "passed", "passed": True}
+        self.assertIsNone(vdiff.verdict_problem(good))
+        self.assertIsNone(vdiff.verdict_problem({"state": "failed", "passed": False}))
+        self.assertIsNotNone(vdiff.verdict_problem([]))
+        tele = "PASS a\n" + _smi_block("1530 MHz")  # otherwise equal arms with telemetry: only the verdict can fail them
+        self.assertTrue(_compare(good, tele, good, tele)["passed"])
+        for rep in bad:
+            self.assertIsNotNone(vdiff.verdict_problem(rep), rep)
+            full = {**rep, "driver": "rust", "log_sha256": hashlib.sha256(b"").hexdigest()}
+            with self.assertRaises(ValueError, msg=rep):                # reader 1: the --compare-only / live binding
+                vdiff.check_report_binding(full, b"", "rust")
+            res = _compare(rep, tele, good, tele)                       # reader 2: the verdict arithmetic, either arm
+            self.assertFalse(res["passed"], rep)
+            self.assertTrue(any(d["field"] == "report.stock" for d in res["strict_diffs"]), rep)
+            self.assertFalse(_compare(good, tele, rep, tele)["passed"], rep)
+            self.assertEqual(vdiff.runner_outcome({**rep, "phase": "hardware", "live_children": []}, 0, None)   # reader 3
+                             if rep.get("state") in ("passed", "failed") else "error", "error", rep)
+        for st, ps in (("passed", True), ("failed", False)):            # a failed verdict stays readable but never passes
+            self.assertEqual(vdiff.runner_outcome({"state": st, "passed": ps, "live_children": []}, 0, None), "final")
+        failed = _compare({"state": "failed", "passed": False}, tele, good, tele)
+        self.assertFalse(failed["passed"])
 
     def test_non_verdict_states_are_refused(self) -> None:
         import hashlib
@@ -845,7 +873,7 @@ class VfioParityDiffTests(unittest.TestCase):
 
     def test_explicit_fail_in_either_arm_invalidates_result(self) -> None:
         tele = _smi_block("1530 MHz") + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\n"
-        ok = {"passed": True}
+        ok = {"state": "passed", "passed": True}
         self.assertTrue(_compare(ok, "PASS c ok\n" + tele, ok, "PASS c ok\n" + tele)["passed"])  # control
         for stock, rust in (("FAIL c bad\n", "PASS c ok\n"), ("PASS c ok\n", "FAIL c bad\n")):
             with self.subTest(stock=stock):
@@ -858,7 +886,7 @@ class VfioParityDiffTests(unittest.TestCase):
                 + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\n")
         good = base + '{"passed": true, "n": 1}\n{"passed": true, "n": 2}\n'
         bad = base + '{"passed": false, "n": 1}\n{"passed": true, "n": 2}\n'
-        ok = {"passed": True}
+        ok = {"state": "passed", "passed": True}
         self.assertTrue(_compare(ok, good, ok, good)["passed"])
         self.assertFalse(_compare(ok, good, ok, bad)["passed"])
         self.assertFalse(_compare(ok, bad, ok, good)["passed"])
