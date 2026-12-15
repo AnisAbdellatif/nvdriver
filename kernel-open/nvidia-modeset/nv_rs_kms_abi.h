@@ -194,7 +194,7 @@ struct nv_rs_kms_head_commit {
 	u8  enable;
 	u8  tearing;
 	u8  pad[2];
-	u64 sink_epoch;       /* changes whenever this display's status or EDID does */
+	u64 sink_epoch;       /* changes with every hotplug, status or EDID change of this display */
 	struct nv_rs_kms_mode_timings mode;
 	struct nv_rs_kms_memory *primary_mem;
 	u64 primary_dma_addr; /* Fallback DMA address for foreign DMA-BUF FBs */
@@ -269,6 +269,7 @@ struct nv_rs_kms_ops {
 	 * power cleanup is still pending: framebuffers may go, repeat it to retry the cleanup. */
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
+	int (*move_cursor)(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y);
 	int (*validate_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
 			     u32 connector_type, u32 sor_index,
 			     const struct nv_rs_kms_mode_timings *mode,

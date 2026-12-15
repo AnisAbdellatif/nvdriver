@@ -102,18 +102,21 @@ sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted";
 if [ "$RELOAD_DRM" -ne 0 ] && [ "$RELOAD_MODESET" -ne 0 ]; then
     # The note is a 16-byte header and the 20-byte SHA-1.
     loaded_id=$(sudo cat /sys/module/nvidia_rs_drm/notes/.note.gnu.build-id 2>/dev/null | tail -c 20 | od -An -v -tx1 | tr -d ' \n')
-    if [ -z "$loaded_id" ] || [ "$(file_build_id "$DRM_KO")" != "$loaded_id" ]; then
-        if [ -n "$loaded_id" ] && [ "$(file_build_id "$DRM_SAVED")" = "$loaded_id" ]; then
-            DRM_RESTORE_KO=$DRM_SAVED
-        else
-            echo "no file matches the loaded nvidia_rs_drm (looked at $DRM_KO and $DRM_SAVED)." >&2
-            echo "If nvidia_rs_modeset then fails to unload, the old DRM cannot be put back and the display can stay off until a reboot." >&2
-            if [ "${NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK:-}" != 1 ]; then
-                echo "refusing: nothing was unloaded. Set NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK=1 to accept that risk once." >&2
-                exit 1
-            fi
-            echo "continuing without a rollback copy (NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK=1)" >&2
+    # Only the copy is used for the rollback: a rebuild can replace $DRM_KO at any time.
+    if [ -n "$loaded_id" ] && [ "$(file_build_id "$DRM_SAVED")" != "$loaded_id" ] &&
+        [ "$(file_build_id "$DRM_KO")" = "$loaded_id" ]; then
+        sudo install -D -m 0644 "$DRM_KO" "$DRM_SAVED" || echo "cannot copy $DRM_KO to $DRM_SAVED" >&2
+    fi
+    if [ -n "$loaded_id" ] && [ "$(file_build_id "$DRM_SAVED")" = "$loaded_id" ]; then
+        DRM_RESTORE_KO=$DRM_SAVED
+    else
+        echo "no rollback copy of the loaded nvidia_rs_drm (looked at $DRM_KO and $DRM_SAVED)." >&2
+        echo "If nvidia_rs_modeset then fails to unload, the old DRM cannot be put back and the display can stay off until a reboot." >&2
+        if [ "${NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK:-}" != 1 ]; then
+            echo "refusing: nothing was unloaded. Set NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK=1 to accept that risk once." >&2
+            exit 1
         fi
+        echo "continuing without a rollback copy (NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK=1)" >&2
     fi
 fi
 

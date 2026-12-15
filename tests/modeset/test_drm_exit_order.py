@@ -96,7 +96,7 @@ class DrmTeardownRetention(unittest.TestCase):
         for fn in ("nv_rs_crtc_flip_retry_fn", "nv_rs_crtc_atomic_flush"):
             body = re.search(rf"\nstatic void {fn}\(.*?\n\}}", src, re.S).group(0)
             reserve = body.find("nv_rs_inflight_reserve_locked(")
-            commit = body.find("nv_kms.commit_head(")
+            commit = body.find("nv_rs_drm_light_head(")
             self.assertNotEqual(reserve, -1, fn)
             self.assertLess(reserve, commit, f"{fn}: reserve must precede kickoff")
             self.assertIn("nv_rs_inflight_unreserve(", body, fn)
@@ -224,7 +224,7 @@ class KmsQuiesceScanout(unittest.TestCase):
             subprocess.run([str(exe)], check=True)
 
 def func(src, name):
-    m = re.search(rf"\nstatic (?:int|void|bool) {name}\(.*?\n\}}", src, re.S)
+    m = re.search(rf"\nstatic (?:int|void|bool|u64) {name}\(.*?\n\}}", src, re.S)
     assert m, name
     return m.group(0)
 
@@ -561,6 +561,9 @@ class GpuRemovalLeak(unittest.TestCase):
             self.assertLess(helper.index("if (READ_ONCE(dev->gpu_removed))\n\t\treturn -ENODEV;"),
                             helper.index(first_rm), sig)
         self.assertIn("if (READ_ONCE(dev->gpu_removed) || !dev->disp_bar0", fn("static int kms_get_crc32("))
+        move = fn("static int kms_move_cursor(")
+        self.assertLess(move.index("mutex_lock(&nv_rs_kms_lock);"),
+                        move.index("if (dev->gpu_removed || !dev->disp_bar0"))
         # QUERY_DISP replays its connector cache only for a transient failure, not a removed GPU.
         self.assertIn("} else if (dev->conns_valid && qrc != -ENODEV) {", self.src)
 
@@ -717,7 +720,7 @@ class DrmSuspendStopsDeferredFlips(unittest.TestCase):
     def test_retry_work_never_commits_while_suspended(self):
         drm = SRC.read_text()
         retry = func(drm, "nv_rs_crtc_flip_retry_fn")
-        self.assertLess(retry.index("nv_dev->hw_suspended"), retry.index("nv_kms.commit_head("))
+        self.assertLess(retry.index("nv_dev->hw_suspended"), retry.index("nv_rs_drm_light_head("))
         setter = func(drm, "nv_rs_drm_set_suspended")
         self.assertRegex(setter, r"mutex_lock\(&nv_crtc->pending_lock\);\s*nv_dev->hw_suspended = suspended;")
         self.assertRegex(setter, r"if \(suspended\)\s*cancel_delayed_work_sync\(&nv_crtc->flip_retry_work\);")
@@ -987,8 +990,21 @@ static void node_free(void *p) { if (p) nodes--; free(p); }
 #define msecs_to_jiffies(x) (x)
 #define usleep_range(a, b) ((void)0)
 #define DRM_FORMAT_MOD_INVALID 0
-#define mutex_lock(m) ((*(m))++)
-#define mutex_unlock(m) ((*(m))--)
+/* Lock order: cursor_lock before pending_lock, neither taken twice. */
+static int pending_held;
+static void lock_named(int *m, const char *name)
+{
+    assert(*m == 0 && (!strstr(name, "cursor_lock") || pending_held == 0));
+    pending_held += strstr(name, "pending_lock") != NULL;
+    (*m)++;
+}
+static void unlock_named(int *m, const char *name)
+{ assert(*m == 1); pending_held -= strstr(name, "pending_lock") != NULL; (*m)--; }
+#define mutex_lock(m) lock_named(m, #m)
+#define mutex_unlock(m) unlock_named(m, #m)
+typedef struct { long v; } atomic64_t;
+#define atomic64_read(a) ((a)->v)
+#define atomic64_inc(a) ((a)->v++)
 #define spin_lock_irqsave(l, f) ((void)(f), (*(l))++)
 #define spin_unlock_irqrestore(l, f) ((void)(f), (*(l))--)
 struct list_head { struct list_head *next, *prev; };
@@ -1005,16 +1021,19 @@ struct delayed_work { struct work_struct work; };
 struct dma_fence { int e; };
 struct drm_pending_vblank_event { struct { struct dma_fence *fence; } base; };
 struct drm_format_info { u32 format; };
-struct drm_framebuffer { int refs; u32 width, height, pitches[1], offsets[1]; u64 modifier;
+struct drm_framebuffer { struct { u32 id; } base; int refs; u32 width, height, pitches[1], offsets[1]; u64 modifier;
                          struct drm_format_info *format; };
-struct drm_plane_state { struct drm_framebuffer *fb; bool visible; int crtc_x, crtc_y, crtc_w, crtc_h; };
-struct drm_plane { struct drm_plane_state *state; };
+struct drm_plane_state { struct drm_framebuffer *fb; bool visible; int crtc_x, crtc_y, crtc_w, crtc_h;
+                         int src_x, src_y, src_w, src_h, src, dst; struct drm_crtc *crtc; };
+struct drm_plane { struct drm_plane_state *state; struct drm_device *dev; };
 struct drm_device { bool unplugged; int event_lock; void *dev_private; };
-struct drm_crtc { struct drm_device *dev; struct drm_plane *primary, *cursor; };
+struct drm_crtc { struct drm_device *dev; struct drm_plane *primary, *cursor;
+                  struct drm_crtc_state *state; };
 struct mode { int clock, hdisplay, hsync_start, hsync_end, htotal, vdisplay, vsync_start, vsync_end, vtotal;
               u32 flags; };
 struct drm_crtc_state { bool active, async_flip; struct mode adjusted_mode; struct drm_pending_vblank_event *event; };
-typedef struct { struct drm_crtc_state *cs; } nv_rs_drm_atomic_state_t;
+typedef struct { struct drm_crtc_state *cs; struct drm_plane_state *moved; } nv_rs_drm_atomic_state_t;
+#define drm_atomic_get_new_plane_state(s, p) ((void)(p), (s)->moved)
 #define drm_atomic_get_new_crtc_state(s, c) ((s)->cs)
 struct sg { u64 a; }; struct sg_table { int nents; struct sg *sgl; };
 #define sg_dma_address(s) ((s)->a)
@@ -1029,7 +1048,7 @@ struct nv_rs_kms_head_commit { u32 head, dpy_id, connector_type, sor_index; uint
     u32 fb_width, fb_height, fb_pitch, fb_format, fb_offset, cursor_w, cursor_h; s32 cursor_x, cursor_y; };
 struct drm_connector_state { struct drm_crtc *crtc; };
 struct nv_rs_drm_connector { struct { struct drm_connector_state *state; u64 epoch_counter; } base;
-                             struct { u32 dpy_id, type, sor_index; } info; };
+                             struct { u32 dpy_id, type, sor_index; } info; atomic64_t hpd_gen; };
 #define NV_RS_KMS_MAX_HEADS 4
 struct nv_rs_drm_crtc;
 #define READ_ONCE(x) (x)
@@ -1046,7 +1065,8 @@ struct nv_rs_kms_device { struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS]
 static int warned;
 #define nvdisp_fourcc_is_10bpc(f) ((f) == 30)
 #define pr_warn(...) (warned++)
-struct nv_rs_drm_crtc { struct drm_crtc base; u32 head; struct delayed_work flip_retry_work; int pending_lock;
+struct nv_rs_drm_crtc { struct drm_crtc base; u32 head; struct delayed_work flip_retry_work; int pending_lock, cursor_lock;
+    u32 hw_cursor_fb_id;
     struct nv_rs_kms_head_commit pending_commit; struct drm_framebuffer *pending_primary_fb, *pending_cursor_fb;
     struct list_head inflight_fbs; struct drm_framebuffer *active_primary_fb, *active_cursor_fb;
     struct drm_pending_vblank_event *pending_event; bool has_pending_commit, win_update_in_flight, vblank_on;
@@ -1070,12 +1090,18 @@ static void drm_crtc_send_vblank_event(struct drm_crtc *c, struct drm_pending_vb
 { assert(e && c->dev->event_lock == 1); sent++; }
 static void drm_crtc_arm_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e)
 { assert(e && c->dev->event_lock == 1); armed++; }
-#define cancel_delayed_work_sync(w) ((void)(w))
+/* The worker takes both mutexes, so waiting for it under either one deadlocks. */
+#define cancel_delayed_work_sync(w) \
+    assert(container_of(w, struct nv_rs_drm_crtc, flip_retry_work)->cursor_lock == 0 && pending_held == 0)
 #define schedule_delayed_work(w, d) ((void)(w), assert(depth == 1 || (d) == 0), rearmed++)
 static int validate_rc, validates;
 static bool any_key;
 static void (*in_kms)(void); /* runs during a validation, as another CPU would */
+static void (*in_off)(void); /* runs during a disable */
 static struct nv_rs_kms_device kms;
+static struct nv_rs_drm_crtc c;
+static int moves, move_rc;
+static s32 hw_x, hw_y; /* where the hardware cursor is */
 #define hw (kms.heads[1])
 #define dark (!hw.hw_active || hw.hw_detach_pending)
 static int kms_validate_mode_locked(struct nv_rs_kms_device *k, u32 dpy_id, u32 type, u32 sor,
@@ -1093,6 +1119,7 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *k, u32 dpy_id, u32 
 %ACCEPTED%
 static int validate_commit(void *k, const struct nv_rs_kms_head_commit *c)
 { assert(k == &kms && c->head == 1); return kms_validate_commit_locked(k, c); }
+static bool c_cursor_locked(void);
 /* As KMS does it: an unconfirmed detach leaves the head pending, lighting a dark head validates. */
 static int commit_head(void *k, const struct nv_rs_kms_head_commit *c)
 {
@@ -1100,11 +1127,17 @@ static int commit_head(void *k, const struct nv_rs_kms_head_commit *c)
 
     assert(k == &kms && plugged && c->head == 1 && (depth == 1 || (teardown && !c->enable)));
     if (!c->enable) {
+        void (*event)(void) = in_off;
+
         offs++;
+        in_off = NULL;
+        if (event)
+            event();
         hw.hw_detach_pending = off_rc != 0 && off_rc != -EINPROGRESS;
         hw.hw_active = hw.hw_active && hw.hw_detach_pending;
         return off_rc;
     }
+    assert(c_cursor_locked()); /* no async move between the position snapshot and the programming */
     if (dark) {
         rc = validate_commit(k, c);
         if (rc)
@@ -1115,12 +1148,28 @@ static int commit_head(void *k, const struct nv_rs_kms_head_commit *c)
         }
     }
     commits++;
+    if (commit_rc == 0) {
+        hw_x = c->cursor_x;
+        hw_y = c->cursor_y;
+    }
     return commit_rc;
+}
+static int move_cursor(void *k, u32 head, s32 x, s32 y)
+{
+    assert(k == &kms && head == 1 && c_cursor_locked());
+    moves++;
+    if (move_rc == 0) {
+        hw_x = x;
+        hw_y = y;
+    }
+    return move_rc;
 }
 static int quiesce_scanout(void *k) { (void)k; quiesces++; return quiesce_rc; }
 static struct { int (*commit_head)(void *, const struct nv_rs_kms_head_commit *); int (*quiesce_scanout)(void *);
-                int (*validate_commit)(void *, const struct nv_rs_kms_head_commit *); }
-    nv_kms = { commit_head, quiesce_scanout, validate_commit };
+                int (*validate_commit)(void *, const struct nv_rs_kms_head_commit *);
+                int (*move_cursor)(void *, u32, s32, s32); }
+    nv_kms = { commit_head, quiesce_scanout, validate_commit, move_cursor };
+static bool c_cursor_locked(void) { return c.cursor_lock == 1; }
 static bool modeset = true;
 static int nv_rs_drm_list_lock, hotplug_events;
 static struct list_head nv_rs_drm_devices;
@@ -1136,25 +1185,30 @@ static void drm_crtc_vblank_off(struct drm_crtc *c)
 %s
 static struct nv_rs_drm_device nd;
 static struct drm_device dev;
-static struct nv_rs_drm_crtc c;
 static struct nv_rs_drm_fb pfb, cfb, old_pfb, old_cfb;
 static struct drm_plane_state ps, cs;
 static struct drm_plane primary, cursor;
+static struct nv_rs_kms_memory cursor_mem;
+static struct nv_rs_gem_object cursor_gem = { .kms_mem = &cursor_mem };
 static struct dma_fence fence;
 static struct drm_pending_vblank_event ev;
 static struct drm_crtc_state crtc_state;
-static nv_rs_drm_atomic_state_t state = { &crtc_state };
+static nv_rs_drm_atomic_state_t state = { .cs = &crtc_state };
 static struct drm_connector_state lit_by_c = { &c.base };
 static struct drm_format_info formats[2] = { { 24 }, { 30 } };
 static struct nv_rs_drm_fb pool[40];
 
 static void sink_changes(void) { nd.connectors[0].base.epoch_counter++; }
+static void hpd(void) { nv_rs_drm_cb_hotplug(7, 4); }
+static void fail_validation(void) { validate_rc = -EINVAL; }
+static void sink_replaced(void) { sink_changes(); fail_validation(); }
+static void hpd_then_fail(void) { hpd(); fail_validation(); }
 static void event(int i)
 {
     struct nv_rs_drm_connector *conn = &nd.connectors[0];
 
     switch (i) {
-    /* another configuration, or a status or EDID change of this display: refused when it fails */
+    /* another configuration, or a status change, EDID change or HPD of this display: refused when it fails */
     case 0: conn->info.dpy_id = 8; break;
     case 1: conn->info.type = 3; break;
     case 2: conn->info.sor_index = 2; break;
@@ -1164,18 +1218,19 @@ static void event(int i)
     case 6: crtc_state.adjusted_mode.flags++; break;
     case 7: break; /* the next fb has another format */
     case 8: sink_changes(); break;
+    case 9: hpd(); break;
+    case 10: nv_rs_drm_cb_hotplug(7, 0); break; /* names no display, so it may be this one */
     /* the accepted one: the head is lit again whatever validation says */
-    case 9: break; /* another head latched manual DP mode: only the validation fails */
-    case 10: nv_rs_drm_cb_hotplug(7, 4); break; /* another display */
-    case 11: nv_rs_drm_cb_hotplug(7, 0); break; /* an unplug names no display */
-    case 12: nd.connectors[1].base.epoch_counter++; break; /* EDID or status of another display */
-    case 13: nv_rs_drm_set_suspended(&nd, true); nv_rs_drm_set_suspended(&nd, false); break;
-    case 14: teardown = true; nv_rs_crtc_atomic_disable(&c.base, &state); teardown = false; break;
-    case 15: crtc_state.async_flip = true; break;
+    case 11: break; /* another head latched manual DP mode: only the validation fails */
+    case 12: nv_rs_drm_cb_hotplug(7, 16); nv_rs_drm_cb_hotplug(8, 4); break; /* another display, another GPU */
+    case 13: nd.connectors[1].base.epoch_counter++; break; /* EDID or status of another display */
+    case 14: nv_rs_drm_set_suspended(&nd, true); nv_rs_drm_set_suspended(&nd, false); break;
+    case 15: teardown = true; nv_rs_crtc_atomic_disable(&c.base, &state); teardown = false; break;
+    case 16: crtc_state.async_flip = true; break;
     }
 }
-#define CHANGES 9
-#define EVENTS 16
+#define CHANGES 11
+#define EVENTS 17
 
 /* Head 0 lit with a primary and a cursor fb; the new commit carries an event. */
 static void reset(bool is_plugged, int rc)
@@ -1188,10 +1243,13 @@ static void reset(bool is_plugged, int rc)
     memset(&kms, 0, sizeof(kms));
     hw.hw_active = true;
     pfb.base.refs = cfb.base.refs = 2;
-    ps = (struct drm_plane_state){ &pfb.base, true, 0, 0, 0, 0 };
-    cs = (struct drm_plane_state){ &cfb.base, true, 0, 0, 0, 0 };
-    primary.state = &ps; cursor.state = &cs;
-    c.base = (struct drm_crtc){ &dev, &primary, &cursor };
+    ps = (struct drm_plane_state){ .fb = &pfb.base, .visible = true };
+    cs = (struct drm_plane_state){ .fb = &cfb.base, .visible = true };
+    cfb.base.base.id = 77;
+    cfb.nv_gem = &cursor_gem;
+    primary.state = &ps; cursor.state = &cs; cursor.dev = &dev;
+    moves = move_rc = 0; hw_x = hw_y = -1;
+    c.base = (struct drm_crtc){ .dev = &dev, .primary = &primary, .cursor = &cursor };
     c.head = 1;
     c.inflight_fbs.next = c.inflight_fbs.prev = &c.inflight_fbs;
     c.active_primary_fb = &pfb.base; c.active_cursor_fb = &cfb.base;
@@ -1572,7 +1630,7 @@ int main(int argc, char **argv)
                     bool lit = ok || i >= CHANGES;
                     int before;
 
-                    if (worker && (i < 8 || i > 13))
+                    if (worker && (i < 8 || i > 14))
                         continue; /* the worker's commit is fixed, or the event cancels it */
                     go_dark();
                     event(i);
@@ -1609,6 +1667,83 @@ int main(int argc, char **argv)
         nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
         assert(commits == 4 && !dark && !c.has_pending_commit && warned == 1);
         break;
+    case 14: { /* the sink changes after the validation, while our own disable runs */
+        static void (*const during[])(void) = { sink_replaced, hpd_then_fail, hpd, NULL };
+        unsigned int i, worker;
+
+        for (worker = 0; worker < 2; worker++)
+            for (i = 0; i < 4; i++) {
+                bool lit = i >= 2; /* a monitor that only pulses HPD, or stays quiet, comes back */
+
+                go_dark();
+                off_rc = 0;
+                in_off = during[i];
+                if (worker)
+                    nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+                else
+                    flip(21);
+                assert(!in_off && offs == 2 && commits == lit && dark == !lit && warned == 0);
+                if (!lit) {
+                    nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+                    assert(commits == 0 && dark && !c.has_pending_commit && warned == 0);
+                    validate_rc = 0; /* dark only until a flip validates */
+                    flip(22);
+                    assert(commits == 1 && !dark);
+                }
+                assert(nodes == 0 && c.pending_lock == 0 && c.cursor_lock == 0 && depth == 0);
+            }
+        break;
+    }
+    case 15: { /* a cursor move that passed its check before the flip was deferred */
+        struct drm_plane_state moved;
+        int i;
+
+        for (i = 0; i < 2; i++) {
+            reset(true, 0);
+            cs.crtc_x = 10; cs.crtc_y = 20; cs.crtc = &c.base;
+            nv_rs_crtc_atomic_flush(&c.base, &state);
+            assert(hw_x == 10 && hw_y == 20 && c.hw_cursor_fb_id == 77);
+            commit_rc = -EBUSY; commits = rearmed = armed = 0; crtc_state.event = &ev;
+            defer();
+            assert(c.hw_cursor_fb_id == 0); /* later moves take the full commit */
+            moved = cs;
+            moved.crtc_x = 30; moved.crtc_y = 40;
+            state.moved = &moved;
+            move_rc = i ? -EINVAL : 0;
+            nv_rs_cursor_atomic_async_update(&cursor, &state);
+            assert(moves == 1 && cs.crtc_x == 30 && c.hw_cursor_fb_id == 0 && c.cursor_lock == 0);
+            commit_rc = 0;
+            nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+            assert(hw_x == 30 && hw_y == 40 && c.hw_cursor_fb_id == 77 && !c.has_pending_commit);
+            nv_rs_cursor_atomic_async_update(&cursor, &state);
+            assert(moves == 2 && c.hw_cursor_fb_id == (i ? 0 : 77) && c.cursor_lock == 0);
+        }
+        break;
+    }
+    case 16: { /* every event completes once: at once for a tearing flip, at vblank when deferred */
+        int deferred;
+
+        for (deferred = 0; deferred < 2; deferred++) {
+            reset(true, deferred ? -EBUSY : 0);
+            crtc_state.async_flip = true;
+            nv_rs_crtc_atomic_flush(&c.base, &state);
+            assert(!crtc_state.event && sent == !deferred && armed == 0);
+            commit_rc = 0;
+            if (deferred)
+                nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+            assert(sent == !deferred && armed == deferred && !c.pending_event);
+            teardown = true; /* the CRTC goes off with its own event, then a late flush and a teardown */
+            c.vblank_on = true; c.base.state = &crtc_state;
+            crtc_state.active = crtc_state.async_flip = false; crtc_state.event = &ev;
+            nv_rs_crtc_atomic_disable(&c.base, &state);
+            assert(!crtc_state.event && sent == 2 && armed == 0 && c.hw_cursor_fb_id == 0);
+            nv_rs_crtc_atomic_flush(&c.base, &state);
+            nd.num_heads = 1; nd.crtcs = &c;
+            assert(nv_rs_drm_quiesce_crtcs(&nd) && sent == 2 && armed == 0 && dev.event_lock == 0);
+            teardown = false;
+        }
+        break;
+    }
     default:
         assert(0);
     }
@@ -1661,10 +1796,10 @@ class DrmTeardownBlocksLateCommits(unittest.TestCase):
             "nv_rs_crtc_atomic_enable", "nv_rs_crtc_vblank_off",
             "nv_rs_crtc_complete_event", "nv_rs_crtc_clear_inflight_locked",
             "nv_rs_inflight_unreserve", "nv_rs_crtc_hold_inflight_locked", "nv_rs_crtc_swap_active_fbs_locked",
-            "nv_rs_head_is_off", "nv_rs_inflight_reserve_locked",
+            "nv_rs_head_is_off", "nv_rs_drm_sink_epoch", "nv_rs_drm_light_head", "nv_rs_inflight_reserve_locked",
             "nv_rs_crtc_clear_pending_locked", "nv_rs_crtc_flip_retry_fn", "nv_rs_crtc_atomic_flush",
             "nv_rs_crtc_atomic_disable", "nv_rs_drm_quiesce_crtcs", "nv_rs_drm_set_suspended",
-            "nv_rs_drm_cb_hotplug"))
+            "nv_rs_drm_cb_hotplug", "nv_rs_cursor_atomic_async_update"))
         kms = MODESET.read_text()
         accepted = re.search(r"^struct nv_rs_kms_accepted_mode \{.*?^\};", kms, re.M | re.S).group(0)
         harness = (UNPLUG_LIGHT_HARNESS.replace("%ACCEPTED_STRUCT%", accepted)
@@ -1677,7 +1812,8 @@ class DrmTeardownBlocksLateCommits(unittest.TestCase):
                                          "pin bound", "reservation and timeout", "disable paths",
                                          "armed events", "pin bound counts new fbs", "dark head relit",
                                          "accepted configuration and events", "concurrent sink change",
-                                         "accepted by the failed commit")):
+                                         "accepted by the failed commit", "sink change during the disable",
+                                         "cursor move on a deferred flip", "one completion per event")):
                 with self.subTest(what):
                     run = subprocess.run([str(exe), str(case)], capture_output=True, text=True)
                     self.assertEqual(run.returncode, 0, run.stderr)

@@ -454,7 +454,9 @@ class TestDevLoopScripts(unittest.TestCase):
             kept.append(kept[0].read_text() if kept[0].exists() else None)
             return proc
 
-        with mock.patch.object(subprocess, "run", run), mock.patch.dict(os.environ, env or {}):
+        with mock.patch.object(subprocess, "run", run), mock.patch.dict(os.environ):
+            os.environ.pop("NV_RS_DEV_RELOAD_NO_DRM_ROLLBACK", None)
+            os.environ.update(env or {})
             proc, calls = self.exercise_reload("nvidia-modeset", persisted=True, setup=setup,
                                                display_failure=("nvidia_rs_modeset", modeset_rc))
         loads = [line.split()[1].rsplit("/", 2)[-2:] for line in proc.stdout.splitlines()
@@ -465,14 +467,14 @@ class TestDevLoopScripts(unittest.TestCase):
         old, new, saved_dir = "ab" * 20, "cd" * 20, "nvidia-rs-dev-reload"
         for name, current, saved, want in (
                 ("rebuilt, copy kept", new, old, [saved_dir, "nvidia_rs_drm.ko"]),
-                ("same build", old, None, [".", "nvidia_rs_drm.ko"]),
-                ("same build, stale copy", old, new, [".", "nvidia_rs_drm.ko"])):
+                ("same build", old, None, [saved_dir, "nvidia_rs_drm.ko"]),
+                ("same build, stale copy", old, new, [saved_dir, "nvidia_rs_drm.ko"])):
             with self.subTest(name):
                 proc, calls, loads, kept = self.reload_display(old, current, saved)
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertEqual(loads, [want])
-                self.assertNotIn("no file matches", proc.stderr)
-                self.assertEqual(kept, old if want[0] == saved_dir else current)
+                self.assertNotIn("no rollback copy", proc.stderr)
+                self.assertEqual(kept, old)
                 self.assertIn("service:start nvidia-persistenced", calls)
 
     def test_no_matching_drm_copy_refuses_before_any_unload(self):
