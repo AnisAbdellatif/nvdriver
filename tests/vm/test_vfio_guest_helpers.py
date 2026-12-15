@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import gzip
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1499,6 +1501,36 @@ class SignalPolicyTests(unittest.TestCase):
             self.assertEqual(len(terms), 1)  # the timeout path's stop is the only one
             os.kill(cm.exception.pid, 9)
 
+    def test_timed_out_host_step_kills_the_whole_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pidf = Path(td) / "child.pid"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                vfio.sh(f"sleep 30 & echo $! > {pidf}; wait", timeout=0.5)
+            child = int(pidf.read_text())
+            for _ in range(50):
+                try:
+                    os.kill(child, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                os.kill(child, 9)
+                self.fail("the forked command outlived the timed-out host step")
+
+    def test_unwritable_stderr_does_not_skip_the_final_report(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+
+            class Broken:
+                def write(self, *_a):
+                    raise OSError(5, "I/O error")
+
+                def flush(self):
+                    raise OSError(5, "I/O error")
+            with mock.patch.object(sys, "stderr", Broken()):
+                vfio.run_lifecycle(p / "r.json", "i", {}, lambda: {"passed": True, "booted": True})
+            self.assertEqual(json.loads((p / "r.json").read_text())["state"], "passed")
+
     def test_stuck_host_step_is_errored_and_keeps_the_lock_fd(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             lockish = os.open(td, os.O_RDONLY | os.O_DIRECTORY)
@@ -1510,7 +1542,8 @@ class SignalPolicyTests(unittest.TestCase):
                 return made[-1]
             try:
                 with mock.patch.object(vfio, "HOST_STEP_FDS", [lockish]), mock.patch.object(vfio, "HOST_STEP_KILL_WAIT_S", 0.2), \
-                        mock.patch.object(vfio.subprocess, "Popen", spy), mock.patch.object(real, "kill", lambda self_: None):
+                        mock.patch.object(vfio.subprocess, "Popen", spy), mock.patch.object(real, "kill", lambda self_: None), \
+                        mock.patch.object(vfio.os, "killpg", lambda *_a: None):
                     with self.assertRaises(vfio.HostStepStuck) as cm:
                         vfio.sh("sleep 20", timeout=0.2)
                 self.assertIsInstance(cm.exception, vfio.QemuStillRunning)  # lifecycle: errored, workspace kept

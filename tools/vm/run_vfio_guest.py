@@ -118,11 +118,14 @@ def sh(cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedP
     bounded time; a step that survives the KILL (stuck in the kernel) raises HostStepStuck with its
     PID while its inherited lock fds keep the PCI lock held."""
     proc = subprocess.Popen(cmd, shell=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            pass_fds=tuple(HOST_STEP_FDS))
+                            pass_fds=tuple(HOST_STEP_FDS), start_new_session=True)
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        proc.kill()
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # the shell forks its commands: kill the whole group
+        except OSError:
+            proc.kill()
         try:
             proc.communicate(timeout=HOST_STEP_KILL_WAIT_S)
         except subprocess.TimeoutExpired:
@@ -883,7 +886,7 @@ class HostStepStuck(QemuStillRunning):
     """A host step (unbind/bind write) survived its KILL: it is stuck in the kernel and, holding the
     lock fds, keeps the PCI lock for as long as it lives."""
     def __init__(self, pid: int, cmd: str) -> None:
-        super().__init__(pid, f"host step stuck in the kernel, PID {pid} ({cmd[:80]}); it still holds the PCI lock")
+        super().__init__(pid, f"host step stuck in the kernel, PID {pid} ({cmd[:80]}); its lock fds (if the lock was taken) keep the PCI lock held")
 
 class Workspace:
     """The private per-run directory; kept (never removed) while QEMU may still be using it."""
@@ -990,7 +993,10 @@ def run_lifecycle(
     elif state == "errored":
         out["error"] = "the guest run ended before the boot marker" if not fields.get("booted", True) else "run errored"
     # The outcome reaches stderr first, so a failed publish (ENOSPC, EIO) cannot hide a live QEMU's PID.
-    print(f"{tool}: final state {state!r}" + (f": {out['error']}" if out.get("error") else ""), file=sys.stderr, flush=True)
+    try:
+        print(f"{tool}: final state {state!r}" + (f": {out['error']}" if out.get("error") else ""), file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # a closed or full stderr must not skip the report
     try:
         publish_json(report_out, out, tool)
     except Exception as pub_exc:
