@@ -544,7 +544,8 @@ def main(argv: list[str] | None = None) -> int:
         s_log_path = ROOT / f"reports/vfio-parity-run-{tag}-stock.log"
         r_rep_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.json"
         r_log_path = ROOT / f"reports/vfio-parity-run-{tag}-rust.log"
-        if any(_aliases(out_path, q) for q in (s_rep_path, s_log_path, r_rep_path, r_log_path)):
+        protected = [s_rep_path, s_log_path, r_rep_path, r_log_path] + ([Path(args.romfile)] if args.romfile else [])
+        if any(_aliases(out_path, q) for q in protected):
             ap.error(f"-o {out_path} would overwrite a live run report/log")
         s_rep, s_log = run_vfio_arm(
             "stock",

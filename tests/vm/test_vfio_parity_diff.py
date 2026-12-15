@@ -327,6 +327,15 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertIn(vdiff.HWMON_END, r.stdout)
         self.assertEqual(r.returncode, 7)
 
+    def test_live_mode_refuses_output_aliasing_romfile(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rom = Path(td) / "vbios.rom"
+            rom.write_bytes(b"ROM")
+            with mock.patch.object(vdiff, "run_vfio_arm") as arm, self.assertRaises(SystemExit):
+                vdiff.main(["--romfile", str(rom), "-o", str(rom)])
+            arm.assert_not_called()
+            self.assertEqual(rom.read_bytes(), b"ROM")
+
     def test_run_vfio_arm_ignores_stale_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rep = Path(td) / "r.json"
