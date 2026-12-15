@@ -1510,6 +1510,8 @@ fi
     init_path = fs / "init"
     init_path.write_text(init_script)
     init_path.chmod(0o755)
+    if not shutil.which("cpio"):  # in the pipeline below a missing cpio would leave an empty archive and exit 0
+        raise FileNotFoundError("cpio is required to build the initramfs")
     sh(f"(cd {shlex.quote(str(fs))} && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -n -1 > {shlex.quote(str(initramfs_path))})")
     return stock
 

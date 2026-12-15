@@ -1250,13 +1250,25 @@ class CodeRabbitShortWriteQuoteTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     vfio.run_qemu_streaming([sys.executable, "-c", "print('hello world')"], Path(td) / "l.log", 5.0, digest=d)
             self.assertEqual(d.hexdigest(), hashlib.sha256((Path(td) / "l.log").read_bytes()).hexdigest())
+    def test_missing_cpio_is_an_error_not_an_empty_initramfs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            with mock.patch.object(vfio, "sh") as sh_, mock.patch.object(vfio, "stage_busybox"), \
+                    mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
+                    mock.patch.object(vfio.shutil, "which", lambda n: None), \
+                    mock.patch.object(vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)):
+                with self.assertRaisesRegex(FileNotFoundError, "cpio"):
+                    vfio.build_initramfs("true", "", "rust", out, out / "i.gz", out / "vmlinuz")
+            sh_.assert_not_called()
+
     def test_initramfs_cpio_command_quotes_paths(self) -> None:
         cmds = []
         with tempfile.TemporaryDirectory(prefix="a b ") as td:
             out = Path(td)
             with mock.patch.object(vfio, "sh", lambda c, *a, **k: cmds.append(c)), mock.patch.object(
                 vfio, "stage_busybox"
-            ), mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), mock.patch.object(
+            ), mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
+                    mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/cpio"), mock.patch.object(
                 vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)
             ):
                 vfio.build_initramfs("true", "", "rust", out, out / "i r.gz", out / "vmlinuz")
