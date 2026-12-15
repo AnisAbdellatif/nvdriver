@@ -3105,7 +3105,7 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct nv_rs_gem_object *nv_gem;
 	u64 pitch, size;
-	int ret;
+	int idx, ret;
 
 	if (!args->width || !args->height || !args->bpp)
 		return -EINVAL;
@@ -3113,12 +3113,16 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	pitch = ALIGN((u64)args->width * DIV_ROUND_UP(args->bpp, 8), 256);
 	size = PAGE_ALIGN(pitch * args->height);
 
+	/* Unplug waits for this section, so the allocation cannot land on a replacement GPU. */
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
 	/* In-kernel DRM clients (e.g. fbdev=1 via drm_client_open, which has
 	 * file_priv->filp == NULL) require kernel vmap(); back them with scannable
 	 * page-backed sysmem since direct BAR1 kernel vmaps return -EOPNOTSUPP (#1525). */
 	nv_gem = nv_rs_gem_create_nvkms(
 		nv_dev, size, 0, 0,
 		(!file_priv || !file_priv->filp) ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U);
+	drm_dev_exit(idx);
 	if (IS_ERR(nv_gem))
 		return PTR_ERR(nv_gem);
 

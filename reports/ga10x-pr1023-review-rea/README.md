@@ -91,8 +91,10 @@ work on hardware that is gone, and the next GPU at the same address must not run
 
 - chip word 0 mask `0xfd000000`, word 1 mask `0x3ef`: `_nv030372rm`, reads the fuse at `0x21c04`.
 - word 1 mask `0x89f8f800` (0xbf53cb), word 2 mask `0x3e0` (0xbf5210): `_nv030371rm`, reads the fuse at `0x820c04`.
+  Bit 31 of word 1 is GB10B (HAL index 63), so GB10B reads the fuse like GA10x, AD10x and GB20x.
 - word 2 mask `0xc00` (GB20B/GB20C, 0xbf51fd): `.text+0xbf2a10`, returns 1.
 - everything else (GA100, GH100, GB100, GB102, GB110, GB112): `.text+0xbfb400`, returns 0.
 
-`never_has_display` is this last group. Runtime PM and the hardware facts use it. The boot memory layout does not: its
+`never_has_display` is this last group. Only the display capability reported to KMS (`query_gpu_hw_facts`) uses it;
+runtime PM does not look at it. The boot memory layout does not: its
 `has_display` input is unchanged by this PR.

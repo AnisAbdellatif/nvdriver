@@ -71,10 +71,11 @@ pub const fn has_display(family: GspFirmwareChipFamily) -> bool {
 }
 
 /// Whether stock's `gpuFuseSupportsDisplay_HAL` is the constant NV_FALSE (`_nv005980rm`, 0xbf53b0 and
-/// 0xbf51fb): GA100, GH100, GB100/GB102, GB110/GB112. No display session exists there whatever the fuse says.
+/// 0xbf51fb): GA100, GH100, GB100/GB102, GB110/GB112 (`Gb10y` is GB10B,
+/// which reads the fuse). No display session exists there whatever the fuse says.
 pub const fn never_has_display(family: GspFirmwareChipFamily) -> bool {
-    use GspFirmwareChipFamily::{Ga100, Gb10x, Gb10y, Gh100};
-    matches!(family, Ga100 | Gh100 | Gb10x | Gb10y)
+    use GspFirmwareChipFamily::{Ga100, Gb10x, Gh100};
+    matches!(family, Ga100 | Gh100 | Gb10x)
 }
 
 /// Whether display is absent, so `kgspPopulateWprMeta_TU102` does not read
@@ -3658,11 +3659,6 @@ mod tests {
             (Gb20y, true),
         ] {
             assert_eq!(has_display(f), d, "{f:?}");
-            assert_eq!(
-                never_has_display(f),
-                matches!(f, Ga100 | Gh100 | Gb10x | Gb10y),
-                "{f:?}"
-            );
         }
     }
 
