@@ -958,6 +958,12 @@ def file_sha256(path: Optional[str]) -> Optional[str]:
         return None
 
 
+def workload_hashes(cmd: str) -> Dict[str, Optional[str]]:
+    """SHA-256 of every regular file under /repo that `--cmd` names (the script or binary it runs); files
+    it only imports or loads are not hashed."""
+    names = sorted(set(re.findall(r"/repo/[^\s'\"();|&:]+", cmd)))
+    return {n: h for n in names if (h := file_sha256(str(ROOT / n.removeprefix("/repo/"))))}
+
 def root_refusal() -> Optional[str]:
     if os.geteuid() == 0:
         return None
@@ -2333,7 +2339,6 @@ def _main(flag: SignalFlag) -> int:
     # device's sysfs directory, handed to QEMU), not only the requested BDFs.
     plans = validate_vfio_targets(bdfs, force_unbind=args.force_unbind)
     lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
-    workload = args.cmd.split()[0] if args.cmd.split() else ""
     base = {
         "bdf": bdfs[0] if len(bdfs) == 1 else ",".join(bdfs),
         "bdfs": bdfs,
@@ -2359,7 +2364,7 @@ def _main(flag: SignalFlag) -> int:
             "hole64_gb": hole64_gb,
             "pcie_switch": bool(use_pcie_switch(bdfs)),
             "kernel_sha256": file_sha256(str(vmlinuz_path)),
-            "workload_sha256": file_sha256(str(ROOT / workload.removeprefix("/repo/"))) if workload.startswith("/repo/") else None,
+            "workload_sha256": workload_hashes(args.cmd),
         },
     }
 

@@ -1687,6 +1687,16 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 rec = vfio.stage_stock_modules(None, "no-such-kernel", root / "dst")
             self.assertEqual((rec["source"], rec["dir"], list(rec["modules"])), ("default", str(d), ["nvidia.ko"]))
 
+    def test_workload_hashes_cover_every_repo_file_the_command_names(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "tools").mkdir()
+            (root / "tools/a.py").write_bytes(b"A")
+            with mock.patch.object(vfio, "ROOT", root):
+                got = vfio.workload_hashes('(\nLD=/usr/lib python3 /repo/tools/a.py "$X" /repo/gone; echo /repo/tools\n)')
+            import hashlib
+            self.assertEqual(got, {"/repo/tools/a.py": hashlib.sha256(b"A").hexdigest()})
+
     def test_the_guest_loads_only_staged_stock_modules(self) -> None:
         import inspect
         src = inspect.getsource(vfio.build_initramfs)
