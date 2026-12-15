@@ -2820,7 +2820,8 @@ static bool nv_rs_fb_has_scanout_source(const struct nv_rs_drm_device *nv_dev,
 		return false;
 	if (virtual_only)
 		return true;
-	return by_address ? g->kms_mem->is_vidmem != 0 : g->kms_mem->rm_ctxdma_handle != 0U;
+	return by_address ? g->kms_mem->is_vidmem && g->kms_mem->vram_offset != 0ULL
+			  : g->kms_mem->rm_ctxdma_handle != 0U;
 }
 
 static int nv_rs_plane_atomic_check(struct drm_plane *plane,
@@ -4057,9 +4058,11 @@ static void nv_rs_gem_retire_bar1_revoker(struct drm_framebuffer *fb)
 	mutex_unlock(&mem->bar1_revoke_lock);
 }
 
-/* A leaked device keeps the framebuffers its CRTCs pin (active, pending, in flight) and those
- * plane state still references when drm_atomic_helper_shutdown() did not disable the planes.
- * Their BAR1 revokers must not outlive this module; the framebuffers themselves are kept. */
+/* A leaked device keeps the framebuffers its CRTCs pin (active, in flight) and those plane
+ * state still references when drm_atomic_helper_shutdown() did not disable the planes.  Both
+ * callers quiesce the CRTCs first, which drops pending fbs; they are walked anyway so a caller
+ * that skips the quiesce cannot leave one behind.  Their BAR1 revokers must not outlive this
+ * module; the framebuffers themselves are kept. */
 static void nv_rs_drm_retire_leaked_revokers(struct nv_rs_drm_device *nv_dev)
 {
 	struct drm_plane *plane;

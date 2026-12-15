@@ -2902,6 +2902,9 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 
 	if (!dev || !out_conns || !out_count || max_conns == 0)
 		return -EINVAL;
+	/* A session kept past GPU removal holds a dead RM client: no RM call through it. */
+	if (READ_ONCE(dev->gpu_removed))
+		return -ENODEV;
 
 	head_mask = (dev->num_heads >= 32) ? 0xffffffffU : ((1U << dev->num_heads) - 1U);
 
@@ -3073,6 +3076,8 @@ static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (!dev || !buf || !out_len || buf_len < 128)
 		return -EINVAL;
 	*out_len = 0;
+	if (READ_ONCE(dev->gpu_removed))
+		return -ENODEV;
 
 	if (dev->rm_disp_ready && dev->has_physical_connectors) {
 		edid = kzalloc(sizeof(*edid), GFP_KERNEL);
@@ -5053,7 +5058,7 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, b
 	u32 pwr = on ? 1U : 0U;
 	u32 st;
 
-	if (!dev || !dev->h_client || dpy_id == 0)
+	if (!dev || !dev->h_client || dpy_id == 0 || READ_ONCE(dev->gpu_removed))
 		return -ENODEV;
 	memset(params, 0, sizeof(params));
 	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
@@ -5865,13 +5870,15 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 	/* A Blackwell Window surface descriptor with address 0 is invalid. Refuse it before
 	 * anything is submitted: returning 0 here would let DRM swap the active fb and drop the
-	 * pin on the surface the Window is still scanning. */
+	 * pin on the surface the Window is still scanning.  A vidmem entry without a VRAM offset
+	 * (an import RM could not resolve) has no surface either: fb_offset alone would make the
+	 * Window scan whatever VRAM sits at that absolute offset. */
 	if (will_flip && dev->caps.window_channel_class >= 0xc97eU) {
 		bool pvid = commit->primary_mem ? (commit->primary_mem->is_vidmem != 0) : false;
 		u64 paddr = pvid ? (commit->primary_mem->vram_offset + commit->fb_offset)
 				 : (commit->primary_dma_addr + commit->fb_offset);
 
-		if (paddr == 0ULL)
+		if (paddr == 0ULL || (pvid && commit->primary_mem->vram_offset == 0ULL))
 			return -EINVAL;
 	}
 	/* Before C97E the Window reads the surface only through a ContextDMA: a primary with
@@ -6497,7 +6504,7 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	if (out_crc)
 		*out_crc = 0;
 	hs = &dev->heads[head];
-	if (!dev->disp_bar0 || !dev->hw_channels_ready ||
+	if (READ_ONCE(dev->gpu_removed) || !dev->disp_bar0 || !dev->hw_channels_ready ||
 	    !hs->crc_notifier_ready || !hs->crc_notifier_buf.cpu_va)
 		return -ENODEV;
 	words = kmalloc_array(336u, sizeof(u32), GFP_KERNEL);

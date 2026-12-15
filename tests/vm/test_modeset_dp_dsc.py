@@ -2804,6 +2804,7 @@ int main(void) {{
 #include <stdbool.h>
 #include <string.h>
 #include <time.h>
+#define READ_ONCE(x) (x)
 
 typedef uint8_t u8;
 typedef uint32_t u32;

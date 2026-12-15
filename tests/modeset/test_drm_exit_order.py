@@ -274,6 +274,58 @@ int main(void) {
 """
 
 
+REMOVED_IOCTL_HARNESS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef uint8_t u8;
+#define __user
+#define READ_ONCE(x) (x)
+#define NV_KMS_H_DISP_COMMON 0x73U
+#define NV0073_CMD_SPECIFIC_SET_MONITOR_POWER 0x00730295U
+struct nv_rs_modeset_file { int unused; };
+struct nv_rs_kms_ioctl_params { uint64_t address; u32 size; };
+struct nv_rs_kms_device { bool gpu_removed, hw_channels_ready; char *disp_bar0; u32 h_client; };
+static struct nv_rs_kms_device dev;
+static int locked, closes, reads, rm_calls, nv_rs_kms_lock;
+static char bar0[16];
+#define mutex_lock(m) ((void)(m), locked++)
+#define mutex_unlock(m) ((void)(m), locked--)
+static u32 readl(const char *a) { (void)a; reads++; return 0; }
+static unsigned long copy_from_user(void *d, const void *s, unsigned long n) { memset(d, 0, n); (void)s; return 0; }
+static unsigned long copy_to_user(void *d, const void *s, unsigned long n) { (void)d; (void)s; (void)n; return 0; }
+static int nv_rs_nvkms_validate_check_lut_notifier(uint64_t a, u32 sz, u32 x, u32 y, u32 z) {
+    (void)a; (void)sz; (void)x; (void)y; (void)z; return 0;
+}
+static bool nv_rs_modeset_has_disp_head(struct nv_rs_modeset_file *f, u32 a, u32 b, u32 c) {
+    (void)f; (void)a; (void)b; (void)c; return true;
+}
+static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h, void *a, void *b, void *c,
+                                          struct nv_rs_kms_device **out) {
+    (void)f; (void)h; (void)a; (void)b; (void)c; *out = &dev; return true;
+}
+static void kms_close_device(struct nv_rs_kms_device *d) { assert(d == &dev && locked == 0); closes++; }
+static u32 kms_rm_control(u32 c, u32 h, u32 cmd, void *p, u32 n) { (void)c; (void)h; (void)cmd; (void)p; (void)n; rm_calls++; return 0; }
+%s
+int main(void) {
+    struct nv_rs_modeset_file f;
+    struct nv_rs_kms_ioctl_params p = { .address = 0x1000, .size = 20 };
+    dev = (struct nv_rs_kms_device){ .gpu_removed = true, .hw_channels_ready = true, .disp_bar0 = bar0, .h_client = 9 };
+    assert(nv_rs_modeset_check_lut_notifier(&f, &p) == -ENODEV);
+    assert(reads == 0 && closes == 1 && locked == 0);
+    assert(kms_set_monitor_power_gsp(&dev, 1, false) == -ENODEV && rm_calls == 0);
+    /* The same session before removal still reaches the hardware and RM. */
+    dev.gpu_removed = false;
+    assert(nv_rs_modeset_check_lut_notifier(&f, &p) == 0 && reads == 2 && closes == 2);
+    assert(kms_set_monitor_power_gsp(&dev, 1, false) == 0 && rm_calls == 1);
+    return 0;
+}
+"""
+
+
 class GpuRemovalLeak(unittest.TestCase):
     """A session or DRM device leaked at GPU removal or module exit is never reused or called back."""
 
@@ -307,6 +359,29 @@ class GpuRemovalLeak(unittest.TestCase):
         self.assertNotIn("if (!kms_dev->disp_bar0 ||", self.src)
         self.assertIn("if (!kms_dev->gpu_removed && kms_dev->disp_bar0 && kms_dev->cursor_ready[req.head] &&",
                       self.src)
+
+    def test_removed_session_ioctl_and_rm_helpers_run_without_hardware(self):
+        import subprocess
+        import tempfile
+
+        def fn(sig):
+            start = self.src.index(sig)
+            return self.src[start:self.src.index("\n}", start) + 2]
+
+        body = "\n".join((fn("static long nv_rs_modeset_check_lut_notifier("),
+                          fn("static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool on)\n{")))
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "removed_ioctl"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                           input=REMOVED_IOCTL_HARNESS.replace("%s", body), text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+        # The read-only RM helpers refuse a removed session before their first RM call.
+        for sig, first_rm in (("static int kms_query_connectors(", "kms_rm_control("),
+                              ("static int kms_get_edid(", "kms_rm_control(")):
+            helper = fn(sig)
+            self.assertLess(helper.index("if (READ_ONCE(dev->gpu_removed))\n\t\treturn -ENODEV;"),
+                            helper.index(first_rm), sig)
+        self.assertIn("if (READ_ONCE(dev->gpu_removed) || !dev->disp_bar0", fn("static int kms_get_crc32("))
 
     def test_close_of_a_removed_gpu_session_touches_no_hardware(self):
         close = func(self.src, "kms_close_device")
@@ -457,9 +532,9 @@ class KmsCommitScanoutContract(unittest.TestCase):
     def test_unscannable_blackwell_primary_rejected_before_any_submission(self):
         c = self.commit
         self.assertNotIn("out_cursor_imm", c)
-        reject = c.find("if (paddr == 0ULL)")
+        reject = c.find("if (paddr == 0ULL || (pvid && commit->primary_mem->vram_offset == 0ULL))")
         self.assertNotEqual(reject, -1)
-        self.assertIn("return -EINVAL", c[reject:reject + 60])
+        self.assertIn("return -EINVAL", c[reject:reject + 100])
         self.assertLess(reject, c.find("nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 256U)"))
         self.assertLess(reject, c.find("/* 1. Full Core modeset"))
 

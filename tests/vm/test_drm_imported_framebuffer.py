@@ -34,7 +34,7 @@ struct drm_gem_object { u64 size; int refs; };
 struct drm_framebuffer { struct drm_gem_object *obj[4]; };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
-struct nv_rs_kms_memory { u32 rm_ctxdma_handle; uint8_t is_vidmem; };
+struct nv_rs_kms_memory { u32 rm_ctxdma_handle; uint8_t is_vidmem; u64 vram_offset; };
 struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct sg_table *import_sgt;
                           struct nv_rs_kms_memory *kms_mem; };
 #define NV_RS_KMS_CONN_HDMI 2
@@ -121,7 +121,7 @@ static void check_no_scanout_source(void) {
  * C97E a native primary needs VRAM (flush passes its offset) and an import one segment.  A
  * device with only virtual connectors (no Window class, KMS programs no Window) accepts both. */
 static void check_pre_c97e(u32 window_class, bool is_virtual, bool imported, u32 ctxdma, bool vidmem,
-                           int primary_error) {
+                           u64 vram_offset, int primary_error) {
     /* KMS types its virtual fallback DP (kms_query_connectors) and marks it is_virtual. */
     struct drm_device dev = { .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID}, .nv.caps = {window_class},
                               .nv.num_connectors = 1,
@@ -129,7 +129,7 @@ static void check_pre_c97e(u32 window_class, bool is_virtual, bool imported, u32
     struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
     struct scatterlist sg = {.len = 8192};
     struct sg_table sgt = {.nents = 1, .sgl = &sg};
-    struct nv_rs_kms_memory mem = {ctxdma, vidmem};
+    struct nv_rs_kms_memory mem = {ctxdma, vidmem, vidmem ? vram_offset : 0};
     struct nv_rs_gem_object native = {.base.size = 8192};
     struct nv_rs_gem_object buf = {.base.size = 8192, .kind = imported ? NV_RS_GEM_DMABUF : 0, .import_sgt = &sgt,
                                    .kms_mem = imported ? NULL : &mem};
@@ -147,16 +147,17 @@ static void check_pre_c97e(u32 window_class, bool is_virtual, bool imported, u32
     free(fb);
 }
 int main(void) {
-    check_pre_c97e(0xc67e, false, true, 0, true, -EINVAL);
-    check_pre_c97e(0xc67e, false, false, 0, true, -EINVAL);
-    check_pre_c97e(0xc67e, false, false, 0x1234, false, 0);
-    check_pre_c97e(0, true, true, 0, false, 0);
-    check_pre_c97e(0, true, false, 0, false, 0);
-    check_pre_c97e(0xc67e, true, true, 0, false, 0);
-    check_pre_c97e(0xc97e, false, false, 0x1234, false, -EINVAL);
-    check_pre_c97e(0xc97e, false, false, 0, true, 0);
-    check_pre_c97e(0xc97e, false, true, 0, false, 0);
-    check_pre_c97e(0xc97e, true, false, 0, false, 0);
+    check_pre_c97e(0xc67e, false, true, 0, true, 0x100000, -EINVAL);
+    check_pre_c97e(0xc67e, false, false, 0, true, 0x100000, -EINVAL);
+    check_pre_c97e(0xc67e, false, false, 0x1234, false, 0, 0);
+    check_pre_c97e(0, true, true, 0, false, 0, 0);
+    check_pre_c97e(0, true, false, 0, false, 0, 0);
+    check_pre_c97e(0xc67e, true, true, 0, false, 0, 0);
+    check_pre_c97e(0xc97e, false, false, 0x1234, false, 0, -EINVAL);
+    check_pre_c97e(0xc97e, false, false, 0, true, 0x100000, 0);
+    check_pre_c97e(0xc97e, false, false, 0, true, 0, -EINVAL); /* vidmem RM could not place */
+    check_pre_c97e(0xc97e, false, true, 0, false, 0, 0);
+    check_pre_c97e(0xc97e, true, false, 0, false, 0, 0);
     check_no_scanout_source();
     check(1, 2, 4096, 8192, true, 0, -EINVAL);
     check(2, 2, 4096, 8192, true, 0, -EINVAL);
