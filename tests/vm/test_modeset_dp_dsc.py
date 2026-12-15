@@ -2426,6 +2426,12 @@ static inline void list_del_init(struct list_head *e) {{
     if (e->next && e->prev) {{ e->next->prev = e->prev; e->prev->next = e->next; }}
     INIT_LIST_HEAD(e);
 }}
+static inline void list_splice_init(struct list_head *l, struct list_head *h) {{
+    while (l->next && l->next != l) {{ struct list_head *e = l->next; list_del_init(e); list_add_tail(e, h); }}
+}}
+static inline void kms_release_retained_mem_list(struct list_head *l) {{ /* frees in the driver */
+    while (l->next && l->next != l) list_del_init(l->next);
+}}
 static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define list_for_each_entry(pos, head, member) \\
@@ -2454,6 +2460,7 @@ struct nv_rs_kms_retained_session {{
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
+    struct list_head retained_mem_list;
 }};
 struct nv_rs_kms_head_state {{
     int vblank_enabled, hw_vblank_seq;
@@ -2490,7 +2497,8 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_retained_session *session_retention;
     int hotplug_irq_slot;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
-    struct list_head mem_list;
+    struct list_head mem_list, retained_mem_list;
+    int retained_mem_lock;
     int fb_slot_ida;
     int scanout_bind_lock;
 }};
@@ -3235,6 +3243,12 @@ static inline void list_del_init(struct list_head *e) {{
     if (e->next && e->prev) {{ e->next->prev = e->prev; e->prev->next = e->next; }}
     INIT_LIST_HEAD(e);
 }}
+static inline void list_splice_init(struct list_head *l, struct list_head *h) {{
+    while (l->next && l->next != l) {{ struct list_head *e = l->next; list_del_init(e); list_add_tail(e, h); }}
+}}
+static inline void kms_release_retained_mem_list(struct list_head *l) {{ /* frees in the driver */
+    while (l->next && l->next != l) list_del_init(l->next);
+}}
 static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
 #define container_of_var(ptr, var, member) ((typeof(var))((char *)(ptr) - ((char *)&(var)->member - (char *)(var))))
 #define list_for_each_entry(pos, head, member) \\
@@ -3292,6 +3306,7 @@ struct nv_rs_kms_retained_session {{
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
+    struct list_head retained_mem_list;
 }};
 struct nv_rs_kms_gpu_caps {{
     u32 gpu_id, max_heads, max_sors, max_windows, generic_page_kind, page_kind_generation, sector_layout;
@@ -3327,7 +3342,8 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_retained_session *session_retention;
     int hotplug_irq_slot;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
-    struct list_head mem_list;
+    struct list_head mem_list, retained_mem_list;
+    spinlock_t retained_mem_lock;
     int fb_slot_ida;
     mutex_t scanout_bind_lock;
 }};
