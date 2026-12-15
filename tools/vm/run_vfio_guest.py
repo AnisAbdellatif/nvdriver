@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import atexit
 import json
 import lzma
 import os
@@ -22,6 +23,7 @@ import re
 import select
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -688,12 +690,33 @@ def output_refusal(path: Path) -> Optional[str]:
     return None
 
 
-def path_inside(path: Path, root: Path) -> bool:
-    """Lexical or symlink-resolved containment (a rebuild of `root` replaces symlinks in it)."""
-    for r in (Path(os.path.abspath(root)), root.resolve()):
-        if Path(os.path.abspath(path)).is_relative_to(r) or path.resolve().is_relative_to(r):
-            return True
-    return False
+def open_output(path: Path) -> int:
+    """Open `path` for writing, checking and truncating the opened file itself (no path re-use).
+
+    O_NOFOLLOW refuses a symlink at the leaf; the checks run on the fd, so a file swapped in
+    after the early `output_refusal` pre-check cannot be truncated unless it is a marked,
+    unlinked regular file or empty. Callers write through the returned fd, never by name.
+    """
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    except OSError as exc:
+        raise ValueError(f"{path}: cannot open as an output ({exc.strerror})") from exc
+    try:
+        st = os.fstat(fd)
+        why = None
+        if not stat.S_ISREG(st.st_mode):
+            why = "is not a regular file"
+        elif st.st_nlink > 1:
+            why = "is hard-linked elsewhere"
+        elif st.st_size > 0 and OUTPUT_MARKER.encode() not in os.pread(fd, 512, 0):
+            why = "exists and was not produced by this tool (move or delete it first)"
+        if why:
+            raise ValueError(f"{path}: {why}")
+        os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def parse_suite_summaries(text: str) -> List[Dict[str, Any]]:
@@ -886,9 +909,14 @@ def stage_stock_kmods(stock_kmods_dir: Path, dst_dir: Path) -> bool:
     nvidia_ko = resolve_host_kmod(stock_kmods_dir, "nvidia.ko")
     if nvidia_ko is None:
         return False
+    uvm_ko = resolve_host_kmod(stock_kmods_dir, "nvidia-uvm.ko")
+    for ko in (nvidia_ko, uvm_ko):
+        # A link could point at data outside the chosen directory; its bytes would be copied
+        # into the initramfs and read as a module. Refuse before anything is staged.
+        if ko is not None and (ko.is_symlink() or not ko.is_file()):
+            raise ValueError(f"{ko}: stock module must be a regular file, not a link")
     dst_dir.mkdir(parents=True, exist_ok=True)
     stage_kmod(nvidia_ko, dst_dir, "nvidia")
-    uvm_ko = resolve_host_kmod(stock_kmods_dir, "nvidia-uvm.ko")
     if uvm_ko is not None:
         stage_kmod(uvm_ko, dst_dir, "nvidia-uvm")
     return True
@@ -1313,7 +1341,7 @@ def run_qemu_streaming(
     chunks: List[bytes] = []
     timed_out = False
     deadline = time.monotonic() + timeout
-    with log_out.open("wb", buffering=0) as log_f:
+    with os.fdopen(open_output(log_out), "wb", buffering=0) as log_f:
         log_f.write(f"# {OUTPUT_MARKER}\n".encode())
         proc = subprocess.Popen(
             list(cmd),
@@ -1622,7 +1650,7 @@ def run_self_check() -> int:
             timeout=5.0,
         )
         _check(not timed_out and rc == 0 and "line1" in out and "line2" in out, "streaming normal exit")
-        _check(stream_log.read_text() == out, "streaming log matches captured output")
+        _check(stream_log.read_text() == f"# {OUTPUT_MARKER}\n" + out, "streaming log is the marker then the captured output")
 
         timeout_log = Path(td) / "timeout.log"
         out_t, rc_t, timed_out_t = run_qemu_streaming(
@@ -1739,8 +1767,12 @@ def main() -> int:
         return 1
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
-    out_dir = OUT / tag
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # Private per-run workspace (0700, outside the 9p-exported checkout): the initramfs, the
+    # staged stock modules and the PR3 table live here only for this run, so nothing is
+    # shared with a concurrent run or readable by a later guest, and no path in it can be
+    # redirected by a checkout writer. Only the log and report are published.
+    out_dir = Path(tempfile.mkdtemp(prefix=f"nv-rs-vfio-{tag}-"))
+    atexit.register(shutil.rmtree, out_dir, ignore_errors=True)
     initramfs_path = out_dir / "initramfs.cpio.gz"
     log_out = Path(args.log_out) if args.log_out else ROOT / f"reports/vfio-guest-{tag}.log"
     report_out = Path(args.report_out) if args.report_out else ROOT / f"reports/vfio-guest-{tag}.json"
@@ -1748,12 +1780,8 @@ def main() -> int:
         ap.error("--log-out and --report-out must name different files")
     for opt, out in (("--log-out", log_out), ("--report-out", report_out)):
         why = output_refusal(out)
-        if why is None and path_inside(out, out_dir / "root"):
-            why = f"lies inside the guest root {out_dir / 'root'}, which is rebuilt on every run"
         if why:
             ap.error(f"{opt} {out}: {why}")
-    if args.stock_kmods_dir and path_inside(Path(args.stock_kmods_dir), out_dir / "root"):
-        ap.error(f"--stock-kmods-dir {args.stock_kmods_dir} lies inside the guest root, which is rebuilt before it is read")
     log_out.parent.mkdir(parents=True, exist_ok=True)
     report_out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1784,7 +1812,6 @@ def main() -> int:
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     if os.environ.get("NV_RS_VM_CPU") is None:
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
-    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
     companions: Dict[str, List[str]] = {}
     if args.with_companions:
         for bdf in bdfs:
@@ -1804,7 +1831,7 @@ def main() -> int:
     acpi_ssdt: Optional[Path] = None
     if args.acpi_pr3:
         acpi_ssdt = out_dir / "pr3-ssdt.aml"
-        acpi_ssdt.write_bytes(build_pr3_ssdt_aml())
+        acpi_ssdt.write_bytes(build_pr3_ssdt_aml())  # private 0700 dir: nobody else can pre-place a link
 
     qemu_cmd = build_qemu_cmd(
         bdfs,
@@ -1826,6 +1853,13 @@ def main() -> int:
         why = output_refusal(out_path)
         if why:
             raise SystemExit(f"{opt} {out_path}: {why}")
+    try:
+        report_fd = open_output(report_out)  # held across the run: written by fd, never by name again
+    except ValueError as exc:
+        raise SystemExit(f"--report-out {exc}")
+    # Everything that can fail on the host side (staging, SSDT, QEMU layout, outputs) is done
+    # before the first unbind, so a refusal never leaves a GPU detached from its host driver.
+    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
     t0 = time.monotonic()
     out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout))
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
@@ -1861,7 +1895,8 @@ def main() -> int:
         "suite_result": suite_json,
         "log": str(log_out),
     }
-    report_out.write_text(json.dumps(report, indent=2) + "\n")
+    with os.fdopen(report_fd, "w") as report_f:
+        report_f.write(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
     return 0 if passed else 1
 

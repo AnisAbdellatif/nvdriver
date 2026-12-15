@@ -740,15 +740,66 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         src = inspect.getsource(vfio.main)
         self.assertIn('"_nv_rs_output": f"run_vfio_guest {OUTPUT_MARKER}"', src)
 
-    def test_path_inside_is_lexical_and_resolved(self) -> None:
+    def test_open_output_checks_the_opened_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
-            (p / "root").mkdir()
-            (p / "ext").mkdir()
-            (p / "root/bin").symlink_to(p / "ext")
-            self.assertTrue(vfio.path_inside(p / "root/bin/serial.log", p / "root"))
-            self.assertTrue(vfio.path_inside(p / "ext/x", p / "ext"))
-            self.assertFalse(vfio.path_inside(p / "ok.log", p / "root"))
+            victim = p / "victim"
+            victim.write_text("precious")
+            (p / "link").symlink_to(victim)  # swapped in after the pre-check
+            with self.assertRaises(ValueError):
+                vfio.open_output(p / "link")
+            self.assertEqual(victim.read_text(), "precious")
+            (p / "hard").hardlink_to(victim)
+            with self.assertRaises(ValueError):
+                vfio.open_output(p / "hard")
+            self.assertEqual(victim.read_text(), "precious")
+            (p / "foreign").write_text("user data")
+            with self.assertRaises(ValueError):
+                vfio.open_output(p / "foreign")
+            self.assertEqual((p / "foreign").read_text(), "user data")
+            (p / "own").write_text(f"# {vfio.OUTPUT_MARKER}\nold\n")
+            fd = vfio.open_output(p / "own")
+            os.close(fd)
+            self.assertEqual((p / "own").read_text(), "")
+            os.close(vfio.open_output(p / "new"))
+            self.assertTrue((p / "new").is_file())
+
+    def test_stage_stock_kmods_refuses_linked_module(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "secret").write_bytes(b"not a module")
+            src = p / "src"
+            src.mkdir()
+            (src / "nvidia.ko").symlink_to(p / "secret")
+            with self.assertRaises(ValueError):
+                vfio.stage_stock_kmods(src, p / "dst")
+            self.assertFalse((p / "dst").exists())
+
+    def test_streaming_log_refuses_swapped_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "victim").write_text("precious")
+            (p / "s.log").symlink_to(p / "victim")
+            with self.assertRaises(ValueError):
+                vfio.run_qemu_streaming([sys.executable, "-c", "print(1)"], p / "s.log", 5.0)
+            self.assertEqual((p / "victim").read_text(), "precious")
+
+    def test_main_uses_private_run_dir_not_checkout(self) -> None:
+        import inspect
+        src = inspect.getsource(vfio.main)
+        self.assertIn("tempfile.mkdtemp(", src)
+        self.assertNotIn("OUT / tag", src)  # nothing staged under the exported checkout
+        self.assertIn("open_output(report_out)", src)
+        self.assertNotIn("report_out.write_text", src)
+        # no host-side step that can fail may run after the first unbind
+        bind = src.rindex("ensure_all_vfio_bound(")
+        for later in ("build_initramfs(", "build_pr3_ssdt_aml(", "build_qemu_cmd(", "open_output(report_out)"):
+            self.assertLess(src.index(later), bind, later)
+
+    def test_self_check_passes(self) -> None:
+        r = subprocess.run([sys.executable, str(ROOT / "tools/vm/run_vfio_guest.py"), "--self-check"],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_suite_summaries_accept_whitespace_and_require_every_passed_true(self) -> None:
         text = 'noise\n{"passed": false}\n{ "passed" : true }\n{not json}\n{"other": 1}\n'
