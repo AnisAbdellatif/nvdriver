@@ -349,7 +349,7 @@ def diff_nested(
         normalized = re.sub(r"\[\d+\]", "", path)  # list indices are not part of a field name
         dotted = f".{normalized}."
         if leaf_only:  # a timing field itself, never a count below it (`elapsed_ms.iterations`)
-            return next((vf for vf in sorted(volatile) if normalized == vf or normalized.endswith(f".{vf}")), None)
+            return next((vf for vf in sorted(volatile) if prefix == vf or prefix.endswith(f".{vf}")), None)
         return next((vf for vf in sorted(volatile) if f".{vf}." in dotted), None)
 
     def text_allowed(entry: str, *values: Any) -> bool:
@@ -588,12 +588,12 @@ def compare_artifacts(
     stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END, True))
     rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END, True))
     for arm, log in (("stock", stock_log), ("rust", rust_log)):
-        h = next(iter(HWMON_TO_RE.findall(log)[-1:]), None)  # the probe runs after the workload: its record is the last
+        h = next(iter(HWMON_TO_RE.findall(log[log.rfind(HWMON_END) + 1:] if HWMON_END in log else "")[-1:]), None)  # the record after the probe block, never one the workload printed  # the probe runs after the workload: its record is the last
         if h is None:  # the probe always prints it: a missing or garbled record is not "no timeouts"
             block_strict.append({"field": f"hwmon.timeouts.{arm}", "problem": "the NV_PARITY_HWMON_TIMEOUTS record is missing or malformed"})
         elif int(h) != 0:  # a hung read is dropped from the block: name it, never read it as a missing channel
             block_strict.append({"field": f"hwmon.timeouts.{arm}", "problem": f"{h} hwmon read(s) timed out in the guest"})
-        m = next(iter(SMI_RC_RE.findall(log)[-1:]), None)
+        m = next(iter(SMI_RC_RE.findall(log[log.rfind(SMI_XML_END) + 1:] if SMI_XML_END in log else "")[-1:]), None)
         if m is None:
             block_strict.append({"field": f"smi.rc.{arm}", "problem": "the NV_PARITY_SMI_RC record is missing or malformed"})
         elif int(m) != 0:  # nvidia-smi failed or timed out in the guest: say why the XML is empty

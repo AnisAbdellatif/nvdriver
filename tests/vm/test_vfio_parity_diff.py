@@ -1701,6 +1701,8 @@ class LastRoundTests(unittest.TestCase):
         self.assertTrue(res["passed"], res["strict_diffs"])  # a scalar timing difference is drift
         res = self._cmp(suite({"iterations": 1}) + _smi_block("1 MHz"), suite({"iterations": 2}) + _smi_block("1 MHz"))
         self.assertFalse(res["passed"])  # a count below elapsed_ms is not
+        res = self._cmp(suite([5]) + _smi_block("1 MHz"), suite([7]) + _smi_block("1 MHz"))
+        self.assertFalse(res["passed"])  # nor a value inside a timing array
 
     def test_untagged_hwmon_readings_are_refused_with_several_gpus_in_either_arm(self) -> None:
         a, b = ("00000000:01:00.0", "A"), ("00000000:02:00.0", "B")
@@ -1725,6 +1727,13 @@ class LastRoundTests(unittest.TestCase):
             res = self._cmp(bad, bad)
             self.assertFalse(res["passed"], what)
             self.assertTrue(any("missing or malformed" in d.get("problem", "") for d in res["strict_diffs"]), what)
+
+    def test_a_record_the_workload_printed_does_not_stand_in_for_the_probe_record(self) -> None:
+        log = "NV_PARITY_SMI_RC=0\nNV_PARITY_HWMON_TIMEOUTS=0\nPASS a ok\n" + _smi_block("1 MHz").replace("NV_PARITY_SMI_RC=0\n", "") + _HW.replace(
+            "NV_PARITY_HWMON_TIMEOUTS=0\n", "")
+        res = self._cmp(log, log)
+        self.assertFalse(res["passed"])
+        self.assertEqual(sum("missing or malformed" in d.get("problem", "") for d in res["strict_diffs"]), 4)
 
     def test_a_passed_report_from_a_runner_that_exited_nonzero_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as td:
