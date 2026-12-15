@@ -524,9 +524,9 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertIn("smi.driver_version.stock", [d["field"] for d in res["strict_diffs"]])
 
     def test_power_state_timestamp_and_pstate_range_value_lists(self) -> None:
-        for path_dict in ({"gpu_power_readings": {"power_state": "P%s"}}, {"power_readings": {"power_state": "P%s"}}):
-            def mk(n):
-                return {k: {kk: vv % n for kk, vv in v.items()} for k, v in path_dict.items()}
+        for group in ("gpu_power_readings", "power_readings"):
+            def mk(n, group=group):
+                return {group: {"power_state": f"P{n}"}}
             self.assertEqual(vdiff.diff_nested(mk("0"), mk("8"))[0], [])
             self.assertTrue(vdiff.diff_nested(mk("0"), mk("garbage"))[0])
         for bad in ("P16", "P32", "P99"):  # only P0..P15 exist
