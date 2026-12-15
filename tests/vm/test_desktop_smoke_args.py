@@ -24,6 +24,12 @@ def main():
             cp = run(*args)
             if not (cp.returncode == 2 and "--card must come before positional arguments" in cp.stderr):
                 raise SystemExit((args, cp))
+        for args in (["--card", f"{NO}/a", "--card", f"{NO}/b"], [f"--card={NO}/a", f"--card={NO}/b"],
+                     ["--card", f"{NO}/a", f"--card={NO}/b"], ["--connector", "DP-1", "--connector", "DP-2"],
+                     ["--connector=DP-1", "--connector", "DP-2"]):
+            cp = run(*args)
+            if not (cp.returncode == 2 and "given twice" in cp.stderr and cp.stdout == ""):
+                raise SystemExit((args, cp))
         for args in (["--card"], ["--card="], ["--connector"], ["--bogus"], ["a", "b", "c"]):
             cp = run(*args)
             if not (cp.returncode == 2 and cp.stdout == ""):
@@ -31,6 +37,9 @@ def main():
         # accepted forms parse to the node and connector that were named
         cp = run("--card", f"{NO}/card1", "--connector", "DP-2", f"{NO}/modeset")
         if not (cp.returncode == 0 and cp.stdout == f"card={NO}/card1 connector=DP-2 modeset={NO}/modeset\n"):
+            raise SystemExit(cp)
+        cp = run(f"--card={NO}/card1", "--connector=DP-2")
+        if not (cp.returncode == 0 and cp.stdout == f"card={NO}/card1 connector=DP-2 modeset=\n"):
             raise SystemExit(cp)
         cp = run(f"{NO}/card1", f"{NO}/modeset")
         if not (cp.stdout == f"card={NO}/card1 connector= modeset={NO}/modeset\n"):

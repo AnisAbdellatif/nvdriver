@@ -14,14 +14,15 @@ FIXTURE = r'''
 #include <fcntl.h>
 #include <string.h>
 #include <errno.h>
-static const char *opened[64];
+#include <stdio.h>
+static char opened[64][256];
 static int nopened;
 static char card_file[64], ms_file[64], other_card_file[64];
 static int guarded_open(const char *path, int flags, ...) {
     /* nothing here may reach a real node: device paths are redirected to temporary files or fail */
     assert(strncmp(path, "/sys/", 5) != 0);
     assert(nopened < 64);
-    opened[nopened++] = path;
+    snprintf(opened[nopened++], sizeof(opened[0]), "%s", path);   /* a copy: callers' buffers die */
     if (!strcmp(path, "/dev/dri/card0") && card_file[0]) return open(card_file, flags);
     if (!strcmp(path, "/dev/dri/card1") && other_card_file[0]) return open(other_card_file, flags);
     if (!strcmp(path, "/dev/nvidia-rs-modeset") && ms_file[0]) return open(ms_file, flags);
@@ -37,6 +38,7 @@ static int mock_ioctl(int fd, unsigned long op, ...);
 #undef open
 
 static int ioctl_count, nvkms_calls;
+static uint32_t dev_gpu_id = 7;
 static const char *drv_name = "nvidia-drm";
 static int all_disconnected, active_encoder, grow_modes = 1, both_connected, dev_info_fail, nvkms_cmd4_seen;
 static uint32_t atomic_plane;
@@ -104,7 +106,7 @@ static int mock_ioctl(int fd, unsigned long op, ...) {
     } else if (op == DRM_IOCTL_NVIDIA_GET_DEV_INFO) {
         struct drm_nvidia_get_dev_info_params *q = arg;
         if (dev_info_fail) return -1;
-        q->gpu_id = 7; q->supports_alloc = q->supports_sync_fd = q->supports_semsurf = 1;
+        q->gpu_id = dev_gpu_id; q->supports_alloc = q->supports_sync_fd = q->supports_semsurf = 1;
     } else if (op == NVKMS_IOCTL_IOWR) {
         nvkms_calls++;
         struct nv_rs_nvkms_ioctl_params *q = arg;
@@ -181,19 +183,27 @@ int main(void) {
         {
             struct smoke_result t = {0};
             t.open_drm = 1; t.gpu_id_known = 1; t.gpu_id = 7;
-            assert(live_nvkms_refusal(&t, 0, 1) == NULL);             /* the good bare run */
-            assert(live_nvkms_refusal(&t, 1, 1) != NULL);             /* a named card, connector or node */
-            assert(live_nvkms_refusal(&t, 0, 2) != NULL);             /* more than one GPU */
-            assert(live_nvkms_refusal(&t, 0, -1) != NULL);            /* PCI read error */
-            assert(live_nvkms_refusal(&t, 0, 0) != NULL);             /* a real GPU the census did not see */
+            /* exactly two pairs run: real GPU (known, nonzero id) with one function, virtual device with none */
+            assert(live_nvkms_refusal(&t, 0, 1) == NULL);             /* real + 1 */
+            assert(live_nvkms_refusal(&t, 0, 0) != NULL);             /* real + 0: a GPU the census did not see */
+            assert(live_nvkms_refusal(&t, 0, 2) != NULL);             /* real + 2 */
+            assert(live_nvkms_refusal(&t, 0, -1) != NULL);            /* census error */
+            assert(live_nvkms_refusal(&t, 1, 1) != NULL);             /* named card, connector or node */
             t.gpu_id = 0;
-            assert(live_nvkms_refusal(&t, 0, 0) == NULL);             /* the virtual device, no PCI function */
+            assert(virtual_device(&t));
+            assert(live_nvkms_refusal(&t, 0, 0) == NULL);             /* virtual + 0 */
+            assert(live_nvkms_refusal(&t, 0, 1) != NULL);             /* virtual + 1: a real GPU may be NVKMS device 0 */
+            assert(live_nvkms_refusal(&t, 0, 2) != NULL);
+            assert(live_nvkms_refusal(&t, 0, -1) != NULL);
             assert(live_nvkms_refusal(&t, 1, 0) != NULL);
-            t.gpu_id_known = 0;
-            assert(live_nvkms_refusal(&t, 0, 0) != NULL && !virtual_device(&t));   /* GET_DEV_INFO failed */
-            t.gpu_id_known = 1; t.open_drm = 0;
-            assert(live_nvkms_refusal(&t, 0, 1) != NULL);
+            t.gpu_id_known = 0;                                        /* GET_DEV_INFO failed: unknown, never virtual */
+            assert(!virtual_device(&t));
+            assert(live_nvkms_refusal(&t, 0, 0) != NULL && live_nvkms_refusal(&t, 0, 1) != NULL);
+            t.gpu_id_known = 1; t.gpu_id = 7; t.open_drm = 0;
+            assert(live_nvkms_refusal(&t, 0, 1) != NULL);             /* the DRM node was not opened */
         }
+        assert(smoke_exit_code(1, 1, 0) == 0 && smoke_exit_code(0, 1, 1) == 3);
+        assert(smoke_exit_code(0, 1, 0) == 1 && smoke_exit_code(0, 0, 1) == 1);
         /* PCI census: NVIDIA display-class functions only; any read error is -1 */
         assert(mkdtemp(root));
         {
@@ -229,6 +239,10 @@ int main(void) {
             char *named[] = {"smoke", "--card", "/dev/dri/card1"};
             char *conn[] = {"smoke", "--connector", "DP-2"};
             char *pos[] = {"smoke", "/dev/dri/card0", "/dev/nvidia-rs-modeset"};
+            char *pos1[] = {"smoke", "/dev/dri/card1"};
+            char *card_eq[] = {"smoke", "--card=/dev/dri/card1"};
+            char *conn_eq[] = {"smoke", "--connector=DP-2"};
+            char *blank_pos[] = {"smoke", ""};
             int fdt;
             assert(mkdtemp(one));
             snprintf(p, sizeof(p), "%s/0000:01:00.0", one); mkdir(p, 0700);
@@ -246,28 +260,42 @@ int main(void) {
 #define RUN(av, n) (nopened = ioctl_count = nvkms_calls = 0, desktop_smoke_main(n, av))
 #define OPENED(path) ({ int c_ = 0; for (int k_ = 0; k_ < nopened; k_++) c_ += !strcmp(opened[k_], path); c_; })
             pci_devices_root = one;
-            /* good bare run: the card and the NVKMS node */
+#define NVKMS_OPENS() (OPENED("/dev/nvidia-rs-modeset") + OPENED("/dev/nvidia-modeset"))
+            /* good bare run (real GPU, one function): the card and the NVKMS node */
             RUN(bare, 1);
             assert(OPENED("/dev/dri/card0") >= 1 && OPENED("/dev/nvidia-rs-modeset") >= 1 && nvkms_calls > 0);
-            /* NVKMS node lost: no permission check, and no other node tried in its place */
+            /* virtual device (gpu_id 0): runs with no PCI function, is refused with one */
+            dev_gpu_id = 0;
+            { char empty[] = "./pci0-XXXXXX"; assert(mkdtemp(empty)); pci_devices_root = empty;
+              RUN(bare, 1); assert(nvkms_calls > 0);
+              pci_devices_root = one; RUN(bare, 1); assert(NVKMS_OPENS() == 0 && nvkms_calls == 0); }
+            dev_gpu_id = 7;
+            pci_devices_root = one;
+            /* NVKMS node lost: the stock node is tried as before (candidate order), but no permission check and no
+             * open of an empty path follow */
             { char save[64]; snprintf(save, sizeof(save), "%s", ms_file); ms_file[0] = 0;
-              RUN(bare, 1); assert(OPENED("/dev/nvidia-rs-modeset") == 1 && nvkms_calls == 0 && OPENED("") == 0);
+              RUN(bare, 1);
+              assert(OPENED("/dev/nvidia-rs-modeset") == 1 && OPENED("/dev/nvidia-modeset") == 1 && nvkms_calls == 0 && OPENED("") == 0);
               snprintf(ms_file, sizeof(ms_file), "%s", save); }
             /* foreign driver (an AMD/Intel node answers the private ioctls too): the node is opened, one ioctl, exit 1 */
             drv_name = "amdgpu";
             assert(RUN(bare, 1) == 1);
-            assert(ioctl_count == 1 && nvkms_calls == 0 && OPENED("/dev/nvidia-rs-modeset") == 0 && nopened == 1);
+            assert(ioctl_count == 1 && nvkms_calls == 0 && NVKMS_OPENS() == 0 && nopened == 1);
             drv_name = "nvidia-drm";
-            /* a named card, a named connector and positional nodes: DRM checks only, no NVKMS node */
+            /* every way to name a card, connector or node: DRM checks only, no NVKMS node, never exit 0 */
             RUN(named, 3); assert(OPENED("/dev/dri/card1") >= 1 && OPENED("/dev/dri/card0") == 0);
-            assert(OPENED("/dev/nvidia-rs-modeset") == 0 && OPENED("/dev/nvidia-modeset") == 0 && nvkms_calls == 0);
-            RUN(conn, 3); assert(OPENED("/dev/nvidia-rs-modeset") == 0 && OPENED("/dev/nvidia-modeset") == 0 && nvkms_calls == 0);
-            assert(RUN(pos, 3) == 1); assert(OPENED("/dev/nvidia-rs-modeset") == 0 && nvkms_calls == 0);
+            assert(NVKMS_OPENS() == 0 && nvkms_calls == 0);
+            RUN(card_eq, 2); assert(OPENED("/dev/dri/card1") >= 1 && NVKMS_OPENS() == 0 && nvkms_calls == 0);
+            RUN(conn, 3); assert(NVKMS_OPENS() == 0 && nvkms_calls == 0);
+            RUN(conn_eq, 2); assert(NVKMS_OPENS() == 0 && nvkms_calls == 0);
+            RUN(pos1, 2); assert(OPENED("/dev/dri/card1") >= 1 && NVKMS_OPENS() == 0 && nvkms_calls == 0);
+            assert(RUN(pos, 3) != 0); assert(NVKMS_OPENS() == 0 && nvkms_calls == 0);
+            RUN(blank_pos, 2); assert(NVKMS_OPENS() == 0 && nvkms_calls == 0);   /* an empty positional still names a node */
             /* census failure and two GPUs: no NVKMS node */
             pci_devices_root = "/nonexistent/pci";
-            RUN(bare, 1); assert(OPENED("/dev/nvidia-rs-modeset") == 0 && nvkms_calls == 0);
+            RUN(bare, 1); assert(NVKMS_OPENS() == 0 && nvkms_calls == 0);
             pci_devices_root = root;                                  /* two NVIDIA display functions */
-            RUN(bare, 1); assert(OPENED("/dev/nvidia-rs-modeset") == 0 && nvkms_calls == 0);
+            RUN(bare, 1); assert(NVKMS_OPENS() == 0 && nvkms_calls == 0);
             pci_devices_root = one;
             /* the card cannot be opened: nothing else is */
             card_file[0] = 0;
@@ -275,19 +303,19 @@ int main(void) {
             snprintf(card_file, sizeof(card_file), "%s", cardt);
             /* the GET_DEV_INFO ioctl fails: no NVKMS node */
             dev_info_fail = 1; RUN(bare, 1); dev_info_fail = 0;
-            assert(OPENED("/dev/nvidia-rs-modeset") == 0 && nvkms_calls == 0);
+            assert(NVKMS_OPENS() == 0 && nvkms_calls == 0);
             /* run_live_part itself: refusal is final, a missing NVKMS node skips the permission check */
             {
                 struct smoke_result m;
                 memset(&m, 0, sizeof(m));
                 m.open_drm = 1; m.gpu_id_known = 1; m.gpu_id = 7; m.dpy_id = 0x103; m.dpy_conn_roundtrip = 1;
                 nopened = nvkms_calls = 0;
-                run_live_part(-1, tmpl, 1, 1, 1, &m);
+                run_live_part(-1, tmpl, 1, 1, &m);
                 assert(nopened == 0 && nvkms_calls == 0 && !m.modeset_path[0]);
                 nopened = 0; m.modeset_path[0] = 0;
-                run_live_part(-1, "./no-such-ms-node", 0, 1, 1, &m);   /* NVKMS node cannot be opened */
+                run_live_part(-1, "./no-such-ms-node", 0, 1, &m);   /* NVKMS node cannot be opened */
                 assert(nvkms_calls == 0 && !m.modeset_path[0] && !m.drm_permissions && OPENED("") == 0 && nopened == 1);
-                run_live_part(-1, tmpl, 0, 1, 1, &m);
+                run_live_part(-1, tmpl, 0, 1, &m);
                 assert(nvkms_calls > 0 && !strcmp(m.modeset_path, tmpl));
             }
 #undef RUN
@@ -295,21 +323,7 @@ int main(void) {
         }
         unlink(tmpl);
     }
-    /* permission target: only an ID resolved from DRM, never a literal fallback */
-    {
-        struct smoke_result d = {0};
-        d.dpy_id = 0x10;
-        assert(permission_dpy_id(&d, 0, NULL) == 0x10);      /* unfiltered, no route: first resolvable connector */
-        assert(permission_dpy_id(&d, 1, "") == 0x10);
-        assert(permission_dpy_id(&d, 0, "DP-1") == 0);        /* filtered without a verified route */
-        assert(permission_dpy_id(&d, 1, "DP-1") == 0);        /* filtered, ID does not round-trip */
-        d.dpy_conn_roundtrip = 1;
-        assert(permission_dpy_id(&d, 1, "DP-1") == 0x10);
-        assert(permission_dpy_id(&d, 0, "DP-1") == 0);
-        d.dpy_id = 0;
-        assert(permission_dpy_id(&d, 1, NULL) == 0);          /* nothing resolved: skip, no ID 1 */
-        assert(check_drm_permissions(-1, "/nonexistent", 0) == 0);
-    }
+    assert(check_drm_permissions(-1, "/nonexistent", 0) == 0);    /* never a guessed display ID */
     all_disconnected = 1;
     struct smoke_result empty = {0};
     assert(!check_resources_and_connector(-1, &empty, NULL));

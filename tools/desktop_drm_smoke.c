@@ -11,13 +11,18 @@
  * Usage:
  *   desktop-drm-smoke [--connector <name>] [drm_card_path [modeset_dev_path]]
  *   desktop-drm-smoke --card <path> [--connector <name>] [modeset_dev_path]
+ * A modeset_dev_path argument is accepted but never opened: any run that names a node, card or connector skips NVKMS.
  * Checked by every run: the DRM node named (or /dev/dri/card0), if it is the NVIDIA DRM driver (any other driver
- * stops the run with exit 1 before a private ioctl is sent). The live NVKMS part (modeset, permission grant) runs
- * only for the bare run (no option, no node): NVKMS device 0 cannot be tied to a DRM node, so with --card,
- * --connector or a positional node it is skipped with the reason on stderr and the run fails; the bare run needs
- * GET_DEV_INFO to succeed and the NVIDIA display functions in /sys/bus/pci/devices to be read completely (one, or
- * none with the virtual device).
+ * stops the run with exit 1 before a private ioctl is sent; one DRM check, the dmabuf re-import, can open
+ * /dev/nvidiactl). The live NVKMS part (modeset, permission grant) runs only for the bare run (no option, no
+ * node): NVKMS device 0 cannot be tied to a DRM node. It needs GET_DEV_INFO to succeed and a complete PCI census
+ * (/sys/bus/pci/devices) of NVIDIA display functions that matches the device: none for the virtual device
+ * (gpu_id 0), exactly one for a real GPU; anything else is refused.
+ * Exit: 0 all checks passed; 3 every DRM check passed and NVKMS was skipped by that gate (always so for --card,
+ * --connector or a positional node: read the per-check JSON); 2 bad arguments; 1 anything else.
  */
+
+#define SMOKE_EXIT_DRM_ONLY 3
 
 #include <drm/drm.h>
 #include <dirent.h>
@@ -325,6 +330,7 @@ struct smoke_result {
 	int atomic_modeset_vblank;
 	int drm_permissions;
 	int modeset_ioctl;
+	int nvkms_skipped; /* the gate refused the live NVKMS part (not a failure of an NVKMS check) */
 
 	char driver_name[64];
 	char modeset_path[64];
@@ -1388,15 +1394,6 @@ out_dumb:
 
 static int nvkms_call(int ms_fd, uint32_t cmd, void *buf, uint32_t sz);
 
-/* Display ID the permission check may use, or 0 to skip it. Always an ID resolved from DRM. Unfiltered runs use the
- * first listed connector if its ID resolves (even with no connected route); a --connector run needs a verified route. */
-static uint32_t permission_dpy_id(const struct smoke_result *r, int conn_ok, const char *want_connector)
-{
-	if (want_connector && want_connector[0] != '\0')
-		return (conn_ok && r->dpy_conn_roundtrip) ? r->dpy_id : 0;
-	return r->dpy_id;
-}
-
 static int check_drm_permissions(int drm_fd, const char *ms_path, uint32_t dpy_id)
 {
 	struct drm_nvidia_grant_permissions_params gp;
@@ -1495,7 +1492,6 @@ static uint32_t nvkms_first_connected_conn(int ms_fd, uint32_t dev_h, uint32_t d
 	return found;
 }
 
-/* NVIDIA DRM cards (cardN, not cardN-<connector>) under root. */
 /* PCI devices root; a variable only so a test can point it at a temporary tree */
 static const char *pci_devices_root = "/sys/bus/pci/devices";
 
@@ -1558,9 +1554,10 @@ bad:
 
 /*
  * The gate in front of the live NVKMS part (modeset, permission grant). NVKMS device 0 cannot be tied to a DRM
- * node, so the part runs only for the bare run (no --card, --connector or node argument), when GET_DEV_INFO
- * succeeded on the NVIDIA DRM node and the NVIDIA display functions on the PCI bus were read completely: one, or
- * none with the virtual device. A named card, connector or node gets no live NVKMS part.
+ * node, so the part runs only for the bare run (no --card, --connector or node argument) and only for one of two
+ * pairs: the virtual device (GET_DEV_INFO answered gpu_id 0) with no NVIDIA display function on the PCI bus, or a
+ * real GPU (known, nonzero gpu_id) with exactly one. Anything else, including a census that could not be read
+ * completely, is refused.
  */
 static const char *live_nvkms_refusal(const struct smoke_result *r, int named, int nvidia_gpus)
 {
@@ -1572,11 +1569,9 @@ static const char *live_nvkms_refusal(const struct smoke_result *r, int named, i
 		return "GET_DEV_INFO failed on the DRM node";
 	if (nvidia_gpus < 0)
 		return "the PCI devices could not be read completely";
-	if (nvidia_gpus > 1)
-		return "more than one NVIDIA GPU is present and the NVKMS device cannot be tied to the DRM node";
-	if (nvidia_gpus == 0 && !virtual_device(r))
-		return "a real GPU answered but no NVIDIA display function was found on the PCI bus";
-	return NULL;
+	if (virtual_device(r))
+		return nvidia_gpus == 0 ? NULL : "the virtual device, but an NVIDIA display function is on the PCI bus";
+	return nvidia_gpus == 1 ? NULL : "a real GPU, but the NVIDIA display functions on the PCI bus are not exactly one";
 }
 
 static int check_modeset_ioctl(const char *override_path, int drm_fd,
@@ -2418,13 +2413,12 @@ out:
 	return ok;
 }
 
-static void run_live_part(int fd, const char *ms_override, int named, int conn_ok, int nvidia_gpus,
-			  struct smoke_result *r)
+static void run_live_part(int fd, const char *ms_override, int named, int nvidia_gpus, struct smoke_result *r)
 {
 	const char *refusal = live_nvkms_refusal(r, named, nvidia_gpus);
-	uint32_t perm_dpy;
 
 	if (refusal) {
+		r->nvkms_skipped = 1;
 		fprintf(stderr, "skipping the NVKMS modeset and permission checks: %s\n", refusal);
 		return;
 	}
@@ -2433,11 +2427,16 @@ static void run_live_part(int fd, const char *ms_override, int named, int conn_o
 		fprintf(stderr, "no NVKMS node could be opened: skipping the permission check\n");
 		return;
 	}
-	perm_dpy = permission_dpy_id(r, conn_ok, NULL);
-	if (perm_dpy)
-		r->drm_permissions = check_drm_permissions(fd, r->modeset_path, perm_dpy);
+	if (r->dpy_id)
+		r->drm_permissions = check_drm_permissions(fd, r->modeset_path, r->dpy_id);
 	else
-		fprintf(stderr, "no verified display ID from DRM: skipping the permission check\n");
+		fprintf(stderr, "no display ID from DRM: skipping the permission check\n");
+}
+
+/* 3: every DRM check passed and the gate skipped NVKMS (a named card, connector or node, or an unsafe host) */
+static int smoke_exit_code(int passed, int drm_passed, int nvkms_skipped)
+{
+	return passed ? 0 : (drm_passed && nvkms_skipped) ? SMOKE_EXIT_DRM_ONLY : 1;
 }
 
 int main(int argc, char **argv)
@@ -2446,11 +2445,12 @@ int main(int argc, char **argv)
 	const char *ms_override = NULL;
 	const char *want_connector = NULL;
 	int card_explicit = 0;
+	int connector_seen = 0;
 	int pos = 0;
 	int i;
 	struct smoke_result r;
 	int fd;
-	int passed;
+	int passed, drm_passed;
 
 	for (i = 1; i < argc; i++) {
 		if ((strcmp(argv[i], "--card") == 0 || strncmp(argv[i], "--card=", 7) == 0) && pos > 0) {
@@ -2458,6 +2458,16 @@ int main(int argc, char **argv)
 			fprintf(stderr, "--card must come before positional arguments\n");
 			return 2;
 		}
+		if ((strcmp(argv[i], "--card") == 0 || strncmp(argv[i], "--card=", 7) == 0) && card_explicit) {
+			fprintf(stderr, "--card given twice\n");
+			return 2;
+		}
+		if ((strcmp(argv[i], "--connector") == 0 || strncmp(argv[i], "--connector=", 12) == 0) && connector_seen) {
+			fprintf(stderr, "--connector given twice\n");
+			return 2;
+		}
+		if (strcmp(argv[i], "--connector") == 0 || strncmp(argv[i], "--connector=", 12) == 0)
+			connector_seen = 1;
 		if (strcmp(argv[i], "--card") == 0) {
 			if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
 				fprintf(stderr, "missing argument for --card\n");
@@ -2539,7 +2549,7 @@ int main(int argc, char **argv)
 		r.unique_id = check_unique_id(fd, drm_path, &r);
 		r.gem_export_dmabuf = check_gem_export_dmabuf(fd, drm_path);
 		r.atomic_modeset_vblank = check_atomic_modeset_vblank(fd, &r);
-		run_live_part(fd, ms_override, card_explicit || pos > 0 || want_connector != NULL, conn_ok,
+		run_live_part(fd, ms_override, card_explicit || pos > 0 || want_connector != NULL,
 			      count_nvidia_display_functions(pci_devices_root), &r);
 		close(fd);
 	} else {
@@ -2562,9 +2572,9 @@ int main(int argc, char **argv)
 		  r.crtc_crc32 &&
 		  r.unique_id &&
 		  r.gem_export_dmabuf &&
-		  r.atomic_modeset_vblank &&
-		  r.drm_permissions &&
-		  r.modeset_ioctl);
+		  r.atomic_modeset_vblank);
+	drm_passed = passed;
+	passed = passed && r.drm_permissions && r.modeset_ioctl;
 
 	printf("{\"passed\": %s, \"drm_path\": ", passed ? "true" : "false");
 	print_json_escaped(drm_path);
@@ -2627,5 +2637,5 @@ int main(int argc, char **argv)
 	       r.drm_permissions ? "true" : "false",
 	       r.modeset_ioctl ? "true" : "false");
 
-	return passed ? 0 : 1;
+	return smoke_exit_code(passed, drm_passed, r.nvkms_skipped);
 }
