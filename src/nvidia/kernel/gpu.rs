@@ -2636,53 +2636,6 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume_finish(storage: *mut Kernel
     }
 }
 
-/// RTD3 dynamic runtime resume (`nv_pmops_runtime_resume`), committing immediately.
-/// Returns `1` when caller must restore D0 and restart runtime engines if
-/// `out_flags & PM_RESUME_FLAG_RESTART_RUNTIME`, then call
-/// `nv_rs_gpu_pm_runtime_resume_finish` on success only; `0` for no-op, or `< 0`.
-/// On `1`, `out_gpu_id` (if non-null) receives the PCI gpu_id.
-/// # Safety
-/// `storage` is a live `KernelGpu` owned by the PCI driver; out pointers are null or writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
-    storage: *mut KernelGpu,
-    out_flags: *mut u32,
-    out_gpu_id: *mut u32,
-) -> i32 {
-    unsafe {
-        if !valid(storage) {
-            return -22;
-        }
-        let state = (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire);
-        if state & (REMOVED | CLOSED) != 0 {
-            return -19;
-        }
-        match (&*ptr::addr_of!((*storage).pm)).begin_runtime_resume() {
-            RuntimeResumeDecision::Noop => {
-                if !out_flags.is_null() {
-                    ptr::write(out_flags, 0);
-                }
-                0
-            }
-            RuntimeResumeDecision::Perform { restart_runtime } => {
-                if !out_flags.is_null() {
-                    let flags = if restart_runtime {
-                        PM_RESUME_FLAG_RESTART_RUNTIME
-                    } else {
-                        0
-                    };
-                    ptr::write(out_flags, flags);
-                }
-                if !out_gpu_id.is_null() {
-                    let gpu_id = (*storage).pci_identity.map_or(0, PciIdentity::gpu_id);
-                    ptr::write(out_gpu_id, gpu_id);
-                }
-                1
-            }
-        }
-    }
-}
-
 /// Decide the RTD3 mode at probe (`rm_init_dynamic_power_management`). Returns
 /// `mode | (allow_runtime_suspend << 8)`, or `-22`.
 /// # Safety
