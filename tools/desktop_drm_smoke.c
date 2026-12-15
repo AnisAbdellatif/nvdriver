@@ -1373,6 +1373,15 @@ out_dumb:
 
 static int nvkms_call(int ms_fd, uint32_t cmd, void *buf, uint32_t sz);
 
+/* Display ID the permission check may use, or 0 to skip it. Always an ID resolved from DRM. Unfiltered runs use the
+ * first connector whose ID resolves (even with no connected route); a --connector run needs a verified route. */
+static uint32_t permission_dpy_id(const struct smoke_result *r, int conn_ok, const char *want_connector)
+{
+	if (want_connector && want_connector[0] != '\0')
+		return (conn_ok && r->dpy_conn_roundtrip) ? r->dpy_id : 0;
+	return r->dpy_id;
+}
+
 static int check_drm_permissions(int drm_fd, const char *ms_path, uint32_t dpy_id)
 {
 	struct drm_nvidia_grant_permissions_params gp;
@@ -1382,6 +1391,8 @@ static int check_drm_permissions(int drm_fd, const char *ms_path, uint32_t dpy_i
 	uint32_t st = 99, dev_h = 0, acq_dev = 0, acq_pt = 0;
 	int ok = 0;
 
+	if (dpy_id == 0) /* never a guessed display ID: the caller resolves it from DRM or skips this check */
+		return 0;
 	perm_fd = open(ms_path, O_RDWR | O_CLOEXEC);
 	acq_fd = open(ms_path, O_RDWR | O_CLOEXEC);
 	if (perm_fd < 0 || acq_fd < 0)
@@ -1398,7 +1409,7 @@ static int check_drm_permissions(int drm_fd, const char *ms_path, uint32_t dpy_i
 
 	memset(&gp, 0, sizeof(gp));
 	gp.fd = perm_fd;
-	gp.dpyId = dpy_id ? dpy_id : 1u;
+	gp.dpyId = dpy_id;
 	gp.type = 2u; /* MODESET */
 	if (ioctl(drm_fd, DRM_IOCTL_NVIDIA_GRANT_PERMISSIONS, &gp) != 0)
 		goto out;
@@ -1414,7 +1425,7 @@ static int check_drm_permissions(int drm_fd, const char *ms_path, uint32_t dpy_i
 		goto out;
 
 	memset(&rp, 0, sizeof(rp));
-	rp.dpyId = dpy_id ? dpy_id : 1u;
+	rp.dpyId = dpy_id;
 	rp.type = 2u;
 	if (ioctl(drm_fd, DRM_IOCTL_NVIDIA_REVOKE_PERMISSIONS, &rp) != 0)
 		goto out;
@@ -2373,6 +2384,7 @@ int main(int argc, char **argv)
 	fd = open(drm_path, O_RDWR | O_CLOEXEC);
 	if (fd >= 0) {
 		int conn_ok;
+		uint32_t perm_dpy;
 
 		r.open_drm = 1;
 		r.version = check_version(fd, &r);
@@ -2383,25 +2395,29 @@ int main(int argc, char **argv)
 		r.dmabuf_fence_supported = check_dmabuf_and_fence_supported(fd);
 		(void)check_gem_nvkms_prime_and_semsurf(fd, &r);
 		r.gem_usermem = check_gem_usermem(fd);
-		if (conn_ok) {
+		if (conn_ok || !want_connector || want_connector[0] == '\0')
 			r.dpy_conn_roundtrip = check_dpy_conn_roundtrip(fd, &r);
+		if (conn_ok) {
 			r.crtc_crc32 = check_crtc_crc32(fd, &r);
 		}
 		r.unique_id = check_unique_id(fd, drm_path, &r);
 		r.gem_export_dmabuf = check_gem_export_dmabuf(fd, drm_path);
 		r.atomic_modeset_vblank = check_atomic_modeset_vblank(fd, &r);
 		/* A requested connector that is absent, or whose display ID does not round-trip, must not fall through to
-		 * live NVKMS/grant operations on a fallback display ID: refuse them (both stay 0, so the run fails). */
-		if (want_connector && want_connector[0] != '\0' && !(conn_ok && r.dpy_conn_roundtrip)) {
-			fprintf(stderr, "connector '%s' has no verified display route: skipping the NVKMS modeset and "
-				"permission checks\n", want_connector);
-		} else {
+		 * live NVKMS operations: refuse the modeset (it stays 0, so the run fails). */
+		if (want_connector && want_connector[0] != '\0' && !(conn_ok && r.dpy_conn_roundtrip))
+			fprintf(stderr, "connector '%s' has no verified display route: skipping the NVKMS modeset check\n",
+				want_connector);
+		else
 			r.modeset_ioctl = check_modeset_ioctl(ms_override, fd, &r);
+		perm_dpy = permission_dpy_id(&r, conn_ok, want_connector);
+		if (perm_dpy)
 			r.drm_permissions = check_drm_permissions(
 				fd,
 				r.modeset_path[0] ? r.modeset_path : "/dev/nvidia-rs-modeset",
-				r.dpy_id);
-		}
+				perm_dpy);
+		else
+			fprintf(stderr, "no display ID resolved from DRM for the checked connector: skipping the permission check\n");
 		close(fd);
 	} else if (want_connector && want_connector[0] != '\0') {
 		fprintf(stderr, "cannot open %s: no verified display route for connector '%s', skipping the NVKMS modeset check\n",

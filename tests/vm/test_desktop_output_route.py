@@ -99,6 +99,21 @@ int main(void) {
         grow_modes = 1;
         assert(!check_resources_and_connector(-1, &other, "HDMI-A-1") && !other.connector);
     }
+    /* permission target: only an ID resolved from DRM, never a literal fallback */
+    {
+        struct smoke_result d = {0};
+        d.dpy_id = 0x10;
+        assert(permission_dpy_id(&d, 0, NULL) == 0x10);      /* unfiltered, no route: first resolvable connector */
+        assert(permission_dpy_id(&d, 1, "") == 0x10);
+        assert(permission_dpy_id(&d, 0, "DP-1") == 0);        /* filtered without a verified route */
+        assert(permission_dpy_id(&d, 1, "DP-1") == 0);        /* filtered, ID does not round-trip */
+        d.dpy_conn_roundtrip = 1;
+        assert(permission_dpy_id(&d, 1, "DP-1") == 0x10);
+        assert(permission_dpy_id(&d, 0, "DP-1") == 0);
+        d.dpy_id = 0;
+        assert(permission_dpy_id(&d, 1, NULL) == 0);          /* nothing resolved: skip, no ID 1 */
+        assert(check_drm_permissions(-1, "/nonexistent", 0) == 0);
+    }
     all_disconnected = 1;
     struct smoke_result empty = {0};
     assert(!check_resources_and_connector(-1, &empty, NULL));
