@@ -259,6 +259,21 @@ impl PmState {
         mode
     }
 
+    /// Whether VRAM in use forbids runtime suspend of an idle, powered GPU. Stock without GC6
+    /// stays in D0 above the threshold (`_nv000722rm`: `cmp %rax,0x230(%rbx); jb`) and copies
+    /// VRAM to sysmem (GCOFF) at or below it. This driver has neither GC6 nor that copy, so a
+    /// suspend would lose any VRAM that is still in use, e.g. held by a dma-buf export.
+    pub fn vram_keeps_d0(&self, used_vram_bytes: u64, active_clients: u32) -> bool {
+        if self.flags() & (PM_FLAG_SUSPENDED | PM_FLAG_RUNTIME_SUSPENDED) != 0 {
+            return false;
+        }
+        match self.evaluate_rtd3_policy(used_vram_bytes, active_clients) {
+            1 => true,                  // above the threshold
+            2 => used_vram_bytes != 0, // stock would evacuate it
+            _ => false,                 // clients: `runtime_suspend` answers -EAGAIN
+        }
+    }
+
     pub fn flags(&self) -> u32 {
         self.flags.load(Ordering::Acquire)
     }
@@ -2530,10 +2545,11 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_resume_fail(storage: *mut KernelGpu) {
 }
 
 /// RTD3 dynamic runtime suspend (`nv_pmops_runtime_suspend` -> `rm_transition_dynamic_power`).
-/// `used_vram_bytes` is the live client video-heap usage, compared against
-/// `NVreg_DynamicPowerManagementVideoMemoryThreshold` to pick self-refresh vs. evacuation.
+/// `used_vram_bytes` is the live client video-heap usage; see
+/// [`PmState::vram_keeps_d0`] for how `NVreg_DynamicPowerManagementVideoMemoryThreshold` applies.
 /// Returns `1` to perform D3hot transition, `0` for no-op, `-11` (`-EAGAIN`) if
-/// active leases hold the GPU, `-16` (`-EBUSY`) when RTD3 is disabled, or negative errno.
+/// active leases hold the GPU, `-16` (`-EBUSY`) when RTD3 is disabled or VRAM is in use, or
+/// negative errno.
 /// On `1`, `out_gpu_id` (if non-null) receives the PCI gpu_id for USERD revocation.
 /// # Safety
 /// `storage` is a live `KernelGpu` owned by the PCI driver; `out_gpu_id` is null or writable.
@@ -2559,7 +2575,9 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
             return -16;
         }
         // The PCI driver's base reference is not a client.
-        let _ = pm.evaluate_rtd3_policy(used_vram_bytes, refs.saturating_sub(1));
+        if pm.vram_keeps_d0(used_vram_bytes, refs.saturating_sub(1)) {
+            return -16;
+        }
         match pm.runtime_suspend(refs, runtime_was_active) {
             Ok(RuntimeSuspendDecision::Noop) => 0,
             Ok(RuntimeSuspendDecision::Perform) => {
@@ -2949,6 +2967,11 @@ mod pm_tests {
         assert_eq!(pm.flags() >> 16 & 3, 2);
         // A client still holding the GPU leaves no preservation mode.
         assert_eq!(pm.evaluate_rtd3_policy(0, 1), 0);
+        // VRAM in use keeps D0 on both sides of the threshold; an empty heap does not.
+        assert!(pm.vram_keeps_d0((100 << 20) + 1, 0));
+        assert!(pm.vram_keeps_d0(4096, 0));
+        assert!(!pm.vram_keeps_d0(0, 0));
+        assert!(!pm.vram_keeps_d0(4096, 1));
         assert_eq!(
             pm.runtime_suspend(1, false),
             Ok(RuntimeSuspendDecision::Perform)

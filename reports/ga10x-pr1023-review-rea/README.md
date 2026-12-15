@@ -1,0 +1,59 @@
+# RTD3 policy values and VRAM threshold (PR #1023 review, F3/F4)
+
+Original driver: 580.178.04 `nv-kernel.o_binary`, SHA-256 prefix `5269a23ffba19a17`. Evidence tags: `[A]` static
+disassembly (objdump; the REA bridge did not start in this session), `[S]` the 580.178.04 `kernel-open` sources
+(compiled into the stock module), `[N]` open-gpu-kernel-modules 580.95.05, used only to name things. Nothing here was
+observed on hardware. `nvp` is the RM private state; offsets are into it.
+
+## Default mode (`rm_init_dynamic_power_management`, 0xd74380) `[A]`: matches
+
+- regkey 3 (default): chip = `(pmc_boot_42 >> 20) & 0x3ff`; above 0x171 and (`nv_is_chassis_notebook` or
+  `nv_acpi_is_battery_present`) gives FINE (2), otherwise NEVER (d743f6..d7441f, d74690..d746ef). The third input,
+  `nv+0x289`, is the Tegra rail-gating flag and is always 0 here.
+- Any mode is forced to NEVER without `nv_dynamic_power_available` or without `_PR3` (d74439..d74464).
+- `nvp+0x238` keeps the regkey, `nvp+0x1f0` the mode; unknown values give NEVER plus a log line.
+- `nv_allow_runtime_suspend` is called only for mode FINE chosen by regkey 3 (d74507, d74658..d7466a).
+
+`rtd3_pm::rtd3_init_policy` does the same.
+
+## `_PR3` lookup `[S]`: matches
+
+`nv_init_dynamic_power_management` (`nv-pci.c`) evaluates `_PR3` on the GPU itself under a hypervisor and on the
+upstream bridge (`pci_dev->bus->self`) otherwise; `nv_acpi_power_resource_method_present` needs a package whose first
+element is a power resource or a local reference. `nv_rs_rtd3_init` / `nv_rs_acpi_pr3_present` do the same.
+
+## Video memory threshold: partly matches
+
+- Storage `[A]`: `NVreg_DynamicPowerManagementVideoMemoryThreshold` in MiB, capped at 0x400, stored in bytes at
+  `nvp+0x230` (d74483..d7449f, d745b0). Default 200 `[S]` (`nv-reg.h`). Same here.
+- Use, GPU with live clients `[A]`: `_nv000722rm` (`RmCanEnterGcxUnderGpuLock` `[N]`), 0xd73755..d737a0: without GC6
+  support (`pGpu+0x94e`) or without a configured upstream port (`nvp+0x258`), the GPU may go idle only if the used FB
+  query succeeds, `used <= nvp+0x230` (`cmp %rax,0x230(%rbx); jb` to "return false") and the GCOFF-disallow refcount
+  `nvp+0x22c` is 0. Otherwise the GPU stays in D0 and is checked again later. With GC6, VRAM self-refreshes instead.
+- `_nv000768rm` (GCx entry `[N]`), 0xd7514c..d7515b, repeats the compare and also refuses GCOFF for a threshold of 0.
+- GCOFF copies the used VRAM to system memory before power-off (FBSR `[N]`).
+
+This driver has neither GC6 nor the VRAM copy, and it suspends only with no client open. Result
+(`PmState::vram_keeps_d0`): above the threshold the GPU stays in D0, as stock without GC6. At or below it stock would
+copy and power off; this driver stays in D0 as well, because powering off would lose the contents. VRAM can be in use
+with no client, for example through a dma-buf export. So the threshold value itself does not change the outcome until
+the VRAM copy exists. With no VRAM in use the GPU suspends.
+
+## Idle delay: deliberate difference
+
+- Last close `[N]` (`os_unref_dynamic_power`, deferred idle already torn down): stock calls `nv_indicate_idle` at once.
+  `nv_indicate_idle` uses `pm_runtime_put_noidle` without autosuspend `[S]`.
+- Idle with live clients `[A]`: checks are scheduled 5 s apart (`$0x12a05f200` ns at d731e2 and d732b5), then 200 ms
+  (`$0xbebc200` ns at d73876) before idle is indicated.
+- The 500 ms autosuspend in `nv.c` is in `nv_pci_tegra_pm_init`, Tegra only `[S]`.
+
+This driver uses a 1000 ms autosuspend delay after the last close. It is a debounce, not a stock value: a suspend here
+stops the whole runtime, and a tool that opens and closes the device each second would otherwise restart it each time.
+The effect is at most one more second in D0. A refused suspend (busy lock, VRAM in use, lease held) is retried on the
+same delay, where stock re-checks every 5 s.
+
+## Fine and coarse
+
+Stock FINE can power down with idle clients; COARSE only when no client holds the GPU. This driver treats both as
+coarse (a client always keeps D0). The mode is reported as configured. The difference keeps the GPU in D0 longer and
+never suspends where stock would not.

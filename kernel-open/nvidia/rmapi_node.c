@@ -10917,6 +10917,21 @@ int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
                                               read32, release, cookie);
 }
 
+/* The modeset probe can open the GPU before probe attaches the owner, when the RTD3 mode is not
+ * readable yet: those opens are only counted. Take their usage references now; probe still holds
+ * the device in D0. Caller holds nv_rs_rmapi_lock and has just set node->owner. */
+static void nv_rs_rmapi_pm_adopt_kernel_opens(struct nv_rs_rmapi_gpu_node *node)
+{
+    int refs = atomic_read(&node->pm_kernel_refs);
+
+    if (!nv_rs_gpu_pm_rtd3_mode(nv_rs_gpu_owner_state(node->owner))) {
+        atomic_set(&node->pm_kernel_refs, 0);
+        return;
+    }
+    while (refs-- > 0)
+        pm_runtime_get_noresume(&node->pdev->dev);
+}
+
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
 {
     int minor;
@@ -10930,6 +10945,7 @@ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         nv_rs_rmapi_gpu_nodes[minor].owner = owner;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+        nv_rs_rmapi_pm_adopt_kernel_opens(&nv_rs_rmapi_gpu_nodes[minor]);
         minor = 0;
     } else {
         minor = -ENOENT;
@@ -11045,8 +11061,9 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         mutex_unlock(&nv_rs_rmapi_lock);
     }
     if (dev) {
-        /* In-kernel opens that never closed: release their runtime-PM usage references. */
-        while (pm_kernel_refs-- > 0)
+        /* In-kernel opens that never closed: release their runtime-PM usage references (counted
+         * but not taken while no owner was attached). */
+        while (owner && pm_kernel_refs-- > 0)
             pm_runtime_put_noidle(dev);
 #ifndef NV_RS_PCI_TEST_EDU
         if (!pdev)
@@ -11159,8 +11176,9 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     }
     if (!result)
         nv_rs_rmapi_read_attach_registers(node, (u32)minor);
-    /* The node keeps the usage reference until close or removal; the device ref is dropped. */
-    if (!result && pm_dev)
+    /* The node keeps the usage reference until close or removal; the device ref is dropped. An
+     * open before the owner is attached is counted for nv_rs_rmapi_pm_adopt_kernel_opens. */
+    if (!result && (pm_dev || (!owner && node->pdev)))
         atomic_inc(&node->pm_kernel_refs);
     mutex_unlock(&nv_rs_rmapi_lock);
     if (pm_dev) {
@@ -11188,7 +11206,8 @@ void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id)
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[minor];
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, (u32)minor);
-        if (node->live && node->pdev && atomic_add_unless(&node->pm_kernel_refs, -1, 0))
+        if (node->live && node->pdev && atomic_add_unless(&node->pm_kernel_refs, -1, 0) &&
+            node->owner)
             pm_dev = get_device(&node->pdev->dev);
     }
     mutex_unlock(&nv_rs_rmapi_lock);

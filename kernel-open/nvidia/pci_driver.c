@@ -74,7 +74,7 @@ static unsigned int dynamic_power_management_vram_threshold = 200;
 module_param_named(NVreg_DynamicPowerManagementVideoMemoryThreshold,
                    dynamic_power_management_vram_threshold, uint, 0400);
 MODULE_PARM_DESC(NVreg_DynamicPowerManagementVideoMemoryThreshold,
-                 "RTD3 video memory threshold in MiB (max 1024): above it VRAM self-refreshes, at or below it is evacuated");
+                 "RTD3 video memory threshold in MiB (max 1024): client VRAM use above it keeps the GPU in D0; below it too, as this driver cannot save VRAM");
 
 /* Runtime-PM steps probe took (nv_rs_gpu_owner rtd3_flags); remove undoes exactly these. */
 #define NV_RS_RTD3_PUT        (1u << 0) /* probe's usage reference dropped, autosuspend on */
@@ -287,6 +287,8 @@ static void nv_rs_rtd3_enable(struct pci_dev *pdev, struct nv_rs_gpu_owner *owne
         return;
     if (nv_rs_rtd3_link_audio(pdev))
         flags |= NV_RS_RTD3_AUDIO_LINK;
+    /* Debounce, not a stock value: stock indicates idle at once after the last close and after
+     * 5.2 s with idle clients (reports/ga10x-pr1023-review-rea). Only delays entering D3. */
     pm_runtime_set_autosuspend_delay(dev, 1000);
     pm_runtime_use_autosuspend(dev);
     pm_runtime_mark_last_busy(dev);
@@ -1058,11 +1060,16 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
 
     if (!owner)
         return 0;
-    if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner))
+    /* A refusal before anything is torn down renews last_busy, so the PM core re-arms the
+     * autosuspend timer and tries again (stock re-checks idleness on a timer too). */
+    if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
+        pm_runtime_mark_last_busy(dev);
         return -EBUSY;
+    }
     /* Never blocks on the RM API lock: a busy node means try again later. */
     if (nv_rs_rmapi_node_vram_used(pdev, &used_vram)) {
         nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+        pm_runtime_mark_last_busy(dev);
         return -EAGAIN;
     }
 
@@ -1081,6 +1088,8 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
             error = nv_rs_pmops_runtime_resume(dev) ? -EIO : -EBUSY;
     } else if (decision < 0) {
         error = (decision == -EAGAIN || decision == -EBUSY) ? decision : -EIO;
+        if (error != -EIO)
+            pm_runtime_mark_last_busy(dev);
     }
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
     return error;
