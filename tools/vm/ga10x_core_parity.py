@@ -996,14 +996,17 @@ def check_nvml_pcie(nv, st):
     return " ".join(f"{k}={v}" for k, v in vals.items())
 
 
-# nvmlMemory_v2_t: total = reserved + used + free (stock 580 capture reports/vfio-guest-0000_3d_00_0-stock.log:
-# Total 32768, Reserved 274, Used 0, Free 32495 MiB). nvidia-smi prints whole MiB, so each part may be off by
-# 0.5 MiB: 2 MiB covers the three parts.
+# nvmlMemory_v2_t: sources disagree on whether `used` contains `reserved`: the stock 580 nvidia-smi capture
+# (reports/vfio-guest-0000_3d_00_0-stock.log: Total 32768, Reserved 274, Used 0, Free 32495 MiB) adds up as
+# reserved + used + free, a CUDA 13 nvml.h reading says used includes reserved (used + free = total). Accept either
+# sum, reject everything else; nvidia-smi prints whole MiB, so allow 2 MiB.
 MEM_V2_TOLERANCE = 2 << 20
 
 
 def memory_v2_consistent(total, reserved, used, free):
-    return total > 0 and abs(reserved + used + free - total) <= MEM_V2_TOLERANCE
+    if total <= 0 or reserved > total:
+        return False
+    return any(abs(s - total) <= MEM_V2_TOLERANCE for s in (reserved + used + free, used + free))
 
 
 def check_nvml_memory(nv, st):
@@ -1273,8 +1276,13 @@ def stage_pm_tmp():
     """Stage python3, stdlib, ctypes, and NVIDIA userspace libs into a private tmpfs dir
     so PM cycles in 9p-mounted QEMU guests never touch frozen /usr or /repo mounts."""
     dst = pm_tmp_dir(create=True)
-    if os.path.exists(os.path.join(dst, "ready")):
-        return dst
+    ready = os.path.join(dst, "ready")
+    if os.path.exists(ready):
+        # reuse only a tree this run made (owner file, also after the re-exec) or the staged run itself; an explicit
+        # GA10X_PM_TMPDIR left by an earlier run holds that run's script and libraries: stage again
+        if owns_staging_tree(dst) or os.environ.get("GA10X_RAM_STAGED") == "1":
+            return dst
+        os.unlink(ready)
     py_exe = os.path.realpath(sys.executable)
     shutil.copy2(py_exe, os.path.join(dst, "python3"))
     shutil.copy2(os.path.abspath(__file__), os.path.join(dst, "ga10x_core_parity.py"))

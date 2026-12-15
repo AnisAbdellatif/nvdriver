@@ -220,10 +220,12 @@ def hwmon_and_staging_cases():
         ch = subprocess.Popen(["sleep", "5"])
         try:
             t = m.proc_starttime(ch.pid)
-            must(t.isdigit() and t != m.proc_starttime(), "starttime parse")
+            must(t.isdigit() and int(t) > 0, "starttime parse")  # two processes may share a tick
         finally:
             ch.kill(); ch.wait()
-        # .owner must be a regular file, not a symlink to a matching one
+        # .owner must be a regular file, not a symlink to a MATCHING one (the record is valid, only the symlink is wrong)
+        m.write_owner(other)
+        must(m.owns_staging_tree(other), "matching regular owner file rejected")
         os.rename(os.path.join(other, m.OWNER_FILE), os.path.join(other, "real"))
         os.symlink(os.path.join(other, "real"), os.path.join(other, m.OWNER_FILE))
         must(not m.owns_staging_tree(other), "symlinked .owner accepted")
@@ -300,6 +302,10 @@ def nvml_hwmon_staging_cases():
     must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 4096 * MiB, 32495 * MiB), "over-reported used accepted")
     must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 0, 30000 * MiB), "under-reported free accepted")
     must(not m.memory_v2_consistent(0, 0, 0, 0), "zero total accepted")
+    # the other reading (used contains reserved): 274 reserved inside 274 used, free 32494
+    must(m.memory_v2_consistent(32768 * MiB, 274 * MiB, 274 * MiB, 32494 * MiB), "used-includes-reserved reading rejected")
+    must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 4096 * MiB, 32494 * MiB), "over-reported used (reading 2) accepted")
+    must(not m.memory_v2_consistent(32768 * MiB, 40000 * MiB, 0, 0), "reserved above total accepted")
     # hwmon applies to the nvdriver arm only: stock is a SKIP, not a FAIL
     must(not m.nvdriver_loaded("/nonexistent-pci-drivers"), "nvidia_rs reported loaded")
     # the Rust-arm guest bind-mounts /sys/module with only nvidia and nvidia_uvm (run_vfio_guest.py): the marker is the
@@ -338,6 +344,35 @@ def nvml_hwmon_staging_cases():
         os.unlink(os.path.join(dst, "libc.so.6"))
         miss = m.stage_needed(["busybox"], dst, [libs], needed=lambda p: deps.get(p, []))
         must(miss == ["libc.so.6"], miss)
+    # a `ready` marker left in an explicit GA10X_PM_TMPDIR by an earlier run is not trusted; the staged run itself trusts it
+    class Stop(Exception):
+        pass
+    with tempfile.TemporaryDirectory() as t:
+        os.chmod(t, 0o700)
+        open(os.path.join(t, "ready"), "w").write("1")
+        old_env = {k: os.environ.get(k) for k in ("GA10X_PM_TMPDIR", "GA10X_RAM_STAGED")}
+        old_copy = m.shutil.copy2
+        os.environ["GA10X_PM_TMPDIR"] = t
+        os.environ.pop("GA10X_RAM_STAGED", None)
+
+        def boom(*a, **k):
+            raise Stop()
+        m.shutil.copy2 = boom
+        try:
+            try:
+                m.stage_pm_tmp()
+            except Stop:
+                pass
+            else:
+                raise AssertionError("stale ready tree reused")
+            must(not os.path.exists(os.path.join(t, "ready")), "stale ready marker kept")
+            open(os.path.join(t, "ready"), "w").write("1")
+            os.environ["GA10X_RAM_STAGED"] = "1"
+            must(m.stage_pm_tmp() == t and os.path.exists(os.path.join(t, "ready")), "staged run re-staged itself")
+        finally:
+            m.shutil.copy2 = old_copy
+            for k, v in old_env.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
     # readelf is run with LC_ALL=C: a fake readelf that prints the English text only under that locale
     with tempfile.TemporaryDirectory() as t:
         fake = os.path.join(t, "readelf")
