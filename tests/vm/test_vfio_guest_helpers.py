@@ -1264,8 +1264,10 @@ class CodeRabbitShortWriteQuoteTests(unittest.TestCase):
         self.assertIn("'" + str(out / "i r.gz") + "'", cpio[0])
 class MainEndToEndTests(unittest.TestCase):
     """_main run for real: prepare, lock, bind, QEMU, final report. Injected: the sysfs root, euid, the
-    taint file, the host-step runner (`sh`), the initramfs build and a stub QEMU. Nothing touches the
-    real /sys, /dev/vfio or /dev/nvidia*."""
+    taint file, the host-step runner (`sh`), the initramfs build, the git tree identity and a stub QEMU.
+    The injected sysfs root carries every device the run reads or writes; the host's sysfs is read only
+    by helpers that tolerate its absence (BAR sizes, which fall back to their floor). No /dev/vfio and no
+    /dev/nvidia* is opened."""
     BDFS = ("0000:01:00.0", "0000:02:00.0")
 
     def _run(self, *, fail_bind: str = "", signal_on_bind: str = "", bdfs=BDFS):
@@ -1318,6 +1320,7 @@ class MainEndToEndTests(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(vfio, "ROOT", repo), mock.patch.object(vfio.os, "geteuid", return_value=0), \
                 mock.patch.object(vfio, "sh", fake_sh), mock.patch.object(vfio, "build_initramfs", fake_initramfs), \
+                mock.patch.object(vfio, "tree_identity", lambda *a: {"head": "h", "diff_sha256": "d", "untracked_sha256": "u"}), \
                 mock.patch.object(vfio, "build_qemu_cmd", lambda *a, **k: [sys.executable, "-c", stub, str(ran)]), \
                 mock.patch.dict(os.environ, {"NV_RS_VM_CPU": "host"}), mock.patch.object(sys, "argv", argv), \
                 contextlib.redirect_stdout(out):
@@ -1343,11 +1346,11 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(report["rust_module"]["sha256"], hashlib.sha256(b"KO").hexdigest())
         self.assertEqual(report["live_children"], [])
         cfg = report["config"]
-        for key in ("cpu_effective", "hole64_gb", "pcie_switch", "kernel_sha256", "romfile_sha256", "workload_sha256",
-                    "workload_unresolved"):
+        for key in ("cpu_effective", "hole64_gb", "pcie_switch", "kernel_sha256", "romfile_sha256", "tree", "userspace",
+                    "home_mount_stat", "extra_blk_stat"):
             self.assertIn(key, cfg)
         self.assertEqual(cfg["kernel_sha256"], hashlib.sha256(b"K").hexdigest())
-        self.assertIs(cfg["workload_unresolved"], False)
+        self.assertEqual(cfg["tree"]["head"], "h")
 
     def test_a_failing_bind_never_reaches_qemu_and_is_not_a_verdict(self) -> None:
         rc, report, drivers, qemu_ran, _ = self._run(fail_bind=self.BDFS[1])
@@ -1789,31 +1792,74 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 rec = vfio.stage_stock_modules(None, "no-such-kernel", root / "dst")
             self.assertEqual((rec["source"], rec["dir"], list(rec["modules"])), ("default", str(d), ["nvidia.ko"]))
 
-    def test_workload_hashes_fail_closed(self) -> None:
-        import hashlib
+    def _git_repo(self, td: str) -> Path:
+        repo = Path(td)
+        env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t", "PATH": os.environ["PATH"], "HOME": td}
+        for cmd in (["init", "-q", "-b", "main"], ["add", "a.txt", ".gitignore"], ["commit", "-qm", "c"]):
+            if cmd[0] == "add":
+                (repo / "a.txt").write_text("A")
+                (repo / ".gitignore").write_text("ign\n")
+            subprocess.run(["git", "-C", str(repo), *cmd], check=True, env=env)
+        return repo
+
+    def test_tree_identity_sees_modified_untracked_but_not_ignored_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._git_repo(td)
+            base = vfio.tree_identity(repo)
+            self.assertEqual(len(base["head"]), 40)
+            self.assertEqual(vfio.tree_identity(repo), base)
+            (repo / "ign").write_text("x")  # ignored: not part of what the tree is
+            self.assertEqual(vfio.tree_identity(repo), base)
+            (repo / "a.txt").write_text("B")
+            mod = vfio.tree_identity(repo)
+            self.assertNotEqual(mod["diff_sha256"], base["diff_sha256"])
+            self.assertEqual(mod["untracked_sha256"], base["untracked_sha256"])
+            (repo / "new.py").write_text("1")
+            new = vfio.tree_identity(repo)
+            self.assertNotEqual(new["untracked_sha256"], mod["untracked_sha256"])
+            (repo / "new.py").write_text("2")  # same name, other content
+            self.assertNotEqual(vfio.tree_identity(repo)["untracked_sha256"], new["untracked_sha256"])
+
+    def test_tree_identity_is_unknown_when_git_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(vfio.tree_identity(Path(td)), "unknown")  # not a git checkout
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._git_repo(td)
+            (repo / "bad").symlink_to("/nonexistent")  # a dangling link is hashed by its target, not unreadable
+            self.assertIsInstance(vfio.tree_identity(repo), dict)
+            (repo / "unreadable").write_text("x")
+            (repo / "unreadable").chmod(0)
+            try:
+                if os.geteuid() != 0:
+                    self.assertEqual(vfio.tree_identity(repo), "unknown")
+            finally:
+                (repo / "unreadable").chmod(0o600)
+
+    def test_userspace_digest_is_absent_or_covers_contents_and_link_targets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            (root / "tools").mkdir()
-            (root / "tools/a.py").write_bytes(b"A")
-            h = hashlib.sha256(b"A").hexdigest()
-            with mock.patch.object(vfio, "ROOT", root):
-                self.assertEqual(vfio.workload_hashes('python3 /repo/tools/a.py "$GPU_BDF" ${GPU_BDFS}'),
-                                 ({"/repo/tools/a.py": h}, None))
-                self.assertEqual(vfio.workload_hashes("nvidia-smi"), ({}, None))
-                (root / "lib").mkdir()
-                (root / "lib/x.so").write_bytes(b"1")
-                h1, why = vfio.workload_hashes("LD_LIBRARY_PATH=/repo/lib:/usr/lib true")
-                self.assertIsNone(why)
-                self.assertTrue(h1["/repo/lib"].startswith("tree-meta:"))
-                (root / "lib/x.so").write_bytes(b"22")  # a changed size changes the digest
-                self.assertNotEqual(vfio.workload_hashes("LD_LIBRARY_PATH=/repo/lib true")[0]["/repo/lib"], h1["/repo/lib"])
-                for cmd, why in (("python3 /repo/tools/a.py /repo/gone", "/repo/gone"),
-                                 ("cd /repo/tools && python3 a.py", "cd"),
-                                 ("python3 /repo/tools/a.py $X", "variable"),
-                                 ("python3 /repo/tools/a.py $(date)", "substitution"),
-                                 ("python3 /repo/tools/a.py `date`", "substitution")):
-                    hashes, reason = vfio.workload_hashes(cmd)
-                    self.assertIn(why, reason or "", cmd)
+            self.assertEqual(vfio.userspace_digest(root), "absent")
+            d = root / vfio.USERSPACE_DIR
+            d.mkdir(parents=True)
+            (d / "libx.so.1").write_bytes(b"1")
+            (d / "libx.so").symlink_to("libx.so.1")
+            h1 = vfio.userspace_digest(root)
+            self.assertEqual(h1, vfio.userspace_digest(root))
+            (d / "libx.so.1").write_bytes(b"2")
+            h2 = vfio.userspace_digest(root)
+            self.assertNotEqual(h1, h2)
+            (d / "libx.so").unlink()
+            (d / "libx.so").symlink_to("other")
+            self.assertNotEqual(vfio.userspace_digest(root), h2)
+
+    def test_path_stat_records_size_and_mtime(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "f"
+            f.write_bytes(b"abc")
+            self.assertEqual(vfio.path_stat(str(f)), {"size": 3, "mtime_ns": f.stat().st_mtime_ns})
+            self.assertIsNone(vfio.path_stat(None))
+            self.assertIsNone(vfio.path_stat(td + "/missing"))
 
     def test_rust_module_is_staged_hashed_and_required(self) -> None:
         import hashlib
@@ -1867,6 +1913,18 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):
                     vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, record=rec)
             self.assertEqual(rec, [{"bdf": bdf, "before": "nouveau", "after": None}])
+
+    def test_timeout_after_serial_eof_still_gives_qemu_the_term_grace(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            marker = Path(td) / "clean-exit"
+            code = ("import os,signal,sys,time\n"
+                    "os.close(1)\n"
+                    "def h(*a):\n    time.sleep(1.0); open(sys.argv[1],'w').write('x'); os._exit(0)\n"
+                    "signal.signal(signal.SIGTERM,h)\n"
+                    "time.sleep(60)\n")
+            _, _, timed_out = vfio.run_qemu_streaming([sys.executable, "-c", code, str(marker)], Path(td) / "l.log", 1.0)
+            self.assertTrue(timed_out)
+            self.assertTrue(marker.exists())  # TERM was given its grace, not an immediate KILL
 
     def test_signal_is_seen_after_serial_eof_while_qemu_lives(self) -> None:
         flag = vfio.SignalFlag()

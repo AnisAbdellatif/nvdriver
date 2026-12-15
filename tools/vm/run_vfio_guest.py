@@ -168,11 +168,11 @@ HOST_STEP_FDS: List[int] = []
 HOST_STEP_KILL_WAIT_S = 5.0
 
 
-def sh(cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
+def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) -> subprocess.CompletedProcess:
     """Run a host shell step with a bounded life: after `timeout` it is killed and waited for a
     bounded time; a step that survives the KILL (stuck in the kernel) raises HostStepStuck with its
     PID while its inherited lock fds keep the PCI lock held."""
-    proc = subprocess.Popen(cmd, shell=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    proc = subprocess.Popen(cmd, shell=True, text=not binary, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             pass_fds=tuple(HOST_STEP_FDS), start_new_session=True)
     try:
         out, err = proc.communicate(timeout=timeout)
@@ -970,41 +970,62 @@ def file_sha256(path: Optional[str]) -> Optional[str]:
         return None
 
 
-def tree_meta_sha256(root: Path) -> str:
-    """Digest of a directory the command names (e.g. a LD_LIBRARY_PATH): relative path, size, mtime_ns and
-    link target of every entry. File contents are NOT read (they can be gigabytes); recorded as "tree-meta:..."."""
+def _hash_files(root: Path, names: Sequence[str]) -> str:
+    """One digest over `names` (relative to root, sorted): name, kind and content (a symlink by its target)."""
     d = hashlib.sha256()
-    for dirpath, dirs, files in os.walk(root, followlinks=False):
-        dirs.sort()
-        for name in sorted(files):
-            p = os.path.join(dirpath, name)
-            st = os.lstat(p)
-            link = os.readlink(p) if stat.S_ISLNK(st.st_mode) else ""
-            d.update(f"{os.path.relpath(p, root)}\0{st.st_size}\0{st.st_mtime_ns}\0{link}\n".encode())
-    return "tree-meta:" + d.hexdigest()
+    for name in sorted(names):
+        p = root / name
+        d.update(name.encode() + b"\0")
+        if p.is_symlink():
+            d.update(b"L" + os.readlink(p).encode())
+        else:
+            d.update(b"F" + (file_sha256(str(p)) or "unreadable").encode())
+        d.update(b"\n")
+    return d.hexdigest()
 
-def workload_hashes(cmd: str) -> Tuple[Dict[str, str], Optional[str]]:
-    """(hashes, unresolved_reason). Hashes every `/repo/<file>` the command names, as the guest sees the
-    path. Fails closed: a named path that is not a regular file under the checkout, or a form this cannot
-    resolve (cd, a variable other than $GPU_BDF/$GPU_BDFS, substitution), gives a reason, so two workloads
-    are never reported equal on hashes that silently left something out. Files it only imports are not hashed."""
-    reason = None
-    if re.search(r"(^|[\s;&|(])cd(\s|$)", cmd):
-        reason = "the command uses cd, so relative paths cannot be resolved"
-    elif "`" in cmd or "$(" in cmd:
-        reason = "the command uses command substitution"
-    elif re.search(r"\$(?!\{?GPU_BDFS?\b)", cmd):
-        reason = "the command uses a shell variable other than $GPU_BDF/$GPU_BDFS"
-    hashes: Dict[str, str] = {}
-    for n in sorted(set(re.findall(r"/repo/[^\s'\"();|&:]+", cmd))):
-        path = ROOT / n.removeprefix("/repo/")
-        h = tree_meta_sha256(path) if path.is_dir() else file_sha256(str(path))
-        if h:
-            hashes[n] = h
-        elif reason is None:
-            reason = f"{n} is not a regular file under the checkout"
-    return hashes, reason
+def tree_identity(repo: Optional[Path] = None) -> Any:
+    """What the guest sees of the checkout (it is exported read-only): HEAD, a SHA-256 over `git diff --binary
+    HEAD`, and one over the sorted untracked, non-ignored files with their contents. Any git failure, or an
+    unreadable untracked file, gives "unknown", which the parity comparison refuses."""
+    repo = repo or ROOT
+    def git(*a: str) -> bytes:
+        r = sh(shlex.join(["git", "-c", f"safe.directory={repo}", "-C", str(repo), *a]), timeout=120, binary=True)
+        return r.stdout
+    try:
+        head = git("rev-parse", "HEAD").decode().strip()
+        diff = hashlib.sha256(git("diff", "--binary", "HEAD")).hexdigest()
+        names = [n for n in git("ls-files", "-z", "--others", "--exclude-standard").decode(errors="surrogateescape").split("\0") if n]
+        if any(not (repo / n).is_symlink() and file_sha256(str(repo / n)) is None for n in names):
+            return "unknown"
+        return {"head": head, "diff_sha256": diff, "untracked_sha256": _hash_files(repo, names)}
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return "unknown"
 
+USERSPACE_DIR = "target/stock-580.178.04/userspace"  # ignored by git, so not part of tree_identity
+
+def userspace_digest(repo: Optional[Path] = None) -> str:
+    """"absent" or one digest over every file of the userspace directory (contents; links by target)."""
+    d = (repo or ROOT) / USERSPACE_DIR
+    if not d.is_dir():
+        return "absent"
+    return _hash_files(d, [os.path.relpath(os.path.join(dp, f), d) for dp, _, fs in os.walk(d) for f in fs])
+
+def path_stat(path: Optional[str]) -> Optional[Dict[str, int]]:
+    """Size and mtime of a --home-mount / --extra-blk source (a block device's size is its capacity)."""
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+        size = st.st_size
+        if stat.S_ISBLK(st.st_mode):
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                size = os.lseek(fd, 0, os.SEEK_END)
+            finally:
+                os.close(fd)
+        return {"size": size, "mtime_ns": st.st_mtime_ns}
+    except OSError:
+        return None
 
 def root_refusal() -> Optional[str]:
     if os.geteuid() == 0:
@@ -1824,7 +1845,7 @@ def run_qemu_streaming(
                         try:
                             if not _drain_available(p.stdout.fileno(), min(0.1, max(0.0, term_deadline - time.monotonic())),
                                                     stop_at=term_deadline):
-                                break
+                                drain_output = False  # serial closed: keep the TERM grace, wait on the process
                         except OSError:
                             drain_output = False  # e.g. the log write failed: keep stopping, stop persisting
                     else:
@@ -2271,12 +2292,6 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         help="Pass through same-slot IOMMU companion functions (e.g. .1 HDA audio) as multifunction VFIO devices",
     )
     ap.add_argument(
-        "--workload",
-        default=None,
-        help="the part of --cmd that is the experiment (a wrapper around it may use shell variables); its /repo "
-        "paths are hashed. Default: all of --cmd",
-    )
-    ap.add_argument(
         "--cmd",
         default='/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"',
         help="Command to execute inside the guest VM ($GPU_BDF is the first GPU BDF, $GPU_BDFS is comma-separated)",
@@ -2405,7 +2420,6 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     # device's sysfs directory, handed to QEMU), not only the requested BDFs.
     plans = validate_vfio_targets(bdfs, force_unbind=args.force_unbind, sys_root=sys_root)
     lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
-    workload = workload_hashes(args.workload or args.cmd)
 
     base = {
         "bdf": bdfs[0] if len(bdfs) == 1 else ",".join(bdfs),
@@ -2418,7 +2432,6 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         # What this arm ran, so an offline comparison can refuse arms that did not run the same thing.
         "config": {
             "cmd": args.cmd,
-            "workload": args.workload,
             "modparams": args.modparams,
             "acpi_pr3": bool(args.acpi_pr3),
             "with_companions": bool(args.with_companions),
@@ -2429,14 +2442,15 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "extra_blk": list(args.extra_blk),
             "ram_mb": ram_mb,
             "cpu": os.environ.get("NV_RS_VM_CPU"),
-            # Host-derived inputs of the effective experiment (the workload is hashed when it lives under /repo).
+            # Host-derived inputs of the effective experiment (the checkout the guest sees, read-only, is identified by `tree`).
             "cpu_effective": os.environ.get("NV_RS_VM_CPU") or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb),
             "hole64_gb": hole64_gb,
             "pcie_switch": bool(use_pcie_switch(bdfs)),
             "kernel_sha256": file_sha256(str(vmlinuz_path)),
-            "workload_sha256": workload[0],
-            "workload_unresolved": workload[1] is not None,
-            "workload_unresolved_reason": workload[1],
+            "tree": tree_identity(),
+            "userspace": userspace_digest() if USERSPACE_DIR in args.cmd else None,
+            "home_mount_stat": path_stat(args.home_mount),
+            "extra_blk_stat": [path_stat(e.partition(":")[0]) for e in args.extra_blk],
         },
     }
 
