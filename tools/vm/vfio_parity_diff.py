@@ -750,7 +750,7 @@ def run_vfio_arm(
     # the parent accepts only a report carrying this run_id, so a stale or foreign report never counts.
     if driver == "stock" and not allow_stock_version:
         cmd += ["--expect-stock-version", BASELINE_STOCK_VERSION]  # refused in the runner's host phase
-    report_out, log_out = arm_dir / "report.json", arm_dir / "serial.log"
+    report_out = arm_dir / "report.json"
     # Own session: a terminal Ctrl-C then reaches only this parent, which forwards the first signal and
     # gives the runner its full stop time (it stops QEMU and publishes its own state); it never KILLs the runner.
     # The flag is read right before Popen and once per 0.25 s wait pass; the stop path never reads it.

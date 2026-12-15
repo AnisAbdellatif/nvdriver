@@ -930,7 +930,7 @@ class VfioParityDiffTests(unittest.TestCase):
         log = "PASS a ok\n" + _smi_block("1 MHz")
         for where in ("report", "config"):
             for val in (True, None, 0, "false", 1):
-                def full(r):
+                def full(r, where=where, val=val):
                     rep = {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), **r}
                     (rep if where == "report" else rep["config"])["repo_rw"] = val
                     return rep
