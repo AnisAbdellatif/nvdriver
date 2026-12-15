@@ -140,7 +140,8 @@ def binding_cases():
 def hwmon_and_staging_cases():
     import atexit, tempfile
     # hwmon: two nvdriver nodes, the one bound to the tested BDF must be chosen; unknown BDF finds nothing
-    root = tempfile.mkdtemp()
+    tmp = tempfile.TemporaryDirectory()
+    root = tmp.name
     for i, bdf in enumerate(("0000:01:00.0", "0000:b3:00.0")):
         hw = os.path.join(root, f"hwmon{i}")
         os.makedirs(os.path.join(root, "pci", bdf))
@@ -165,6 +166,7 @@ def hwmon_and_staging_cases():
         m.atexit.register = orig
         os.environ.pop("GA10X_PM_TMPDIR_OWNED", None)
         os.environ.pop("GA10X_PM_TMPDIR", None)
+        tmp.cleanup()
 
 
 def main():
