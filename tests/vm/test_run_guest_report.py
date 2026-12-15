@@ -20,6 +20,21 @@ MODULE = ROOT / "tools/vm/run_guest.py"
 sys.path.insert(0, str(MODULE.parent))
 
 
+class MarkerChannelTests(unittest.TestCase):
+    """Result markers must not travel through the tty shared with kernel messages (they get split mid-line)."""
+
+    def test_guest_boots_with_unlimited_kmsg_and_markers_use_it(self):
+        self.assertIn("printk.devkmsg=on", MODULE.read_text(encoding="utf-8"))
+        init = (ROOT / "tools/vm/build_initramfs.sh").read_text(encoding="utf-8")
+        script = init[init.index("cat > \"$FS/init\" <<'INIT'"):init.index("\nINIT\n")]
+        self.assertIn("mark() { echo \"$*\" > /dev/kmsg; }", script)
+        for line in script.splitlines():
+            if "NV_RS_VM_" in line and "mark" not in line and not line.lstrip().startswith("#"):
+                self.fail("init writes a marker through the tty: " + line)
+        user = (ROOT / "tests/vm/rmapi_user_test.c").read_text(encoding="utf-8")
+        self.assertNotRegex(user, r'(?:puts|printf)\(\s*"NV_RS_VM_')
+
+
 class GuestReportTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()

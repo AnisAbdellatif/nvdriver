@@ -37,7 +37,9 @@ static void emit(const char *fmt, ...)
     ssize_t w;
 
     va_start(ap, fmt);
-    n = vsnprintf(line, sizeof line, fmt, ap);
+    n = vsnprintf(line, sizeof line - 1, fmt, ap);
+    if (n > 0 && n < (int)sizeof line - 1)
+        line[n++] = '\n'; /* a complete record: the console must not hold an unterminated one back */
     va_end(ap);
     if (kmsg < 0)
         kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);

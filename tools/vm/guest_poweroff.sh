@@ -9,9 +9,9 @@ guest_poweroff() {
             /bin/busybox sleep 1
             i=$((i + 1))
         done
-        echo "NV_RS_VM_FAIL_POWEROFF: guest still running 10 s after the power-off request" | tee /dev/kmsg
+        echo "NV_RS_VM_FAIL_POWEROFF: guest still running 10 s after the power-off request" | /bin/busybox tee /dev/kmsg
     else
-        echo "NV_RS_VM_FAIL_POWEROFF: poweroff failed and /proc/sysrq-trigger is not writable" | tee /dev/kmsg
+        echo "NV_RS_VM_FAIL_POWEROFF: poweroff failed and /proc/sysrq-trigger is not writable" | /bin/busybox tee /dev/kmsg
     fi
     # panic=-1 and QEMU -no-reboot end the guest when PID 1 exits.
     exit 1
