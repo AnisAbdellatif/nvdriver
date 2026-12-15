@@ -4056,6 +4056,7 @@ pub extern "C" fn nv_rs_modeset_register_gpu(
     _slot: u8,
     _function: u8,
     _os_device_ptr: *mut core::ffi::c_void,
+    _attachment: u64,
 ) -> bool {
     true
 }
