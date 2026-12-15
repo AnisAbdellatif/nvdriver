@@ -66,7 +66,7 @@ class _FakePopen:
         pass
 
 
-_TREE = {"head": "h" * 40, "diff_sha256": "d" * 64, "untracked_sha256": "u" * 64}
+_TREE = {"head": "h" * 40, "diff_sha256": "d" * 64, "tracked_sha256": "t" * 64, "untracked_sha256": "u" * 64}
 _CFG = {"cmd": "w", "tree": _TREE, "kernel_sha256": "k", "ignored_inputs": {"a": "absent"}, "host_userspace": {"/usr/bin/nvidia-smi": "h"},
         "host_firmware": {"/usr/lib/firmware/nvidia": "absent"}, "guest_devices": ["q35"], "userspace": None, "home_mount": None, "extra_blk": [],
         "home_mount_stat": None, "extra_blk_stat": []}
@@ -820,7 +820,7 @@ class VfioParityDiffTests(unittest.TestCase):
                 r, _ = self._arm(p, f"r{i}", "rust", config={**base, key: other})
                 self.assertIn("same experiment", self._cli(self._co(s, r, "--out-dir", str(p / "o"))), key)
     def test_comparison_with_no_recognised_workload_evidence_fails(self) -> None:
-        base = (f"{vdiff.SMI_XML_START}\n<nvidia_smi_log><driver_version>1</driver_version><gpu id=\"g0\"><x>1</x></gpu></nvidia_smi_log>\n{vdiff.SMI_XML_END}\n"
+        base = (f"{vdiff.SMI_XML_START}\n<nvidia_smi_log><driver_version>580.178.04</driver_version><gpu id=\"g0\"><x>1</x></gpu></nvidia_smi_log>\n{vdiff.SMI_XML_END}\n"
                 f"{vdiff.HWMON_START}\nnvdriver:temp1_input=1\n{vdiff.HWMON_END}\n")
         ok = {"state": "passed", "passed": True}
         res = _compare(ok, base, ok, base)  # nothing but telemetry: proves nothing
@@ -1045,7 +1045,7 @@ class VfioParityDiffTests(unittest.TestCase):
 
     @staticmethod
     def _two_gpu_log(entries, *, before: str = "") -> str:
-        xml = "<nvidia_smi_log><driver_version>1</driver_version>" + "".join(
+        xml = "<nvidia_smi_log><driver_version>580.178.04</driver_version>" + "".join(
             f'<gpu id="{i}"><product_name>{n}</product_name></gpu>' for i, n in entries) + "</nvidia_smi_log>"
         return f"PASS a ok\n{before}{vdiff.SMI_XML_START}\n{xml}\n{vdiff.SMI_XML_END}\n"
 
@@ -1260,6 +1260,90 @@ def _smi_block(sm_clock: str) -> str:
     xml = SAMPLE_SMI_XML.format(driver_version="580.178.04", reserved="260 MiB", temp="41 C", power="12.50 W")
     xml = xml.replace("</gpu>", f"  <clocks><sm_clock>{sm_clock}</sm_clock></clocks>\n  </gpu>")
     return f"{vdiff.SMI_XML_START}\n{xml}\n{vdiff.SMI_XML_END}\n"
+
+
+class FinalRoundTests(unittest.TestCase):
+    OK = {"state": "passed", "passed": True}
+
+    @staticmethod
+    def _smi(gpus, driver="580.178.04"):
+        body = "".join(f'<gpu id="{i}"><fb_memory_usage><reserved>{r}</reserved><total>8188 MiB</total></fb_memory_usage>'
+                       f"<gpu_power_readings><power_draw>{w}</power_draw></gpu_power_readings></gpu>" for i, r, w in gpus)
+        return f"{vdiff.SMI_XML_START}\n<nvidia_smi_log><driver_version>{driver}</driver_version>{body}</nvidia_smi_log>\n{vdiff.SMI_XML_END}\n"
+
+    def _cmp(self, s_log, r_log, *, bdfs=("0000:01:00.0",), s_cfg=None, r_cfg=None):
+        def rep(cfg):
+            return {**self.OK, "bdfs": list(bdfs), "config": {**_CFG, **(cfg or {})}, "stock": {"uvm_loaded": True}}
+        return vdiff.compare_artifacts(rep(s_cfg), s_log, rep(r_cfg), r_log)
+
+    def test_a_repeated_or_unpaired_probe_marker_is_refused_not_read(self) -> None:
+        good = "PASS a ok\n" + self._smi([("g0", "1 MiB", "1 W")]) + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=1\n{vdiff.HWMON_END}\n"
+        self.assertTrue(self._cmp(good, good)["passed"])
+        for name, bad in (("duplicate smi", good + self._smi([("g0", "1 MiB", "1 W")])),
+                          ("unpaired smi end", good + vdiff.SMI_XML_END + "\n"),
+                          ("duplicate hwmon", good + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=2\n{vdiff.HWMON_END}\n"),
+                          ("hwmon start only", good.replace(vdiff.HWMON_END, "")),
+                          ("end before start", good.replace(vdiff.HWMON_START, "@@").replace(vdiff.HWMON_END, vdiff.HWMON_START)
+                           .replace("@@", vdiff.HWMON_END))):
+            res = self._cmp(bad, bad)
+            self.assertFalse(res["passed"], name)
+            self.assertTrue(any(".block." in d["field"] for d in res["strict_diffs"]), name)
+        with self.assertRaises(ValueError):
+            vdiff.extract_block("a START b START c END", "START", "END")
+        self.assertIsNone(vdiff.extract_block("nothing here", "START", "END"))
+
+    def test_a_driver_version_that_is_not_a_number_is_refused_in_both_arms(self) -> None:
+        for bad in ("N/A", "", "abc", "580", "580.178.04 beta"):
+            log = "PASS a ok\n" + self._smi([("g0", "1 MiB", "1 W")], driver=bad)
+            res = self._cmp(log, log)
+            self.assertFalse(res["passed"], bad)
+            self.assertTrue(any(d["field"] == "smi.driver_version.stock" for d in res["strict_diffs"]), bad)
+            self.assertTrue(any(d["field"] == "smi.driver_version.rust" for d in res["strict_diffs"]), bad)
+
+    def test_a_tree_identity_missing_any_runner_field_is_refused(self) -> None:
+        log = "PASS a ok\n" + self._smi([("g0", "1 MiB", "1 W")])
+        for field in vdiff.TREE_FIELDS:
+            tree = {k: v for k, v in _TREE.items() if k != field}
+            res = self._cmp(log, log, s_cfg={"tree": tree}, r_cfg={"tree": tree})  # equal in both arms, still incomplete
+            self.assertFalse(res["passed"], field)
+            self.assertTrue(any(d["field"] == "config.tree.stock" for d in res["strict_diffs"]), field)
+        res = self._cmp(log, log, s_cfg={"tree": {**_TREE, "head": ""}}, r_cfg={"tree": {**_TREE, "head": ""}})
+        self.assertFalse(res["passed"])
+
+    def test_volatile_suite_differences_are_listed_in_the_report(self) -> None:
+        def log(ms):
+            return "PASS a ok\n" + self._smi([("g0", "1 MiB", "1 W")]) + json.dumps({"passed": True, "elapsed_ms": ms}) + "\n"
+        res = self._cmp(log(10.0), log(12.0))
+        self.assertTrue(res["passed"], res["strict_diffs"])
+        self.assertEqual([d for d in res["volatile_deltas"] if d["field"].startswith("suite")][0]["field"], "suite.elapsed_ms")
+
+    def test_performance_deltas_are_computed_per_gpu_id_not_by_xml_position(self) -> None:
+        a, b = ("00000000:01:00.0", "100 MiB", "10 W"), ("00000000:02:00.0", "300 MiB", "30 W")
+        stock = "PASS a ok\n" + self._smi([a, b])
+        rust = "PASS a ok\n" + self._smi([("00000000:02:00.0", "310 MiB", "33 W"), ("00000000:01:00.0", "105 MiB", "11 W")])  # reordered
+        res = self._cmp(stock, rust, bdfs=("0000:01:00.0", "0000:02:00.0"))
+        per = res["perf_delta"]["per_gpu"]
+        self.assertEqual(per["00000000:01:00.0"], {"reserved_vram_mib_diff": 5.0, "power_draw_w_diff": 1.0})
+        self.assertEqual(per["00000000:02:00.0"], {"reserved_vram_mib_diff": 10.0, "power_draw_w_diff": 3.0})
+        # first GPU of each arm is a different card here: the single figure is withheld, not a cross-card difference
+        self.assertIsNone(res["perf_delta"]["reserved_vram_mib_diff"])
+
+    def test_compare_only_never_reports_the_hardware_phase(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            t = VfioParityDiffTests()
+            (s, _), (r, _) = t._pair(p)
+            seen = []
+            real = vdiff._rvg().run_lifecycle
+
+            def spy(out_path, *a, **k):
+                seen.append(json.loads(Path(out_path).read_text())["phase"])  # the initial report
+                return real(out_path, *a, **k)
+            out = p / "o"
+            with mock.patch.object(vdiff._rvg(), "run_lifecycle", spy):
+                vdiff.main(t._co(s, r, "--out-dir", str(out)))
+            self.assertEqual(seen, ["compare_only"])
+            self.assertEqual(json.loads((out / "parity.json").read_text())["phase"], "compare_only")
 
 
 if __name__ == "__main__":

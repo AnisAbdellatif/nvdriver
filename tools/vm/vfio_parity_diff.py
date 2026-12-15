@@ -85,13 +85,17 @@ VOLATILE_VALUE_PATTERNS = {
 
 
 def extract_block(text: str, start_marker: str, end_marker: str) -> str | None:
-    s_idx = text.find(start_marker)
-    if s_idx < 0:
+    """The text between the markers; None when neither marker is present; ValueError when the block is not exactly
+    one well-formed pair (a repeated or unpaired marker would let a stale or forged block stand for the probe)."""
+    n_start, n_end = text.count(start_marker), text.count(end_marker)
+    if n_start == 0 and n_end == 0:
         return None
-    s_idx += len(start_marker)
-    e_idx = text.find(end_marker, s_idx)
-    if e_idx < 0:
-        return None
+    if n_start != 1 or n_end != 1:
+        raise ValueError(f"{n_start} start and {n_end} end markers; exactly one well-formed pair is required")
+    s_idx = text.index(start_marker) + len(start_marker)
+    e_idx = text.index(end_marker)
+    if e_idx < s_idx:
+        raise ValueError("the end marker comes before the start marker")
     return text[s_idx:e_idx].strip()
 
 
@@ -226,6 +230,18 @@ def _gpu_hwmon(hwmon: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
     return {}
 
 
+def _gpu_metrics(gpu: Any) -> dict[str, Any]:
+    gpu = _as_dict(gpu)
+    fb = _as_dict(gpu.get("fb_memory_usage"))
+    pwr = _as_dict(gpu.get("gpu_power_readings")) or _as_dict(gpu.get("power_readings"))
+    return {"reserved_vram_mib": _parse_num_unit(fb.get("reserved")), "total_vram_mib": _parse_num_unit(fb.get("total")),
+            "power_draw_w": _parse_num_unit(pwr.get("power_draw") or pwr.get("average_power_draw"))}
+
+
+def _diff(a: float | None, b: float | None, digits: int) -> float | None:
+    return round(b - a, digits) if a is not None and b is not None else None
+
+
 def extract_telemetry_metrics(
     smi: dict[str, Any],
     hwmon: dict[str, dict[str, str]],
@@ -254,6 +270,8 @@ def extract_telemetry_metrics(
         "reserved_vram_mib": _parse_num_unit(fb.get("reserved")),
         "total_vram_mib": _parse_num_unit(fb.get("total")),
         "power_draw_w": _parse_num_unit(pwr.get("power_draw") or pwr.get("average_power_draw")),
+        "gpu_id": gpu0.get("gpu_id"),
+        "per_gpu": {str(_as_dict(g).get("gpu_id")): _gpu_metrics(g) for g in gpus if _as_dict(g).get("gpu_id")},
         "hwmon_channels": sorted(nv_hwmon.keys()),
         "hwmon_values": {k: nv_hwmon[k] for k in sorted(nv_hwmon.keys())},
         "hwmon_channel_count": len(nv_hwmon),
@@ -415,6 +433,10 @@ def _has_unknown(v: Any) -> bool:
     return any(_has_unknown(x) for x in v.values()) if isinstance(v, dict) else v is None
 
 
+# The identity run_vfio_guest.tree_identity() writes: every field must be present for the checkout to be known.
+TREE_FIELDS = ("head", "diff_sha256", "tracked_sha256", "untracked_sha256")
+
+
 def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: bool = False) -> list[dict[str, Any]]:
     """The one place both arms are checked for having run the same experiment: same GPUs, same recorded
     configuration (command text, kernel and ROM hashes, the checkout's `tree` identity, the ignored workload
@@ -443,7 +465,8 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             out.append({"field": f"config.romfile_sha256.{arm}", "problem": "a ROM file was used but its hash is unknown"})
         if "host_userspace" not in cfg or _has_unknown(cfg.get("host_userspace")):
             out.append({"field": f"config.host_userspace.{arm}", "problem": "missing, or a host userspace file could not be hashed"})
-        if not isinstance(cfg.get("tree"), dict) or not cfg["tree"]:
+        tree = cfg.get("tree")
+        if not isinstance(tree, dict) or not all(isinstance(tree.get(k), str) and tree.get(k) for k in TREE_FIELDS):
             out.append({"field": f"config.tree.{arm}", "problem": "the checkout's identity is unknown (git failed or the report predates it)"})
         if (cfg.get("home_mount") or cfg.get("extra_blk")) and not same_invocation:
             out.append({"field": f"config.host_inputs.{arm}", "problem": (
@@ -494,10 +517,18 @@ def compare_artifacts(
     """Compare stock vs rust VFIO guest reports and serial logs into a structured diff."""
     # Only the dedicated probe block counts: an empty or missing probe is missing telemetry, never a reason to
     # scan the whole log (XML the workload printed earlier would stand in for the probe).
-    stock_smi = parse_nvidia_smi_xml(extract_block(stock_log, SMI_XML_START, SMI_XML_END) or "")
-    rust_smi = parse_nvidia_smi_xml(extract_block(rust_log, SMI_XML_START, SMI_XML_END) or "")
-    stock_hwmon = parse_hwmon_block(extract_block(stock_log, HWMON_START, HWMON_END) or "")
-    rust_hwmon = parse_hwmon_block(extract_block(rust_log, HWMON_START, HWMON_END) or "")
+    block_strict: list[dict[str, Any]] = []
+
+    def block(arm: str, log: str, what: str, start: str, end: str) -> str:
+        try:
+            return extract_block(log, start, end) or ""
+        except ValueError as exc:  # treated as missing telemetry AND named
+            block_strict.append({"field": f"{what}.block.{arm}", "problem": str(exc)})
+            return ""
+    stock_smi = parse_nvidia_smi_xml(block("stock", stock_log, "smi", SMI_XML_START, SMI_XML_END))
+    rust_smi = parse_nvidia_smi_xml(block("rust", rust_log, "smi", SMI_XML_START, SMI_XML_END))
+    stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END))
+    rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END))
 
     stock_wl = parse_workload_summary(stock_log)
     rust_wl = parse_workload_summary(rust_log)
@@ -515,8 +546,9 @@ def compare_artifacts(
             if len(ids) != want or not want:  # one SMI GPU per selected card, in every arm
                 smi_strict.append({"field": f"smi.coverage.{arm}", "problem": f"{len(ids)} GPU(s) in nvidia-smi for {want} selected card(s)"})
         for arm, smi in (("stock", stock_smi), ("rust", rust_smi)):
-            if not smi.get("driver_version"):  # "missing in both" must not read as "equal"
-                smi_strict.append({"field": f"smi.driver_version.{arm}", "problem": "nvidia-smi reported no driver_version"})
+            dv = smi.get("driver_version")  # "missing in both", or "N/A" in both, must not read as "equal"
+            if not isinstance(dv, str) or not re.fullmatch(r"\d+(?:\.\d+)+", dv.strip()):
+                smi_strict.append({"field": f"smi.driver_version.{arm}", "problem": f"nvidia-smi reported no driver version number ({dv!r})"})
         if ids_ok:
             # The ids are guest PCI addresses; config.guest_devices (compared in config_problems) says both arms gave
             # the same slot to the same card, so GPUs are matched by id, not by their order in the XML.
@@ -530,9 +562,10 @@ def compare_artifacts(
     else:
         smi_strict = [{"field": "smi", "stock": bool(stock_smi), "rust": bool(rust_smi)}]
     suite_strict: list[dict[str, Any]] = []
+    suite_volatile: list[dict[str, Any]] = []
     multi = len(stock_wl["suite_jsons"]) > 1 or len(rust_wl["suite_jsons"]) > 1
     if stock_wl["suite_json"] is not None or rust_wl["suite_json"] is not None:
-        suite_strict, _ = diff_nested(
+        suite_strict, suite_volatile = diff_nested(
             (stock_wl["suite_jsons"] if multi else stock_wl["suite_json"]) or {},
             (rust_wl["suite_jsons"] if multi else rust_wl["suite_json"]) or {},
             prefix="suite",
@@ -590,6 +623,7 @@ def compare_artifacts(
     missing_hw = sorted(set(stock_metrics["hwmon_channels"]) - set(rust_metrics["hwmon_channels"]))
     hwmon_strict = [{"field": "hwmon.missing_in_rust", "channels": missing_hw}] if missing_hw else []  # a gap, not telemetry
 
+    same_first_gpu = stock_metrics["gpu_id"] == rust_metrics["gpu_id"]
     verdict_strict = [{"field": f"report.{arm}", "problem": why} for arm, rep in (("stock", stock_report), ("rust", rust_report))
                       if (why := verdict_problem(rep))]
     uvm_loaded, uvm_strict = uvm_problem(stock_report)
@@ -599,6 +633,7 @@ def compare_artifacts(
         stock_report.get("passed") is True
         and rust_report.get("passed") is True
         and not verdict_strict
+        and not block_strict
         and len(smi_strict) == 0
         and len(suite_strict) == 0
         and len(check_regressions) == 0
@@ -622,27 +657,20 @@ def compare_artifacts(
             "metrics": rust_metrics,
         },
         "perf_delta": {
-            "elapsed_ms_diff": (
-                round(rust_metrics["elapsed_ms"] - stock_metrics["elapsed_ms"], 1)
-                if stock_metrics["elapsed_ms"] is not None and rust_metrics["elapsed_ms"] is not None
-                else None
-            ),
-            "reserved_vram_mib_diff": (
-                round(rust_metrics["reserved_vram_mib"] - stock_metrics["reserved_vram_mib"], 2)
-                if stock_metrics["reserved_vram_mib"] is not None and rust_metrics["reserved_vram_mib"] is not None
-                else None
-            ),
-            "power_draw_w_diff": (
-                round(rust_metrics["power_draw_w"] - stock_metrics["power_draw_w"], 2)
-                if stock_metrics["power_draw_w"] is not None and rust_metrics["power_draw_w"] is not None
-                else None
-            ),
+            "elapsed_ms_diff": _diff(stock_metrics["elapsed_ms"], rust_metrics["elapsed_ms"], 1),
+            # The single-GPU figures compare the same card: the first GPU of each arm only when both carry one id.
+            **{f"{k}_diff": (_diff(stock_metrics[k], rust_metrics[k], d) if same_first_gpu else None)
+               for k, d in (("reserved_vram_mib", 2), ("power_draw_w", 2))},
+            # Every GPU by its id (the same id names the same card in both arms), not by position in the XML.
+            "per_gpu": {gid: {f"{k}_diff": _diff(stock_metrics["per_gpu"][gid][k], rust_metrics["per_gpu"][gid][k], 2)
+                              for k in ("reserved_vram_mib", "power_draw_w")}
+                        for gid in sorted(set(stock_metrics["per_gpu"]) & set(rust_metrics["per_gpu"]))},
         },
-        "strict_diffs": smi_strict + suite_strict + evidence_strict + config_strict + hwmon_strict + verdict_strict,
+        "strict_diffs": block_strict + smi_strict + suite_strict + evidence_strict + config_strict + hwmon_strict + verdict_strict,
         "check_regressions": check_regressions,
         "not_exercised": not_exercised,
         "volatile_check_details": volatile_details,
-        "volatile_deltas": smi_volatile,
+        "volatile_deltas": smi_volatile + suite_volatile,
         "hwmon_diff": {
             "stock_channels": stock_metrics["hwmon_channels"],
             "rust_channels": rust_metrics["hwmon_channels"],
@@ -985,11 +1013,12 @@ def _main(argv: list[str] | None, flag: Any) -> int:
     out_path = run_dir / "parity.json"
     run_id = uuid.uuid4().hex
     flag.check()
-    _rvg().publish_json(out_path, {"run_id": run_id, "bdfs": bdfs, "phase": "hardware", "state": "started",
+    phase_name = "compare_only" if args.compare_only else "hardware"  # a comparison of recorded runs touches no hardware
+    _rvg().publish_json(out_path, {"run_id": run_id, "bdfs": bdfs, "phase": phase_name, "state": "started",
                                    "passed": False, "live_children": []})
     diff_report = _rvg().run_lifecycle(
         out_path, run_id, {"bdfs": bdfs}, lambda: {**do_run(), "bdfs": bdfs},
-        flag=flag, phase=phase, tool="vfio_parity_diff")
+        flag=flag, phase=phase, tool="vfio_parity_diff", phase_name=phase_name)
     print(json.dumps(diff_report, indent=2))
     return 0 if diff_report["passed"] else 1
 
