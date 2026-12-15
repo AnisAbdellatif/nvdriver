@@ -3057,7 +3057,7 @@ class RunDirectoryDesignTests(unittest.TestCase):
                     bind.unlink()
                 calls: list = []
 
-                def fake_sh(cmd, *a, **k):
+                def fake_sh(cmd, *a, calls=calls, sysfs=sysfs, bind=bind, **k):
                     calls.append(cmd)
                     if "vfio-pci/bind" in cmd:  # the first device is switched, then the module goes away
                         dev = cmd.split()[1]
