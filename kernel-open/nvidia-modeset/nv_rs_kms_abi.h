@@ -264,6 +264,8 @@ struct nv_rs_kms_ops {
 	void (*free_memory)(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_memory *mem);
 
+	/* A disable returns -EINPROGRESS when scanout is confirmed off but link or monitor
+	 * power cleanup is still pending: framebuffers may go, repeat it to retry the cleanup. */
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
 	int (*validate_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,

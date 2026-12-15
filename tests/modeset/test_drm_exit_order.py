@@ -708,7 +708,7 @@ class KmsCommitScanoutContract(unittest.TestCase):
     def test_active_crtc_without_primary_detaches_window(self):
         c = self.commit
         self.assertRegex(c, r"\} else if \(hs->hw_scanout_live && dev->win_ready\[head\]")
-        branch = c[c.index("} else if (hs->hw_scanout_live"):c.index("/* 3. Update CursorImm")]
+        branch = c[c.index("} else if (hs->hw_scanout_live && "):c.index("/* 3. Update CursorImm")]
         self.assertIn("NVDISP_WIN_SET_SURF_LO_ISO0, 0U", branch)
         self.assertIn("NVDISP_WIN_SET_CTX_DMA_ISO0, 0U", branch)
         self.assertIn("return -ETIMEDOUT", branch)
@@ -916,6 +916,7 @@ static void node_free(void *p) { if (p) nodes--; free(p); }
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define WARN_ON_ONCE(x) (x)
 #define pr_warn_ratelimited(...) ((void)0)
+#define pr_err_ratelimited(...) ((void)0)
 #define msecs_to_jiffies(x) (x)
 #define usleep_range(a, b) ((void)0)
 #define DRM_FORMAT_MOD_INVALID 0
@@ -962,7 +963,10 @@ struct nv_rs_kms_head_commit { u32 head, dpy_id, connector_type, sor_index; uint
 struct drm_connector_state { struct drm_crtc *crtc; };
 struct nv_rs_drm_connector { struct { struct drm_connector_state *state; } base;
                              struct { u32 dpy_id, type, sor_index; } info; };
-struct nv_rs_drm_device { void *kms_dev; bool hw_suspended; u32 num_connectors;
+#define NV_RS_KMS_MAX_HEADS 4
+struct nv_rs_drm_crtc;
+struct nv_rs_drm_device { void *kms_dev; bool hw_suspended; u32 num_connectors, num_heads;
+                          struct nv_rs_drm_crtc *crtcs;
                           struct nv_rs_drm_connector connectors[1]; };
 struct nv_rs_inflight_fb { struct list_head link; struct drm_framebuffer *fb; };
 struct nv_rs_drm_crtc { struct drm_crtc base; u32 head; struct delayed_work flip_retry_work; int pending_lock;
@@ -978,7 +982,8 @@ __attribute__((unused)) static bool drm_dev_enter(struct drm_device *d, int *idx
 { *idx = 7; if (d->unplugged) return false; depth++; return true; }
 __attribute__((unused)) static void drm_dev_exit(int idx) { assert(idx == 7 && depth == 1); depth--; }
 /* The fb refcounts change only inside the section while plugged: unplug then waits for the pins. */
-static bool plugged;
+static bool plugged, teardown;
+static int quiesces, quiesce_rc;
 static void drm_framebuffer_get(struct drm_framebuffer *f) { assert(depth == 1); f->refs++; }
 static void drm_framebuffer_put(struct drm_framebuffer *f) { f->refs--; }
 static void dma_fence_set_error(struct dma_fence *f, int e) { f->e = e; }
@@ -992,7 +997,7 @@ static void drm_crtc_arm_vblank_event(struct drm_crtc *c, struct drm_pending_vbl
 static int commit_head(void *k, struct nv_rs_kms_head_commit *c)
 {
     (void)k;
-    assert(plugged && depth == 1);
+    assert(plugged && c->head == 1 && (depth == 1 || (teardown && !c->enable)));
     if (!c->enable) {
         offs++;
         return off_rc;
@@ -1000,7 +1005,12 @@ static int commit_head(void *k, struct nv_rs_kms_head_commit *c)
     commits++;
     return commit_rc;
 }
-static struct { int (*commit_head)(void *, struct nv_rs_kms_head_commit *); } nv_kms = { commit_head };
+static int quiesce_scanout(void *k) { (void)k; quiesces++; return quiesce_rc; }
+static struct { int (*commit_head)(void *, struct nv_rs_kms_head_commit *); int (*quiesce_scanout)(void *); }
+    nv_kms = { commit_head, quiesce_scanout };
+#define usleep_range(a, b) ((void)0)
+#define list_empty(h) ((h)->next == (h))
+#define drm_crtc_vblank_off(c) ((void)(c))
 %s
 static struct nv_rs_drm_device nd;
 static struct drm_device dev;
@@ -1026,6 +1036,7 @@ static void reset(bool is_plugged, int rc)
     cs = (struct drm_plane_state){ &cfb.base, true, 0, 0, 0, 0 };
     primary.state = &ps; cursor.state = &cs;
     c.base = (struct drm_crtc){ &dev, &primary, &cursor };
+    c.head = 1;
     c.inflight_fbs.next = c.inflight_fbs.prev = &c.inflight_fbs;
     c.active_primary_fb = &pfb.base; c.active_cursor_fb = &cfb.base;
     fence.e = 0; ev.base.fence = &fence;
@@ -1136,7 +1147,8 @@ int main(int argc, char **argv)
         ps.fb = &many[3].base; /* an fb that is already pinned needs no disable */
         nv_rs_crtc_atomic_flush(&c.base, &state);
         assert(commits == 17 && offs == 25);
-        off_rc = 0; ps.fb = &many[30].base; /* the disable is confirmed: only the new fb is pinned */
+        off_rc = -EINPROGRESS; /* scanout off, monitor power-off failed: still recovers */
+        ps.fb = &many[30].base; /* the disable is confirmed: only the new fb is pinned */
         nv_rs_crtc_atomic_flush(&c.base, &state);
         assert(commits == 18 && offs == 26 && nodes == 1 && in_flight(&many[30].base) == 1);
         assert(!c.active_primary_fb && !c.active_cursor_fb && pfb.base.refs == 1 && cfb.base.refs == 1);
@@ -1173,6 +1185,30 @@ int main(int argc, char **argv)
         assert(commits == 1);
         submitted_pinned();
         break;
+    case 7: { /* both disable paths retry the cleanup, and drop the pins once scanout is off */
+        static const struct { int rc, offs, kept; } t[] = {
+            { 0, 1, 0 }, { -EINPROGRESS, 0, 0 }, { -EBUSY, 0, 1 }, { -EINVAL, 1, 1 } };
+        unsigned int i, path;
+
+        teardown = true;
+        for (path = 0; path < 2; path++)
+            for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+                bool ok = true;
+
+                reset(true, 0);
+                off_rc = t[i].rc; quiesces = 0; quiesce_rc = -EBUSY;
+                nd.num_heads = 1; nd.crtcs = &c;
+                if (path)
+                    ok = nv_rs_drm_quiesce_crtcs(&nd);
+                else
+                    nv_rs_crtc_atomic_disable(&c.base, &state);
+                assert(offs == (t[i].offs ? t[i].offs : path ? 20 : 3));
+                assert(ok == !(path && t[i].kept) && quiesces == (path && t[i].kept ? 20 : 0));
+                assert((c.active_primary_fb != NULL) == t[i].kept && (c.active_cursor_fb != NULL) == t[i].kept);
+                assert(pfb.base.refs == 1 + t[i].kept && cfb.base.refs == 1 + t[i].kept && c.pending_lock == 0);
+            }
+        break;
+    }
     default:
         assert(0);
     }
@@ -1224,14 +1260,15 @@ class DrmTeardownBlocksLateCommits(unittest.TestCase):
         body += "\n".join(func(drm, n) for n in (
             "nv_rs_crtc_complete_event", "nv_rs_crtc_clear_inflight_locked",
             "nv_rs_inflight_unreserve", "nv_rs_crtc_hold_inflight_locked", "nv_rs_crtc_swap_active_fbs_locked",
-            "nv_rs_inflight_reserve_locked",
-            "nv_rs_crtc_clear_pending_locked", "nv_rs_crtc_flip_retry_fn", "nv_rs_crtc_atomic_flush"))
+            "nv_rs_head_is_off", "nv_rs_inflight_reserve_locked",
+            "nv_rs_crtc_clear_pending_locked", "nv_rs_crtc_flip_retry_fn", "nv_rs_crtc_atomic_flush",
+            "nv_rs_crtc_atomic_disable", "nv_rs_drm_quiesce_crtcs"))
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "h"
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                            input=UNPLUG_LIGHT_HARNESS.replace("%s", body), text=True, check=True)
             for case, what in enumerate(("unchanged fb", "cursor cleared", "retry worker", "plugged", "disable",
-                                         "pin bound", "reservation and timeout")):
+                                         "pin bound", "reservation and timeout", "disable paths")):
                 with self.subTest(what):
                     run = subprocess.run([str(exe), str(case)], capture_output=True, text=True)
                     self.assertEqual(run.returncode, 0, run.stderr)

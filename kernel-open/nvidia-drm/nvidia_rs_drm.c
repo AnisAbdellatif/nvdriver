@@ -3505,6 +3505,12 @@ static void nv_rs_crtc_swap_active_fbs_locked(struct nv_rs_drm_crtc *nv_crtc,
 	nv_crtc->active_cursor_fb = new_cursor;
 }
 
+/* -EINPROGRESS: scanout is off, only link or monitor power cleanup is left. */
+static bool nv_rs_head_is_off(int disable_rc)
+{
+	return disable_rc == 0 || disable_rc == -EINPROGRESS;
+}
+
 static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
 					 struct drm_framebuffer *primary,
 					 struct drm_framebuffer *cursor,
@@ -3527,7 +3533,8 @@ static int nv_rs_inflight_reserve_locked(struct nv_rs_drm_crtc *nv_crtc,
 		/* The next commit finds the head off and lights it again with a full modeset. */
 		memset(&off, 0, sizeof(off));
 		off.head = nv_crtc->head;
-		if (nv_kms.commit_head(to_nv_drm_dev(nv_crtc->base.dev)->kms_dev, &off) != 0)
+		if (!nv_rs_head_is_off(nv_kms.commit_head(to_nv_drm_dev(nv_crtc->base.dev)->kms_dev,
+							  &off)))
 			return -EBUSY;
 		nv_rs_crtc_clear_inflight_locked(nv_crtc);
 		nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);
@@ -3671,16 +3678,17 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 		commit.enable = 0;
 		for (tries = 0; tries < 3; tries++) {
 			rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
-			if (rc != -EBUSY)
+			if (rc != -EBUSY && rc != -EINPROGRESS)
 				break;
 			usleep_range(1000, 2000);
 		}
-		if (rc == 0) {
+		if (nv_rs_head_is_off(rc)) {
 			mutex_lock(&nv_crtc->pending_lock);
 			nv_rs_crtc_clear_inflight_locked(nv_crtc);
 			nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);
 			mutex_unlock(&nv_crtc->pending_lock);
-		} else {
+		}
+		if (rc != 0) {
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, rc);
 		}
@@ -4447,14 +4455,14 @@ static bool nv_rs_drm_quiesce_crtcs(struct nv_rs_drm_device *nv_dev)
 			commit.enable = 0;
 			for (tries = 0; tries < 20; tries++) {
 				qrc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
-				if (qrc != -EBUSY)
+				if (qrc != -EBUSY && qrc != -EINPROGRESS)
 					break;
 				usleep_range(5000, 10000);
 			}
 		} else {
 			qrc = -ENODEV;
 		}
-		if (qrc == 0) {
+		if (nv_rs_head_is_off(qrc)) {
 			mutex_lock(&nv_crtc->pending_lock);
 			nv_rs_crtc_clear_inflight_locked(nv_crtc);
 			nv_rs_crtc_swap_active_fbs_locked(nv_crtc, NULL, NULL);

@@ -2168,11 +2168,11 @@ int main(void) {{
     assert(dev.heads[0].hw_dsc_enabled && dev.heads[0].hw_dpy_id == 0x2000U);
     assert(eval_needs_modeset(&dev, &dev.heads[0], &re_commit));
 
-    /* 2. Core detach succeeds, but DSC teardown fails: return -EBUSY, mark confirmed-detach
+    /* 2. Core detach succeeds, but DSC teardown fails: return -EINPROGRESS, mark confirmed-detach
      * cleanup pending, keep hw_dpy_id & pending sink mask intact, skip monitor power-off. */
     mock_idle_ok = true;
     mock_teardown_ok = false;
-    assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -EBUSY);
+    assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -EINPROGRESS);
     assert(kickoff_calls == 2U && make_room_calls == 2U && teardown_calls == 1U && pwr_off_calls == 0U);
     assert(!dev.heads[0].hw_active && !dev.heads[0].hw_detach_pending && dev.heads[0].hw_disable_cleanup_pending);
     assert(!dev.heads[0].hw_dsc_enabled && dev.heads[0].hw_dpy_id == 0x2000U);
@@ -2283,7 +2283,7 @@ int main(void) {{
     dev.dsc_teardown_sink_mask = 0x2000U;
     u32 ko_before = kickoff_calls, td_before = teardown_calls, pwr_before = pwr_off_calls;
     mock_teardown_ok = false;
-    assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -EBUSY);
+    assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -EINPROGRESS);
     assert(kickoff_calls == ko_before && teardown_calls == td_before + 1U && pwr_off_calls == pwr_before);
     assert(dev.heads[0].hw_pending_cleanup_dpy_mask == 0x2000U && !dev.heads[0].hw_active);
     mock_teardown_ok = true;
@@ -2292,7 +2292,7 @@ int main(void) {{
     assert(dev.heads[0].hw_pending_cleanup_dpy_mask == 0U && kms_dp_pending_dsc_mask(&dev) == 0U);
 
     /* Confirmed disconnect before DSC head disable skips absent-sink AUX writes while still
-     * marking/clearing source-side FEC and letting head disable finish without -EBUSY.
+     * marking/clearing source-side FEC and letting head disable finish with 0.
      * Also verifies NVDISP_HEAD_SET_CTRL_CURSOR disable is emitted before kickoff with CRC off. */
     memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
     dev.dsc_teardown_sink_mask = 0U;
@@ -2314,7 +2314,7 @@ int main(void) {{
 
     /* Display A (0x2000) in hw_pending_cleanup_dpy_mask survives Display B (0x0800) running
      * on the same head; disabling Display B powers off Display B immediately even if A's AUX
-     * teardown still fails (-EBUSY), and retry drains A without double powering off B! */
+     * teardown still fails (-EINPROGRESS), and retry drains A without double powering off B! */
     memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
     dev.dsc_disconnected_mask = 0U;
     dev.heads[0].hw_active = true;
@@ -2323,7 +2323,7 @@ int main(void) {{
     dev.dsc_teardown_sink_mask = 0x2000U;
     u32 pwr_b = pwr_off_calls;
     mock_teardown_ok = false;
-    assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -EBUSY);
+    assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -EINPROGRESS);
     assert(pwr_off_calls == pwr_b + 1U); /* B powered off immediately! */
     assert(dev.heads[0].hw_dpy_id == 0U && dev.heads[0].hw_pending_cleanup_dpy_mask == 0x2000U);
     mock_teardown_ok = true;
@@ -3917,7 +3917,7 @@ int main(void) {{
     pwr_off_log_n = 0U;
     mock_teardown_ok = false;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c) == -EINPROGRESS);
     assert(dev.dsc_pending_power_off_mask == 0x2000U && pwr_off_log_n == 0U);
 
     /* 5a. Reassign Head 0 to B (0x0800) while A's DSC cleanup STILL fails:
@@ -3945,7 +3945,7 @@ int main(void) {{
     dev.dsc_teardown_sink_mask = 0x2000U;
     mock_teardown_ok = false;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c) == -EINPROGRESS);
     mock_teardown_ok = true;
     c.head = 0U; c.enable = 1U; c.dpy_id = 0x0800U;
     assert(kms_hw_commit_head(&dev, &c) == 0);
@@ -3967,7 +3967,7 @@ int main(void) {{
     assert(dev.dsc_pending_power_off_mask == 0U && pwr_off_log_n == 0U);
 
     /* 6. Minor C4IM9: Failed kms_set_monitor_power_gsp(false) on disable preserves
-     * dsc_pending_power_off_mask + hw_pending_cleanup_dpy_mask, returns -EBUSY, clears
+     * dsc_pending_power_off_mask + hw_pending_cleanup_dpy_mask, returns -EINPROGRESS, clears
      * hw_active/hw_dpy_id so retry skips Core detach, and does NOT block unrelated B enable! */
     memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
     dev.dsc_teardown_sink_mask = 0U;
@@ -3978,14 +3978,14 @@ int main(void) {{
     mock_power_off_rc = -EIO;
     u32 ko_before = detach_kickoff_calls;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c) == -EINPROGRESS);
     assert(detach_kickoff_calls == ko_before + 1U);
     assert(!dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0U);
     assert(dev.dsc_pending_power_off_mask == 0x2000U &&
            dev.heads[0].hw_pending_cleanup_dpy_mask == 0x2000U);
 
     /* Retry disable while power-off still fails: skips Core detach and stays retryable! */
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c) == -EINPROGRESS);
     assert(detach_kickoff_calls == ko_before + 1U);
     assert(dev.dsc_pending_power_off_mask == 0x2000U &&
            dev.heads[0].hw_pending_cleanup_dpy_mask == 0x2000U);
@@ -4033,7 +4033,7 @@ int main(void) {{
     pwr_off_log_n = 0U;
     mock_teardown_ok = false;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c) == -EINPROGRESS);
     assert(dev.heads[0].hw_disable_cleanup_pending && dev.dsc_pending_power_off_mask == 0x2000U);
     kms_dp_cancel_pending_power_off_locked(&dev, 0x2000U);
     assert(dev.dsc_pending_power_off_mask == 0U && dev.dsc_teardown_sink_mask == 0x2000U);
@@ -4055,11 +4055,11 @@ int main(void) {{
     pwr_off_log_n = 0U;
     mock_teardown_ok = false;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c) == -EINPROGRESS);
     kms_dp_cancel_pending_power_off_locked(&dev, 0x2000U);
     assert(dev.dsc_pending_power_off_mask == 0U);
     /* Failed cleanup-only retry MUST NOT re-arm dsc_pending_power_off_mask! */
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c) == -EINPROGRESS);
     assert(dev.dsc_pending_power_off_mask == 0U && dev.dsc_teardown_sink_mask == 0x2000U);
     mock_teardown_ok = true;
     assert(kms_hw_commit_head(&dev, &c) == 0);
@@ -4080,7 +4080,7 @@ int main(void) {{
     pwr_off_log_n = 0U;
     mock_teardown_ok = false;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c) == -EINPROGRESS);
     assert(dev.dsc_pending_power_off_mask == 0U && dev.dsc_teardown_fec_mask == 0x2000U);
     /* A reconnects -> dsc_disconnected_mask clears; enabling B finishes FEC cleanup with 0 OFFs! */
     dev.dsc_disconnected_mask = 0U;
@@ -4115,6 +4115,27 @@ int main(void) {{
     assert(kms_hw_commit_head(&dev, &c) == 0 && sor_off_writes == 0U);
     c.head = 1U;
     assert(kms_hw_commit_head(&dev, &c) == 0 && sor_off_writes == 1U);
+
+    /* 11. -EINPROGRESS means "scanout off": a cleanup-only disable whose Window was never drained
+     * (another head's enable detached only Core) drains it first and reports -EBUSY until it has. */
+    for (u32 owned = 0U; owned < 2U; owned++) {{
+        memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+        dev.win_ready[0] = true;
+        dev.win_pb[0].cpu_va = &pb;
+        dev.heads[0].hw_scanout_live = true;
+        dev.heads[0].hw_dpy_id = owned ? 0x2000U : 0U;
+        dev.heads[0].hw_disable_cleanup_pending = owned != 0U;
+        dev.heads[0].hw_pending_cleanup_dpy_mask = 0x2000U;
+        dev.dsc_pending_power_off_mask = 0x2000U;
+        mock_power_off_rc = -EIO;
+        mock_idle_ok = false;
+        c.head = 0U; c.enable = 0U;
+        assert(kms_hw_commit_head(&dev, &c) == -EBUSY && dev.heads[0].hw_scanout_live);
+        mock_idle_ok = true;
+        assert(kms_hw_commit_head(&dev, &c) == -EINPROGRESS && !dev.heads[0].hw_scanout_live);
+        mock_power_off_rc = 0;
+        assert(kms_hw_commit_head(&dev, &c) == 0 && dev.dsc_pending_power_off_mask == 0U);
+    }}
     return 0;
 }}
 """

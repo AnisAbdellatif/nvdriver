@@ -5755,12 +5755,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * surface possibly still scanned: the disable must report failure. */
 		bool win_idle = !(dev->win_ready[head] && dev->win_pb[head].cpu_va);
 
-		if (!hs->hw_active && !hs->hw_detach_pending && prev_dpy == 0U &&
-		    hs->hw_pending_cleanup_dpy_mask != 0U) {
+		if (!hs->hw_active && !hs->hw_detach_pending && !hs->hw_scanout_live &&
+		    prev_dpy == 0U && hs->hw_pending_cleanup_dpy_mask != 0U) {
 			/* Failed first enable never started active scanout: retry pending DSC
 			 * cleanup directly without detaching Core or treating it as active. */
 			if (!kms_dp_drain_head_pending_mask(dev, hs, 0U))
-				return -EBUSY;
+				return -EINPROGRESS;
 			return 0;
 		}
 
@@ -5790,7 +5790,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			}
 			hs->hw_active = false;
 			hs->hw_detach_pending = false;
+			hs->hw_scanout_live = false;
 			hs->hw_disable_cleanup_pending = true;
+		} else if (hs->hw_scanout_live) {
+			/* Another head's enable detached only Core here: the Window must drain too. */
+			if (!win_idle && !kms_hw_detach_head_window(dev, head))
+				return -EBUSY;
+			hs->hw_scanout_live = false;
 		}
 		/* Core detach is confirmed (now or on a prior attempt). Stock
 		 * ApplyProposedModeSetHwStateOneHeadShutDown does NOT push HEAD_SET_DSC_*
@@ -5809,7 +5815,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				}
 				hs->hw_dsc_enabled = false;
 				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-				return -EBUSY;
+				return -EINPROGRESS;
 			}
 			hs->hw_pending_cleanup_dpy_mask &= ~prev_dpy;
 		}
@@ -5845,7 +5851,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
 			drain_ok = kms_dp_drain_head_pending_mask(dev, hs, prev_dpy);
 			if (!power_off_ok || !drain_ok)
-				return -EBUSY;
+				return -EINPROGRESS;
 			return 0;
 		}
 	}
