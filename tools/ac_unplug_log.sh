@@ -80,7 +80,8 @@ LOAD_PGID=""  # survives the leader being reaped: workers of the group may outli
 stop_group() {
   local pid=$1 i
   # the group, not just the leader: a wrapper may exit while its worker keeps loading the GPU
-  kill -TERM -- -"$pid" 2>/dev/null || return 0
+  # before the child has run setsid its group does not exist yet: fall back to the pid while we still own it
+  kill -TERM -- -"$pid" 2>/dev/null || { [ "${LOAD_PID:-}" = "$pid" ] && kill -TERM "$pid" 2>/dev/null; } || return 0
   for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- -"$pid" 2>/dev/null || break; sleep 0.2; done
   kill -0 -- -"$pid" 2>/dev/null && kill -KILL -- -"$pid" 2>/dev/null
   # bounded: a member stuck in D state survives KILL and must not stall the helper teardown
@@ -92,14 +93,15 @@ stop_group() {
   return 1
 }
 cleanup() {
-  local p
-  if [ -n "$LOAD_PGID" ]; then stop_group "$LOAD_PGID"; LOAD_PGID=""; LOAD_PID=""; fi
+  local p bad=0
+  if [ -n "$LOAD_PGID" ]; then stop_group "$LOAD_PGID" || bad=1; LOAD_PGID=""; LOAD_PID=""; fi
   for p in "${PIDS[@]}"; do
     kill -TERM "$p" 2>/dev/null || continue
     sleep 0.1
     kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null
     wait "$p" 2>/dev/null || true
   done
+  [ "$bad" -eq 0 ] || exit 1  # an unkillable load must not end in a success status
 }
 trap cleanup EXIT
 
@@ -155,7 +157,7 @@ while [ "$(date +%s)" -lt "$END" ]; do
     echo "AC $prev -> $ac at $(date +%T.%N)" | tee -a "$OUT/events.txt" || { echo "cannot write events.txt" >&2; exit 1; }
     prev=$ac
   fi
-  sync "$OUT/samples.csv" 2>/dev/null || sync || { echo "cannot flush samples to disk" >&2; exit 1; }
+  sync "$OUT/samples.csv" || { echo "cannot flush $OUT/samples.csv to disk" >&2; exit 1; }
   # never sleep past the end of the capture (the load keeps running meanwhile)
   rem=$(( END - $(date +%s) ))
   [ "$rem" -gt 0 ] || break
@@ -171,5 +173,5 @@ if ! { date -Is; B nvidia-smi -i "$GPU_IDX" -q -d POWER,CLOCK,PERFORMANCE; } > "
   echo "final nvidia-smi report incomplete (see $OUT/after.txt): capture is missing its last GPU snapshot" >&2
   sync; exit 1
 fi
-sync || { echo "final flush to disk failed" >&2; exit 1; }
+sync "$OUT"/* || { echo "final flush of $OUT to disk failed" >&2; exit 1; }
 echo "done: $OUT"
