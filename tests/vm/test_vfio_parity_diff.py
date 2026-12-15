@@ -67,7 +67,8 @@ class _FakePopen:
 
 
 _TREE = {"head": "h" * 40, "diff_sha256": "d" * 64, "untracked_sha256": "u" * 64}
-_CFG = {"cmd": "w", "tree": _TREE, "userspace": None, "home_mount": None, "extra_blk": [],
+_CFG = {"cmd": "w", "tree": _TREE, "kernel_sha256": "k", "ignored_inputs": {"a": "absent"}, "host_userspace": {"/usr/bin/nvidia-smi": "h"},
+        "host_firmware": {"/usr/lib/firmware/nvidia": "absent"}, "guest_devices": ["q35"], "userspace": None, "home_mount": None, "extra_blk": [],
         "home_mount_stat": None, "extra_blk_stat": []}
 
 
@@ -950,6 +951,63 @@ class VfioParityDiffTests(unittest.TestCase):
             rep["config"]["repo_rw"] = True
             (s / "report.json").write_text(json.dumps(rep))
             self.assertIn("repo_rw", self._cli(self._co(s, r, "--out-dir", str(p / "o"))))
+
+    def test_a_value_unknown_or_missing_in_both_arms_is_not_the_same_experiment(self) -> None:
+        ok = {"state": "passed", "passed": True}
+        log = "PASS a ok\n" + _smi_block("1 MHz")
+        def cmp_with(**cfg):
+            c = {**_CFG, **cfg}
+            rep = {"bdfs": ["0000:01:00.0"], "config": c, **ok}
+            return vdiff.compare_artifacts(dict(rep), log, dict(rep), log)
+        self.assertTrue(cmp_with()["passed"])
+        for k, bad in (("kernel_sha256", None), ("ignored_inputs", {"a": None}), ("host_userspace", {"/usr/bin/nvidia-smi": None}),
+                       ("host_firmware", {"x": None}), ("guest_devices", []), ("cmd", ""), ("tree", {}), ("romfile", "/r.rom")):
+            res = cmp_with(**{k: bad})
+            self.assertFalse(res["passed"], k)
+            self.assertTrue(any(k in d["field"] for d in res["strict_diffs"]), k)
+        for k in ("kernel_sha256", "host_firmware", "guest_devices", "ignored_inputs", "host_userspace"):  # key absent in both
+            c = {x: v for x, v in _CFG.items() if x != k}
+            rep = {"bdfs": ["0000:01:00.0"], "config": c, **ok}
+            self.assertFalse(vdiff.compare_artifacts(dict(rep), log, dict(rep), log)["passed"], k)
+
+    def test_run_vfio_arm_forwards_every_experiment_flag_and_starts_its_own_session(self) -> None:
+        seen = {}
+
+        def pop(cmd, **k):
+            seen["cmd"], seen["kw"] = cmd, k
+            raise OSError("stop here")
+        with mock.patch.object(vdiff.subprocess, "Popen", pop), self.assertRaises(OSError):
+            vdiff.run_vfio_arm("stock", ["0000:01:00.0", "0000:02:00.0"], "WL", timeout=7, rombar_off=True, romfile="/r.rom",
+                               stock_kmods_dir="/k", acpi_pr3=True, with_companions=True, modparams="a=1",
+                               arm_dir=Path("/nonexistent/arm"))
+        c = seen["cmd"]
+        for flag in ("--rombar-off", "--acpi-pr3", "--with-companions"):
+            self.assertIn(flag, c)
+        for flag, val in (("--romfile", "/r.rom"), ("--stock-kmods-dir", "/k"), ("--modparams", "a=1"), ("--timeout", "7"),
+                          ("--cmd", "WL"), ("--driver", "stock")):
+            self.assertEqual(c[c.index(flag) + 1], val, flag)
+        self.assertEqual([c[i + 1] for i, x in enumerate(c) if x == "--bdf"], ["0000:01:00.0", "0000:02:00.0"])
+        self.assertIs(seen["kw"].get("start_new_session"), True)
+
+    def test_run_dir_reads_refuse_fifos_and_links_without_waiting(self) -> None:
+        import signal as sg
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            os.mkfifo(d / "report.json")
+            (d / "real").write_text("{}")
+            (d / "serial.log").symlink_to(d / "real")
+            sg.signal(sg.SIGALRM, lambda *a: (_ for _ in ()).throw(AssertionError("blocked on a FIFO")))
+            sg.alarm(10)
+            try:
+                with self.assertRaises(OSError):
+                    vdiff.read_run_dir(d)
+                self.assertIsNone(vdiff._read_report(d / "report.json"))
+                (d / "report.json").unlink()
+                (d / "report.json").write_text("{}")
+                with self.assertRaises(OSError):  # a symlinked serial.log is not followed
+                    vdiff.read_run_dir(d)
+            finally:
+                sg.alarm(0)
 
     def test_compare_only_refuses_a_report_that_is_not_an_object(self) -> None:
         for junk in ("[]", "null", "7", '"x"', "[{}]"):

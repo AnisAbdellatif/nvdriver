@@ -388,10 +388,18 @@ def resolve_default_workload_cmd() -> str:
     return '/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
 
 
+REQUIRED_CONFIG = ("cmd", "kernel_sha256", "ignored_inputs", "host_firmware", "guest_devices")
+
+
+def _has_unknown(v: Any) -> bool:
+    """True when `v` is None or a dict holding a None anywhere below."""
+    return any(_has_unknown(x) for x in v.values()) if isinstance(v, dict) else v is None
+
+
 def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: bool = False) -> list[dict[str, Any]]:
     """The one place both arms are checked for having run the same experiment: same GPUs, same recorded
-    configuration (command text, kernel/ROM/module hashes, the checkout's `tree` identity, the userspace
-    digest, ...), a known tree, and no host-side input whose contents are not hashed (--home-mount,
+    configuration (command text, kernel and ROM hashes, the checkout's `tree` identity, the ignored workload
+    directories, host userspace and firmware digests, the guest device layout ...), every one of them known, a known tree, and no host-side input whose contents are not hashed (--home-mount,
     --extra-blk) unless both arms ran in this one invocation (then path, size and mtime must match, which
     the equality below enforces). Used by the live run and --compare-only alike; any doubt refuses."""
     out: list[dict[str, Any]] = []
@@ -408,7 +416,15 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
         for where, holder in (("report", rep), ("config", cfg)):
             if "repo_rw" in holder and holder["repo_rw"] is not False:  # an old runner exported the checkout writable
                 out.append({"field": f"{where}.repo_rw.{arm}", "problem": "the guest may have had a writable checkout (repo_rw present and not false)"})
-        if not isinstance(cfg.get("tree"), dict):
+        for k in REQUIRED_CONFIG:  # equal-but-unknown (None, missing, empty) in both arms is not "the same experiment"
+            v = cfg.get(k)
+            if v in (None, "", {}, []) or _has_unknown(v):
+                out.append({"field": f"config.{k}.{arm}", "problem": "missing or unknown in the recorded configuration"})
+        if cfg.get("romfile") and not cfg.get("romfile_sha256"):
+            out.append({"field": f"config.romfile_sha256.{arm}", "problem": "a ROM file was used but its hash is unknown"})
+        if "host_userspace" not in cfg or _has_unknown(cfg.get("host_userspace")):
+            out.append({"field": f"config.host_userspace.{arm}", "problem": "missing, or a host userspace file could not be hashed"})
+        if not isinstance(cfg.get("tree"), dict) or not cfg["tree"]:
             out.append({"field": f"config.tree.{arm}", "problem": "the checkout's identity is unknown (git failed or the report predates it)"})
         if (cfg.get("home_mount") or cfg.get("extra_blk")) and not same_invocation:
             out.append({"field": f"config.host_inputs.{arm}", "problem": (
@@ -747,7 +763,8 @@ def run_vfio_arm(
         cmd += ["--modparams", modparams]
 
     # The child publishes "started" before its first unbind and a final state last, each atomically;
-    # the parent accepts only a report carrying this run_id, so a stale or foreign report never counts.
+    # the parent reads only its own fresh per-arm directory (the runner refuses an existing one), so a stale
+    # or foreign report never counts.
     if driver == "stock" and not allow_stock_version:
         cmd += ["--expect-stock-version", BASELINE_STOCK_VERSION]  # refused in the runner's host phase
     report_out = arm_dir / "report.json"
