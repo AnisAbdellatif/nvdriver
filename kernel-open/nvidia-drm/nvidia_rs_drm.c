@@ -3186,10 +3186,16 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 	struct drm_pending_vblank_event *ev = NULL;
 	struct nv_rs_inflight_fb *spare[NV_RS_INFLIGHT_RESERVE] = { NULL };
 	bool reserved;
-	int rc;
+	int rc, idx;
 
 	mutex_lock(&nv_crtc->pending_lock);
 	if (!nv_crtc->has_pending_commit || !nv_dev || !nv_dev->kms_dev || nv_dev->hw_suspended) {
+		mutex_unlock(&nv_crtc->pending_lock);
+		return;
+	}
+	/* Same section rule as nv_rs_crtc_atomic_flush(). */
+	if (!drm_dev_enter(crtc->dev, &idx)) {
+		nv_rs_crtc_clear_pending_locked(nv_crtc, true);
 		mutex_unlock(&nv_crtc->pending_lock);
 		return;
 	}
@@ -3208,6 +3214,7 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 		nv_rs_crtc_clear_pending_locked(nv_crtc, false);
 		mutex_unlock(&nv_crtc->pending_lock);
 		nv_rs_crtc_complete_event(crtc, ev);
+		drm_dev_exit(idx);
 		return;
 	}
 	/* Any failure after the reservation may follow a kickoff (a Core
@@ -3222,12 +3229,14 @@ static void nv_rs_crtc_flip_retry_fn(struct work_struct *work)
 		nv_crtc->pending_retries++;
 		mutex_unlock(&nv_crtc->pending_lock);
 		schedule_delayed_work(&nv_crtc->flip_retry_work, msecs_to_jiffies(10));
+		drm_dev_exit(idx);
 		return;
 	}
 	pr_warn_ratelimited("nvidia_rs_drm: head %u deferred flip commit failed (%d)\n",
 			    nv_crtc->pending_commit.head, rc);
 	nv_rs_crtc_clear_pending_locked(nv_crtc, true);
 	mutex_unlock(&nv_crtc->pending_lock);
+	drm_dev_exit(idx);
 }
 
 static void nv_rs_crtc_destroy(struct drm_crtc *crtc)
@@ -3289,7 +3298,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	struct nv_rs_kms_head_commit commit;
-	int commit_ok = 1;
+	int commit_ok = 1, idx;
 
 	cancel_delayed_work_sync(&nv_crtc->flip_retry_work);
 	mutex_lock(&nv_crtc->pending_lock);
@@ -3301,6 +3310,18 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		struct drm_plane_state *cs = crtc->cursor ? crtc->cursor->state : NULL;
 		u32 ci;
 
+		/* Teardown detaches each head once, so nothing may light one after unplug.  The
+		 * section covers the submission, the fb pins and the retry arming (a nonblocking
+		 * tail runs outside nv_rs_atomic_commit()'s section): drm_dev_unplug() waits for
+		 * it, and the quiesce that follows sees all three. */
+		if (!drm_dev_enter(crtc->dev, &idx)) {
+			mutex_lock(&nv_crtc->pending_lock);
+			nv_crtc->pending_event = crtc_state->event;
+			crtc_state->event = NULL;
+			nv_rs_crtc_clear_pending_locked(nv_crtc, true);
+			mutex_unlock(&nv_crtc->pending_lock);
+			return;
+		}
 		memset(&commit, 0, sizeof(commit));
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 1;
@@ -3412,6 +3433,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 						      msecs_to_jiffies(10));
 			}
 		}
+		drm_dev_exit(idx);
 	}
 
 	if (commit_ok && crtc_state && crtc_state->event) {

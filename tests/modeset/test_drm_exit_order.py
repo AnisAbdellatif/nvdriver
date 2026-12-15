@@ -862,6 +862,199 @@ int main(void) {
 """
 
 
+UNPLUG_LIGHT_HARNESS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint32_t u32; typedef uint64_t u64; typedef int32_t s32;
+#define GFP_KERNEL 0
+#define kzalloc(n, f) calloc(1, n)
+#define kfree free
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#define WARN_ON_ONCE(x) (x)
+#define pr_warn_ratelimited(...) ((void)0)
+#define msecs_to_jiffies(x) (x)
+#define usleep_range(a, b) ((void)0)
+#define DRM_FORMAT_MOD_INVALID 0
+#define mutex_lock(m) ((*(m))++)
+#define mutex_unlock(m) ((*(m))--)
+#define spin_lock_irqsave(l, f) ((void)(f), (*(l))++)
+#define spin_unlock_irqrestore(l, f) ((void)(f), (*(l))--)
+struct list_head { struct list_head *next, *prev; };
+static void list_add_tail(struct list_head *n, struct list_head *h)
+{ n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n; }
+static void list_del(struct list_head *n) { n->prev->next = n->next; n->next->prev = n->prev; }
+#define list_for_each_entry(p, h, m) \
+    for (p = container_of((h)->next, __typeof__(*p), m); &p->m != (h); p = container_of(p->m.next, __typeof__(*p), m))
+#define list_for_each_entry_safe(p, t, h, m) \
+    for (p = container_of((h)->next, __typeof__(*p), m), t = container_of(p->m.next, __typeof__(*p), m); \
+         &p->m != (h); p = t, t = container_of(t->m.next, __typeof__(*t), m))
+struct work_struct { int unused; };
+struct delayed_work { struct work_struct work; };
+struct dma_fence { int e; };
+struct drm_pending_vblank_event { struct { struct dma_fence *fence; } base; };
+struct drm_format_info { u32 format; };
+struct drm_framebuffer { int refs; u32 width, height, pitches[1], offsets[1]; u64 modifier;
+                         struct drm_format_info *format; };
+struct drm_plane_state { struct drm_framebuffer *fb; bool visible; int crtc_x, crtc_y, crtc_w, crtc_h; };
+struct drm_plane { struct drm_plane_state *state; };
+struct drm_device { bool unplugged; int event_lock; void *dev_private; };
+struct drm_crtc { struct drm_device *dev; struct drm_plane *primary, *cursor; };
+struct mode { int clock, hdisplay, hsync_start, hsync_end, htotal, vdisplay, vsync_start, vsync_end, vtotal;
+              u32 flags; };
+struct drm_crtc_state { bool active, async_flip; struct mode adjusted_mode; struct drm_pending_vblank_event *event; };
+typedef struct { struct drm_crtc_state *cs; } nv_rs_drm_atomic_state_t;
+#define drm_atomic_get_new_crtc_state(s, c) ((s)->cs)
+struct sg { u64 a; }; struct sg_table { int nents; struct sg *sgl; };
+#define sg_dma_address(s) ((s)->a)
+enum { NV_RS_GEM_DMABUF = 1 };
+struct nv_rs_kms_memory { int unused; };
+struct nv_rs_gem_object { int kind; struct sg_table *import_sgt; struct nv_rs_kms_memory *kms_mem; };
+struct nv_rs_drm_fb { struct drm_framebuffer base; struct nv_rs_gem_object *nv_gem; bool has_modifier; };
+struct nv_rs_kms_head_commit { u32 head, dpy_id, connector_type, sor_index; uint8_t enable, tearing;
+    struct { u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal, vdisplay, vsync_start, vsync_end,
+             vtotal, flags; } mode;
+    struct nv_rs_kms_memory *primary_mem, *cursor_mem; u64 primary_dma_addr, fb_modifier;
+    u32 fb_width, fb_height, fb_pitch, fb_format, fb_offset, cursor_w, cursor_h; s32 cursor_x, cursor_y; };
+struct drm_connector_state { struct drm_crtc *crtc; };
+struct nv_rs_drm_connector { struct { struct drm_connector_state *state; } base;
+                             struct { u32 dpy_id, type, sor_index; } info; };
+struct nv_rs_drm_device { void *kms_dev; bool hw_suspended; u32 num_connectors;
+                          struct nv_rs_drm_connector connectors[1]; };
+struct nv_rs_inflight_fb { struct list_head link; struct drm_framebuffer *fb; };
+struct nv_rs_drm_crtc { struct drm_crtc base; u32 head; struct delayed_work flip_retry_work; int pending_lock;
+    struct nv_rs_kms_head_commit pending_commit; struct drm_framebuffer *pending_primary_fb, *pending_cursor_fb;
+    struct list_head inflight_fbs; struct drm_framebuffer *active_primary_fb, *active_cursor_fb;
+    struct drm_pending_vblank_event *pending_event; bool has_pending_commit, win_update_in_flight;
+    u32 pending_retries; };
+#define to_nv_drm_dev(d) ((struct nv_rs_drm_device *)(d)->dev_private)
+#define to_nv_crtc(c) container_of(c, struct nv_rs_drm_crtc, base)
+#define to_nv_fb(f) container_of(f, struct nv_rs_drm_fb, base)
+static int depth, commits, sent, armed, rearmed, commit_rc;
+__attribute__((unused)) static bool drm_dev_enter(struct drm_device *d, int *idx)
+{ *idx = 7; if (d->unplugged) return false; depth++; return true; }
+__attribute__((unused)) static void drm_dev_exit(int idx) { assert(idx == 7 && depth == 1); depth--; }
+/* The fb refcounts change only inside the section while plugged: unplug then waits for the pins. */
+static bool plugged;
+static void drm_framebuffer_get(struct drm_framebuffer *f) { assert(depth == 1); f->refs++; }
+static void drm_framebuffer_put(struct drm_framebuffer *f) { f->refs--; }
+static void dma_fence_set_error(struct dma_fence *f, int e) { f->e = e; }
+static int drm_crtc_vblank_get(struct drm_crtc *c) { (void)c; return 0; }
+static void drm_crtc_send_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e)
+{ assert(e && c->dev->event_lock == 1); sent++; }
+static void drm_crtc_arm_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e)
+{ assert(e && c->dev->event_lock == 1); armed++; }
+#define cancel_delayed_work_sync(w) ((void)(w))
+#define schedule_delayed_work(w, d) ((void)(w), assert(depth == 1), rearmed++)
+static int commit_head(void *k, struct nv_rs_kms_head_commit *c)
+{ (void)k; assert(plugged && depth == 1 && c->enable == 1); commits++; return commit_rc; }
+static struct { int (*commit_head)(void *, struct nv_rs_kms_head_commit *); } nv_kms = { commit_head };
+#define NV_RS_INFLIGHT_RESERVE 2
+%s
+static struct nv_rs_drm_device nd;
+static struct drm_device dev;
+static struct nv_rs_drm_crtc c;
+static struct nv_rs_drm_fb pfb, cfb;
+static struct drm_plane_state ps, cs;
+static struct drm_plane primary, cursor;
+static struct dma_fence fence;
+static struct drm_pending_vblank_event ev;
+static struct drm_crtc_state crtc_state;
+static nv_rs_drm_atomic_state_t state = { &crtc_state };
+
+/* Head 0 lit with a primary and a cursor fb; the new commit carries an event. */
+static void reset(bool is_plugged, int rc)
+{
+    plugged = is_plugged; commit_rc = rc;
+    commits = sent = armed = rearmed = 0;
+    memset(&c, 0, sizeof(c));
+    dev = (struct drm_device){ .unplugged = !plugged, .dev_private = &nd };
+    nd.kms_dev = &nd;
+    pfb.base.refs = cfb.base.refs = 2;
+    ps = (struct drm_plane_state){ &pfb.base, true, 0, 0, 0, 0 };
+    cs = (struct drm_plane_state){ &cfb.base, true, 0, 0, 0, 0 };
+    primary.state = &ps; cursor.state = &cs;
+    c.base = (struct drm_crtc){ &dev, &primary, &cursor };
+    c.inflight_fbs.next = c.inflight_fbs.prev = &c.inflight_fbs;
+    c.active_primary_fb = &pfb.base; c.active_cursor_fb = &cfb.base;
+    fence.e = 0; ev.base.fence = &fence;
+    crtc_state = (struct drm_crtc_state){ .active = true, .event = &ev };
+}
+static void refused(void)
+{
+    assert(commits == 0 && rearmed == 0);
+    assert(sent == 1 && armed == 0 && fence.e == -EIO);
+    assert(!crtc_state.event && !c.pending_event && !c.has_pending_commit);
+    /* Quiesce still owns the pins of what the head scans. */
+    assert(c.active_primary_fb == &pfb.base && c.active_cursor_fb == &cfb.base);
+    assert(pfb.base.refs == 2 && cfb.base.refs == 2);
+    assert(depth == 0 && c.pending_lock == 0 && dev.event_lock == 0);
+}
+static void defer(void)
+{
+    nv_rs_crtc_atomic_flush(&c.base, &state);
+    assert(commits == 3 && rearmed == 1 && c.has_pending_commit && c.pending_event == &ev && !sent && !armed);
+    assert(depth == 0 && c.pending_lock == 0);
+}
+int main(int argc, char **argv)
+{
+    assert(argc == 2);
+    switch (atoi(argv[1])) {
+    case 0: /* unplugged, CRTC active, unchanged fbs */
+        reset(false, 0);
+        nv_rs_crtc_atomic_flush(&c.base, &state);
+        refused();
+        break;
+    case 1: /* unplugged, CRTC active, cursor cleared */
+        reset(false, 0);
+        cs.fb = NULL; cs.visible = false;
+        nv_rs_crtc_atomic_flush(&c.base, &state);
+        refused();
+        break;
+    case 2: /* deferred while plugged, device unplugged before the retry runs */
+        reset(true, -EBUSY);
+        defer();
+        dev.unplugged = true; plugged = false; commits = rearmed = 0;
+        nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+        assert(c.inflight_fbs.next != &c.inflight_fbs);
+        pfb.base.refs--; cfb.base.refs--; /* the in-flight pins stay for quiesce */
+        refused();
+        break;
+    case 3: /* plugged: submission, pins and re-arm all inside the section, which is always left */
+        reset(true, 0);
+        nv_rs_crtc_atomic_flush(&c.base, &state);
+        assert(commits == 1 && armed == 1 && sent == 0 && rearmed == 0 && depth == 0 && !crtc_state.event);
+        reset(true, -EBUSY);
+        defer();
+        nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+        assert(commits == 4 && rearmed == 2 && depth == 0 && c.pending_lock == 0);
+        commit_rc = 0;
+        nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+        assert(commits == 5 && armed == 1 && depth == 0 && c.pending_lock == 0 && !c.has_pending_commit);
+        reset(true, -EBUSY);
+        defer();
+        commit_rc = -EINVAL;
+        nv_rs_crtc_flip_retry_fn(&c.flip_retry_work.work);
+        assert(commits == 4 && rearmed == 1 && sent == 1 && fence.e == -EIO && depth == 0 && c.pending_lock == 0);
+        break;
+    case 4: /* unplugged, disabled CRTC (shutdown): the event is completed the normal way */
+        reset(false, 0);
+        crtc_state.active = false;
+        nv_rs_crtc_atomic_flush(&c.base, &state);
+        assert(commits == 0 && armed + sent == 1 && fence.e == 0 && depth == 0);
+        break;
+    default:
+        assert(0);
+    }
+    return 0;
+}
+"""
+
+
 class DrmTeardownBlocksLateCommits(unittest.TestCase):
     """No commit may attach a framebuffer after the leaked-device revoker walk (CodeRabbit EJ8Hr)."""
 
@@ -896,6 +1089,23 @@ class DrmTeardownBlocksLateCommits(unittest.TestCase):
     def test_cancelled_event_sent_now_not_armed(self):
         # CodeRabbit EKBi8: a cancelled flip must not wait for a vblank that may never come.
         self._run(CANCEL_EVENT_HARNESS, func(SRC.read_text(), "nv_rs_crtc_clear_pending_locked"))
+
+    def test_active_crtc_is_never_lit_after_unplug(self):
+        import subprocess
+        import tempfile
+        drm = SRC.read_text()
+        body = "\n".join(func(drm, n) for n in (
+            "nv_rs_crtc_complete_event", "nv_rs_crtc_clear_inflight_locked", "nv_rs_inflight_reserve",
+            "nv_rs_inflight_unreserve", "nv_rs_crtc_hold_inflight_locked", "nv_rs_crtc_swap_active_fbs_locked",
+            "nv_rs_crtc_clear_pending_locked", "nv_rs_crtc_flip_retry_fn", "nv_rs_crtc_atomic_flush"))
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "h"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                           input=UNPLUG_LIGHT_HARNESS.replace("%s", body), text=True, check=True)
+            for case, what in enumerate(("unchanged fb", "cursor cleared", "retry worker", "plugged", "disable")):
+                with self.subTest(what):
+                    run = subprocess.run([str(exe), str(case)], capture_output=True, text=True)
+                    self.assertEqual(run.returncode, 0, run.stderr)
 
 
 if __name__ == "__main__":
