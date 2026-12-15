@@ -100,9 +100,13 @@ norm_bdf() {
 }
 # The load runs with one TERM-ignoring anchor (sleep) in its group: while it lives the kernel cannot recycle the
 # group id, so LOAD_PGID is ours until stop_group KILLs the anchor. group_workers lists the OTHER members.
-ANCHOR_ARG=2147483647
-launch_load() { setsid bash -c '(trap "" TERM; exec sleep '"$ANCHOR_ARG"') & exec "$@"' load "$@" > "$OUT/load.log" 2>&1 & }
-group_workers() { ps -o args= -g "$1" 2>/dev/null | grep -vxF "sleep $ANCHOR_ARG"; }
+ANCHOR_ARG=100000 # finite: an anchor leaked by a SIGKILLed logger ends by itself after ~28 h
+# the anchor is double-forked so the load never sees an unexpected child
+launch_load() { setsid bash -c '( (trap "" TERM; exec sleep '"$ANCHOR_ARG"') & ) ; exec "$@"' load "$@" > "$OUT/load.log" 2>&1 & }
+# members of process group $1 (selected by pgid, the same id stop_group signals) other than the anchor
+group_workers() {
+  ps -eo pgid=,args= 2>/dev/null | awk -v g="$1" -v a="sleep $ANCHOR_ARG" '$1==g { $1=""; sub(/^ /,""); if ($0!=a) f=1 } END{exit !f}'
+}
 # TERM, short grace, then KILL, then reap: a workload ignoring TERM must not hang cleanup
 stop_group() {
   local pid=$1 i
@@ -131,6 +135,7 @@ stop_helpers() {
 }
 cleanup() {
   local bad=0
+  trap '' INT TERM HUP # a second signal must not interrupt the group teardown and leak the anchor
   if [ -n "$LOAD_PGID" ]; then stop_group "$LOAD_PGID" || bad=1; LOAD_PGID=""; LOAD_PID=""; fi
   stop_helpers
   [ "$bad" -eq 0 ] || exit 1  # an unkillable load must not end in a success status
@@ -226,14 +231,14 @@ fi
 for i in $(seq 150); do [ -n "$LOAD_PID" ] && kill -0 "$LOAD_PID" 2>/dev/null || break; sleep 0.2; done
 if [ -n "$LOAD_PID" ] && kill -0 "$LOAD_PID" 2>/dev/null; then
   echo "load still running after the final report: its result is unknown, stopping it; run FAILED" >&2
-  stop_group "$LOAD_PGID"; sync; exit 1
+  stop_group "$LOAD_PGID" && LOAD_PGID=""; sync; exit 1
 fi
 check_load # exits 1 on a nonzero status; a load collected earlier had status 0
 # the leader is gone: workers of its group may still run (bounded wait); anything left means result unknown
 for i in $(seq 50); do group_workers "$LOAD_PGID" >/dev/null || break; sleep 0.2; done
 if [ -n "$LOAD_PGID" ] && group_workers "$LOAD_PGID" >/dev/null; then
   echo "load leader exited but members of its group still run: result unknown, stopping them; run FAILED" >&2
-  stop_group "$LOAD_PGID"; sync; exit 1
+  stop_group "$LOAD_PGID" && LOAD_PGID=""; sync; exit 1
 fi
 # the wait above can be long: re-check the helpers and the driver before declaring success
 helpers_alive || { echo "a logger helper exited during the final wait; capture incomplete" >&2; sync; exit 1; }
