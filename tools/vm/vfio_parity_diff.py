@@ -541,24 +541,51 @@ def _stop_runner(proc: subprocess.Popen[str], signum: int) -> tuple[str, str]:
             proc.pid, f"runner PID {proc.pid} is still running and holds the GPU lock") from None
 
 
-def _runner_gone_error(driver: str, proc: subprocess.Popen[str], runner: Any, err_text: str) -> Exception:
-    """Why an exited runner left no final report. QemuStillRunning (so the lifecycle keeps `errored` and
-    names the PID even when a signal was recorded) unless the runner's own report says QEMU is gone."""
+def runner_outcome(report: Any, returncode: int | None, signum: int | None) -> str:
+    """What the runner's last word means (pure; decided from structured fields and the exit status only,
+    never from message text). `report` is this run's report or None; `signum` is the signal this parent
+    forwarded, if any. Returns:
+      live          a child is listed in live_children (QEMU or a stuck host step may be running)
+      live_unknown  last state is `started` in the hardware phase: the runner died, so QEMU or a host
+                    step may be running and nobody listed it
+      final         a verdict (passed/failed) and no live child
+      interrupted   the runner reports interrupted, or it left no hardware-phase trace (no report, or
+                    started in "prepare") and exited with the status of the signal we forwarded
+      error         anything else (nothing is known to be running)"""
+    if not isinstance(report, dict):
+        report = {}
+    children = report.get("live_children")
+    state, phase = report.get("state"), report.get("phase")
+    if isinstance(children, list) and children:
+        return "live"
+    if state in _rvg().FINAL_STATES:
+        return "final"
+    if state == "interrupted":
+        return "interrupted"
+    if state == "started" and phase == "hardware":
+        return "live_unknown"
+    if state in (None, "started") and signum is not None and returncode == 128 + signum:
+        return "interrupted"
+    return "error"
+
+
+def _runner_error(outcome: str, driver: str, proc: subprocess.Popen[str], runner: Any, err_text: str) -> Exception:
+    """The exception for a runner outcome other than final/interrupted. The text is for humans only."""
+    rvg = _rvg()
     state = runner.get("state") if isinstance(runner, dict) else None
     text = f"{driver} runner exited (rc={proc.returncode}) with report state {state!r}" + (
         "" if isinstance(runner, dict) else " (no report for this run)")
-    if isinstance(runner, dict):
-        if runner.get("error"):
-            text += f": {runner['error']}"
-        if state == "started":
-            pid = runner.get("qemu_pid")
-            text += "; its QEMU may still be running" + (f" (QEMU PID {pid})" if pid else "")
+    if isinstance(runner, dict) and runner.get("error"):
+        text += f": {runner['error']}"
     tail = (err_text or "").strip()
     text += f"\nrunner stderr: {tail}" if tail else ""
-    err = str(runner.get("error") or "") if isinstance(runner, dict) else ""
-    if state in (None, "started") or "still be running" in err:
-        pid = runner.get("qemu_pid") if isinstance(runner, dict) else None
-        return _rvg().QemuStillRunning(int(pid) if isinstance(pid, int) else proc.pid, text)
+    if outcome == "live":
+        kids = [k for k in runner["live_children"] if isinstance(k, dict) and isinstance(k.get("pid"), int)]
+        text += "; live children: " + ", ".join(f"{k.get('role')} PID {k['pid']} (holds lock: {k.get('holds_lock')})" for k in kids)
+        return rvg.QemuStillRunning(kids[0]["pid"] if kids else proc.pid, text, kids or None)
+    if outcome == "live_unknown":
+        text += "; the runner died in the hardware phase, so its QEMU or a host step may still be running"
+        return rvg.QemuStillRunning(proc.pid, text, [rvg.live_child("runner", proc.pid, True)])
     return RuntimeError(text)
 
 
@@ -641,20 +668,22 @@ def run_vfio_arm(
         stopped = True
         _out, err_text = _stop_runner(proc, exc.signum)
         runner = _read_report(report_out, run_id)
-        if isinstance(runner, dict) and runner.get("state") == "interrupted":
+        outcome = runner_outcome(runner, proc.returncode, exc.signum)
+        if outcome == "interrupted":
             raise
-        raise _runner_gone_error(driver, proc, runner, err_text) from None
+        raise _runner_error(outcome, driver, proc, runner, err_text) from None
     finally:
         if proc is not None and not stopped and proc.poll() is None:  # any other way out: ask the runner to stop, never KILL it
             _stop_runner(proc, signal.SIGTERM)
     report = _read_report(report_out, None)
-    if not isinstance(report, dict) or report.get("run_id") != run_id or report.get("state") not in _rvg().FINAL_STATES:
-        mine = report if isinstance(report, dict) and report.get("run_id") == run_id else None
+    mine = report if isinstance(report, dict) and report.get("run_id") == run_id else None
+    outcome = runner_outcome(mine, proc.returncode, None)
+    if outcome != "final":
         if mine is None:
             raise RuntimeError(
                 f"run_vfio_guest.py ({driver}) produced no final report for run {run_id} "
                 f"(rc={proc.returncode}):\n{out_text}\n{err_text}")
-        raise _runner_gone_error(driver, proc, mine, err_text)
+        raise _runner_error(outcome, driver, proc, mine, err_text)
     log_bytes = log_out.read_bytes() if log_out.is_file() else b""
     try:
         check_report_binding(report, log_bytes, driver, allow_stock_version)

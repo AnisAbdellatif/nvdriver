@@ -606,6 +606,35 @@ class VfioParityDiffTests(unittest.TestCase):
             out = json.loads((p / "o.json").read_text())
             self.assertEqual((out["stock_module_version"], out["stock_version_override"]), ("610.1", True))
 
+    def test_runner_outcome_table_over_state_phase_children_exit_and_signal(self) -> None:
+        import itertools
+        kid = [{"role": "qemu", "pid": 5, "holds_lock": True}]
+        n = 0
+        for state, phase, kids, rc, sig in itertools.product(
+                (None, "started", "errored", "interrupted", "passed", "failed", "refused", "timed_out"),
+                (None, "prepare", "hardware"), ([], kid), (None, 0, 1, 130, -9), (None, 2)):
+            rep = None if state is None else {"state": state, "phase": phase, "live_children": kids}
+            if rep is None:
+                want = "interrupted" if sig is not None and rc == 128 + sig else "error"
+            elif kids:
+                want = "live"
+            elif state in ("passed", "failed"):
+                want = "final"
+            elif state == "interrupted":
+                want = "interrupted"
+            elif state == "started" and phase == "hardware":
+                want = "live_unknown"
+            elif state == "started" and sig is not None and rc == 128 + sig:
+                want = "interrupted"
+            else:
+                want = "error"
+            self.assertEqual(vdiff.runner_outcome(rep, rc, sig), want, (rep, rc, sig))
+            n += 1
+        self.assertEqual(n, 8 * 3 * 2 * 5 * 2)
+        # a message can never change the decision
+        rep = {"state": "errored", "phase": "hardware", "live_children": [], "error": "QEMU may still be running, PID 1"}
+        self.assertEqual(vdiff.runner_outcome(rep, 1, None), "error")
+
     def test_interrupt_is_injected_at_each_point_and_the_runner_answer_decides(self) -> None:
         import signal as sg
         rvg = vdiff._rvg()
@@ -615,7 +644,7 @@ class VfioParityDiffTests(unittest.TestCase):
                         with_companions=False, modparams="", report_out=rep, log_out=Path(td) / "run.log")
             calls: list = []
 
-            def make(answer, stuck=False):
+            def make(answer, stuck=False, rc=130):
                 class Child:
                     pid = 7
                     returncode = None
@@ -635,7 +664,7 @@ class VfioParityDiffTests(unittest.TestCase):
                                 raise vdiff.subprocess.TimeoutExpired("x", timeout)
                             if answer:
                                 rep.write_text(json.dumps({"run_id": self.run_id, **answer}))
-                            self.returncode = 130
+                            self.returncode = rc
                         return "", "runner stderr: boom"
 
                     def poll(self):
@@ -648,23 +677,33 @@ class VfioParityDiffTests(unittest.TestCase):
                         calls.append(("kill",))  # the parent must never call this
                 return Child
             ph: dict[str, bool] = {}
-            for name, answer, stuck, exc_type, needle in (
-                ("runner says interrupted", {"state": "interrupted"}, False, rvg.Interrupted, ""),
-                ("runner says errored with a PID", {"state": "errored", "error": "QEMU may still be running, PID 99"}, False,
-                 rvg.QemuStillRunning, "PID 99"),
-                ("runner wrote nothing", None, False, rvg.QemuStillRunning, "no report"),
-                ("runner still alive after the wait", None, True, rvg.QemuStillRunning,
+            qemu99 = [{"role": "qemu", "pid": 99, "holds_lock": True}]
+            for name, answer, stuck, rc, exc_type, needle in (
+                ("runner says interrupted", {"state": "interrupted", "phase": "hardware", "live_children": []}, False, 130,
+                 rvg.Interrupted, ""),
+                ("final state with a live child: the field decides", {"state": "errored", "phase": "hardware", "live_children": qemu99},
+                 False, 1, rvg.QemuStillRunning, "qemu PID 99"),
+                ("text says QEMU is alive but no field does: not decided by text",
+                 {"state": "errored", "phase": "hardware", "live_children": [], "error": "QEMU may still be running, PID 99"},
+                 False, 1, RuntimeError, "PID 99"),
+                ("no report and the forwarded signal's exit status (F2)", None, False, 130, rvg.Interrupted, ""),
+                ("started in prepare and the forwarded signal's exit status", {"state": "started", "phase": "prepare",
+                 "live_children": []}, False, 130, rvg.Interrupted, ""),
+                ("no report, other exit status", None, False, 1, RuntimeError, "no report"),
+                ("runner still alive after the wait", None, True, None, rvg.QemuStillRunning,
                  "runner PID 7 is still running and holds the GPU lock"),
-                ("runner died with only a started report (F6)", {"state": "started", "qemu_pid": 555}, False,
-                 rvg.QemuStillRunning, "its QEMU may still be running (QEMU PID 555)"),
-                ("runner message and stderr are carried over (F8)", {"state": "errored", "error": "bind failed"}, False,
-                 RuntimeError, "bind failed"),
+                ("runner died in the hardware phase with only started", {"state": "started", "phase": "hardware",
+                 "live_children": []}, False, -9, rvg.QemuStillRunning, "may still be running"),
+                ("runner died after listing its QEMU", {"state": "started", "phase": "hardware", "live_children": qemu99},
+                 False, -9, rvg.QemuStillRunning, "qemu PID 99"),
+                ("runner message and stderr are carried over", {"state": "errored", "phase": "hardware", "live_children": [],
+                 "error": "bind failed"}, False, 1, RuntimeError, "bind failed"),
             ):
                 with self.subTest(name):
                     calls.clear()
                     ph.clear()
                     flag = rvg.SignalFlag()
-                    child = make(answer, stuck)
+                    child = make(answer, stuck, rc)
                     with mock.patch.object(vdiff.subprocess, "Popen", child):
                         with self.assertRaises(exc_type) as cm:
                             vdiff.run_vfio_arm("rust", ["0000:01:00.0"], "true", flag=flag, phase=ph, **args)
@@ -675,7 +714,7 @@ class VfioParityDiffTests(unittest.TestCase):
                     if not stuck and not isinstance(cm.exception, rvg.Interrupted):
                         self.assertIn("boom", str(cm.exception))  # the runner's stderr is carried over
                     if exc_type is rvg.QemuStillRunning and not stuck:
-                        self.assertEqual(cm.exception.pid, 555 if "555" in needle else 7)
+                        self.assertEqual(cm.exception.pid, 99 if "99" in needle else 7)
                     self.assertTrue(ph["guest"])
                     self.assertIn(needle, str(cm.exception))
             # a signal already recorded before the runner exists: no runner is started at all
