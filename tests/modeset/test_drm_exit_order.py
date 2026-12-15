@@ -846,10 +846,13 @@ class KmsIdleQueryAndAbi(unittest.TestCase):
 
 class KmsCommitCacheContract(unittest.TestCase):
     def test_modeset_trigger_follows_the_programmed_bound_not_fb_width(self):
-        c = func(MODESET.read_text(), "kms_hw_commit_head")
+        src = MODESET.read_text()
+        self.assertNotIn("hw_fb_width", func(src, "kms_hw_commit_head"))
+        self.assertIn("needs_modeset = kms_head_needs_modeset(dev, hs, commit);", func(src, "kms_hw_commit_head"))
+        c = func(src, "kms_head_needs_modeset")
         self.assertNotIn("hw_fb_width", c)
         self.assertIn("hs->hw_max_px != kms_c67d_max_px(commit->fb_width, commit->mode.hdisplay)", c)
-        self.assertIn("core_channel_class >= 0xc57dU &&", c[:c.index("cursor_changed =")])
+        self.assertIn("core_channel_class >= 0xc57dU &&", c)
 
     def test_unconfirmed_cursor_core_update_invalidates_the_cache(self):
         c = func(MODESET.read_text(), "kms_hw_commit_head")

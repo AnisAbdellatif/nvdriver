@@ -2109,11 +2109,8 @@ fn main() {{
         commit_fn = extract_function(source, "static int kms_hw_commit_head(")
         max_px_fn = extract_function(source, "static u32 kms_c67d_max_px(")
         disable_block = extract_block(commit_fn, "\tif (!commit->enable) {", "\t\t\treturn 0;\n\t\t}\n\t}")
-        needs_modeset_stmt = extract_block(
-            commit_fn,
-            "\tneeds_modeset = !hs->hw_active ||",
-            "nvdisp_fourcc_is_10bpc(hs->hw_fb_format));",
-        )
+        needs_modeset_fn = extract_function(source, "static bool kms_head_needs_modeset(")
+        self.assertIn("needs_modeset = kms_head_needs_modeset(dev, hs, commit);", commit_fn)
         harness = f"""
 {DISABLE_ORDER_HEADER}
 {mark_fn}
@@ -2130,12 +2127,11 @@ static int run_disable(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state
     return 0;
 }}
 {max_px_fn}
+{needs_modeset_fn}
 static bool eval_needs_modeset(const struct nv_rs_kms_device *dev,
                                const struct nv_rs_kms_head_state *hs,
                                const struct nv_rs_kms_head_commit *commit) {{
-    bool needs_modeset;
-{needs_modeset_stmt}
-    return needs_modeset;
+    return kms_head_needs_modeset(dev, hs, commit);
 }}
 int main(void) {{
     struct nv_rs_kms_device dev;
@@ -3961,6 +3957,7 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 
 {rollback_fn}
 {quiesce_enable_fn}
 {extract_function(source, "static u32 kms_c67d_max_px(")}
+{extract_function(source, "static bool kms_head_needs_modeset(")}
 {extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
 {commit_fn}
 

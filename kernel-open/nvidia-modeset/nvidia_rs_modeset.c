@@ -6133,6 +6133,23 @@ static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return rc;
 }
 
+/* A failed LUT refill on resume leaves a Core OLUT pointing at unrestored data: the next
+ * commit reprograms the head with the no-LUT sequence before it accepts a flip. */
+static bool kms_head_needs_modeset(const struct nv_rs_kms_device *dev,
+				   const struct nv_rs_kms_head_state *hs,
+				   const struct nv_rs_kms_head_commit *commit)
+{
+	return !hs->hw_active ||
+	       hs->hw_detach_pending ||
+	       (hs->hw_olut_on && !dev->identity_lut_ready) ||
+	       hs->hw_dpy_id != commit->dpy_id ||
+	       memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
+	       (dev->caps.core_channel_class >= 0xc57dU &&
+		hs->hw_max_px != kms_c67d_max_px(commit->fb_width, commit->mode.hdisplay)) ||
+	       (nvdisp_fourcc_is_10bpc(commit->fb_format) !=
+		nvdisp_fourcc_is_10bpc(hs->hw_fb_format));
+}
+
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      const struct nv_rs_kms_head_commit *commit)
 {
@@ -6272,17 +6289,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	}
 
 	cur_handle_id = commit->cursor_mem ? commit->cursor_mem->handle_id : 0ULL;
-	/* A failed LUT refill on resume leaves a Core OLUT pointing at unrestored data: the next
-	 * commit reprograms the head with the no-LUT sequence before it accepts a flip. */
-	needs_modeset = !hs->hw_active ||
-			hs->hw_detach_pending ||
-			(hs->hw_olut_on && !dev->identity_lut_ready) ||
-			hs->hw_dpy_id != commit->dpy_id ||
-			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
-			(dev->caps.core_channel_class >= 0xc57dU &&
-			 hs->hw_max_px != kms_c67d_max_px(commit->fb_width, commit->mode.hdisplay)) ||
-			(nvdisp_fourcc_is_10bpc(commit->fb_format) !=
-			 nvdisp_fourcc_is_10bpc(hs->hw_fb_format));
+	needs_modeset = kms_head_needs_modeset(dev, hs, commit);
 	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
 			 (hs->hw_cursor_w != commit->cursor_w);
 	have_surface = (commit->primary_mem || commit->primary_dma_addr != 0) &&

@@ -344,7 +344,7 @@ u32 dither(u32 t, u32 a, u32 dp, u32 bpc) { return nvdisp_dither_control(t, a, d
         c = function(self.src, "static int kms_hw_commit_head(")
         self.assertRegex(c, r"if \(dev->identity_lut_ready\) \{\s*kms_hw_push_output_lut_core\(dev, hbase\);"
                             r"\s*hs->hw_olut_on = true;\s*olut_used = true;\s*\} else \{\s*kms_hw_push_output_lut_off_core\(dev, hbase\);")
-        self.assertIn("(hs->hw_olut_on && !dev->identity_lut_ready) ||", c[c.index("needs_modeset = "):])
+        self.assertIn("needs_modeset = kms_head_needs_modeset(dev, hs, commit);", c)
         self.assertRegex(c, r"hs->hw_active = true;\s*hs->hw_olut_on = olut_used;")
         self.assertIn("nvdisp_dither_control(dither_type, dither_algo,", c)
         alloc = function(self.src, "static void kms_alloc_identity_lut(")
@@ -377,10 +377,18 @@ typedef uint64_t u64;
 #define list_for_each_entry(pos, head, member) \
     for (u32 _i = 0; _i < 2U && ((pos) = &devs[_i], 1); _i++)
 struct nv_rs_modeset_vram_alloc { u64 vram_offset, bar1_phys, size, token; };
+#define NV_FOURCC(a, b, c, d) ((u32)(a) | ((u32)(b) << 8) | ((u32)(c) << 16) | ((u32)(d) << 24))
+struct nv_rs_kms_mode_timings { u32 hdisplay, vdisplay; };
+struct nv_rs_kms_head_state {
+    bool hw_active, hw_detach_pending, hw_olut_on; u32 hw_dpy_id, hw_fb_format, hw_max_px;
+    struct nv_rs_kms_mode_timings hw_mode;
+};
+struct nv_rs_kms_head_commit { u32 dpy_id, fb_width, fb_format; struct nv_rs_kms_mode_timings mode; };
 struct nv_rs_kms_device {
     u32 gpu_id, refcount; struct { u32 core_channel_class; } caps;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     u64 identity_lut_vram_token, identity_lut_vram_offset; bool identity_lut_ready, gpu_removed;
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 };
 struct nv_rs_kms_device devs[2];
 int nv_rs_kms_devices, nv_rs_kms_lock, nv_rs_drm_lifecycle_rwsem;
@@ -427,9 +435,12 @@ class LutLifecycleTests(unittest.TestCase):
     def setUpClass(cls):
         src = SOURCE.read_text()
         defines = "\n".join(line for line in src.splitlines()
-                            if line.startswith(("#define NVDISP_LUT_", "#define NV_KMS_H_")))
+                            if line.startswith(("#define NVDISP_LUT_", "#define NV_KMS_H_", "#define NV_DRM_FMT_")))
         program = "\n".join((
             LIFECYCLE, defines,
+            function(src, "static u32 kms_c67d_max_px("),
+            function(src, "static bool nvdisp_fourcc_is_10bpc("),
+            function(src, "static bool kms_head_needs_modeset("),
             function(src, "static void nvdisp_fill_identity_lut("),
             function(src, "static int kms_upload_identity_lut(u32 gpu_id, u64 vram_offset)\n{"),
             function(src, "static void kms_alloc_identity_lut("),
@@ -447,6 +458,14 @@ int ready(void) { return devs[0].identity_lut_ready; }
 void mark_removed(void) { devs[0].gpu_removed = true; }
 u64 token(void) { return devs[0].identity_lut_vram_token; }
 u16 word(u32 i) { return vram[i]; }
+/* Head 0 as a confirmed modeset left it (1920x1080, 8 bpc); olut says whether it read the LUT. */
+int needs_modeset(bool olut) {
+    struct nv_rs_kms_head_commit c = { .dpy_id = 0x100, .fb_width = 1920, .fb_format = 0, .mode = {1920, 1080} };
+    struct nv_rs_kms_head_state *hs = &devs[0].heads[0];
+    hs->hw_active = true; hs->hw_detach_pending = false; hs->hw_olut_on = olut;
+    hs->hw_dpy_id = 0x100; hs->hw_fb_format = 0; hs->hw_mode = c.mode; hs->hw_max_px = kms_c67d_max_px(1920, 1920);
+    return kms_head_needs_modeset(&devs[0], hs, &c);
+}
 """,
         ))
         cls.tmp = tempfile.TemporaryDirectory()
@@ -524,6 +543,17 @@ u16 word(u32 i) { return vram[i]; }
         self.assertEqual(self.var("drm_resumed"), 1)
         # ...and on failure already sees the LUT path dropped.
         self.assertEqual(self.var("seen_ready"), 0)
+
+    def test_failed_refill_forces_a_full_modeset_on_a_head_that_read_the_lut(self):
+        self.lib.reset(0, 0xc67d)
+        self.lib.alloc()
+        # Steady state: an unchanged commit flips without a modeset, LUT or not.
+        self.assertEqual((self.lib.needs_modeset(True), self.lib.needs_modeset(False)), (0, 0))
+        ctypes.c_int.in_dll(self.lib, "fail_at").value = self.var("calls") + 1
+        self.lib.resume(1)
+        self.assertFalse(self.lib.ready())
+        # The head still latched to the dropped LUT is reprogrammed; one on the no-LUT path is not.
+        self.assertEqual((self.lib.needs_modeset(True), self.lib.needs_modeset(False)), (1, 0))
 
     def test_resume_skips_a_removed_gpu_session(self):
         self.lib.reset(0, 0xc67d)
