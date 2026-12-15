@@ -14,9 +14,9 @@ Run `--self-check` for the offline unit test suite (touches no GPU or sysfs).
 from __future__ import annotations
 
 import argparse
-import gzip
 import atexit
 import fcntl
+import gzip
 import hashlib
 import json
 import lzma
@@ -25,8 +25,8 @@ import os
 import re
 import select
 import shlex
-import signal
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -894,7 +894,7 @@ def run_lifecycle(
                 publish_json(report_out, {**ident, "state": "interrupted", "passed": False,
                                           "error": f"signal {exc.signum}{note}"}, tool)
                 raise SystemExit(128 + exc.signum) from None
-            except Exception as exc:  # noqa: BLE001 -- the report must say why, then the error propagates
+            except Exception as exc:
                 armed[0] = False
                 st = "errored" if phase.get("guest") else "refused"
                 publish_json(report_out, {**ident, "state": st, "passed": False, "error": str(exc)}, tool)
@@ -910,7 +910,7 @@ def run_lifecycle(
 def module_version(ko: Path) -> Optional[str]:
     """`modinfo -F version` of a staged (uncompressed) module file; None when absent/unreadable."""
     try:
-        r = subprocess.run(["modinfo", "-F", "version", str(ko)], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(["modinfo", "-F", "version", str(ko)], capture_output=True, text=True, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     v = r.stdout.strip().splitlines()

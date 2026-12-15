@@ -9,14 +9,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from typing import Dict
 from pathlib import Path
+from typing import Dict
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/vm"))
 
-import run_vfio_guest as vfio  # noqa: E402
+import run_vfio_guest as vfio
 
 
 class TestVfioGuestHelpers(unittest.TestCase):
@@ -1352,8 +1352,8 @@ class CodeRabbitShortWriteQuoteTests(unittest.TestCase):
                 (out / "vmlinuz").write_bytes(b"k")
                 try:
                     vfio.build_initramfs("true", "", "rust", out, out / "i r.gz")
-                except Exception:
-                    pass
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    pass  # the build may stop later on a bare host; only the cpio command is under test
         cpio = [c for c in cmds if "cpio" in c]
         self.assertTrue(cpio)
         self.assertIn("'" + str(out / "root") + "'", cpio[0])
@@ -1409,7 +1409,6 @@ class SignalPolicyTests(unittest.TestCase):
             self.assertFalse(ws.exists())
 
     def test_qemu_that_cannot_be_reaped_is_errored_with_its_pid_and_keeps_the_workspace(self) -> None:
-        import signal as sg
         # direct: the lifecycle maps QemuStillRunning to errored, keeps the workspace, raises
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
