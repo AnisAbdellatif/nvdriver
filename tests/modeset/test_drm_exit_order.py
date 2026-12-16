@@ -814,6 +814,7 @@ DRM_EXEC_HARNESS = r"""
 typedef uint32_t u32;
 #define NV_RS_KMS_MAX_HEADS 4
 static int locked, cancels, schedules, revokes;
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define mutex_lock(m) (locked++)
 #define mutex_unlock(m) (locked--)
 #define drm_modeset_lock(l, c) (locked++, 0)
@@ -936,9 +937,9 @@ class DrmSuspendStopsDeferredFlips(unittest.TestCase):
     def test_retry_work_never_commits_while_suspended(self):
         drm = SRC.read_text()
         retry = func(drm, "nv_rs_crtc_flip_retry_fn")
-        self.assertLess(retry.index("nv_dev->hw_suspended"), retry.index("nv_rs_drm_light_head("))
+        self.assertLess(retry.index("READ_ONCE(nv_dev->hw_suspended)"), retry.index("nv_rs_drm_light_head("))
         setter = func(drm, "nv_rs_drm_set_suspended")
-        self.assertRegex(setter, r"mutex_lock\(&nv_crtc->pending_lock\);\s*nv_dev->hw_suspended = suspended;")
+        self.assertRegex(setter, r"mutex_lock\(&nv_crtc->pending_lock\);\s*WRITE_ONCE\(nv_dev->hw_suspended, suspended\);")
         self.assertRegex(setter, r"if \(suspended\)\s*cancel_delayed_work_sync\(&nv_crtc->flip_retry_work\);")
         self.assertRegex(setter, r"else if \(pending\)\s*schedule_delayed_work\(&nv_crtc->flip_retry_work, 0\);")
         self.assertIn("nv_rs_drm_set_suspended(nv_dev, true);", func(drm, "nv_rs_drm_cb_gpu_suspend"))
@@ -2145,7 +2146,9 @@ class DrmTeardownBlocksLateCommits(unittest.TestCase):
 
     def test_wired_and_walk_locked(self):
         drm = SRC.read_text()
-        self.assertIn(".atomic_commit = nv_rs_atomic_commit,", drm)
+        self.assertIn(".atomic_commit = nv_rs_drm_atomic_commit,", drm)
+        self.assertIn("return nv_rs_atomic_commit(dev, state, nonblock);", func(drm, "nv_rs_drm_atomic_commit"))
+        self.assertEqual(drm.count("drm_atomic_helper_commit("), 1)
         self.assertNotIn(".atomic_commit = drm_atomic_helper_commit", drm)
         destroy = func(drm, "nv_rs_drm_destroy_device")
         self.assertLess(destroy.index("drm_dev_unplug("), destroy.index("nv_rs_drm_retire_leaked_revokers("))
