@@ -250,7 +250,7 @@ static struct nv_rs_kms_device devs[3] = {
     {1, false, {{{1}, 3}, {{1}, -1}}, 7}, {2, false, {{{1}, 4}, {{0}, -1}}, 8}, {1, false, {{{0}, -1}, {{1}, 5}}, -1}};
 static int lifecycle, locked, lock_n, nv_rs_kms_lock, nv_rs_kms_open_lock, nv_rs_kms_devices, nv_rs_drm_lifecycle_rwsem, drm_removed;
 static int *lock_log[16];
-static u32 unreg[8], unreg_n, settled;
+static u32 unreg[8], unreg_n, settled, revoked;
 /* Unregistering waits for in-flight callbacks: only the outer open_lock may be held. */
 static void nv_rs_modeset_unregister_irq_callback(u32 slot) { assert(locked == 1); unreg[unreg_n++] = slot; }
 static struct { void (*gpu_remove)(u32); } nv_rs_drm_cbs;
@@ -262,11 +262,14 @@ static void drm_remove(u32 id) {
 /* Pending display cleanup ends while the session may still reach RM: after DRM, before the mark. */
 static void kms_dp_settle_removed_gpu_locked(u32 id)
 { assert(id == 1 && locked == 2 && drm_removed == 1 && !devs[0].gpu_removed && !devs[2].gpu_removed); settled++; }
+/* BAR1 mappings go last: no new one can start once the mark is set, and the revoke may close a session. */
+static void kms_revoke_bar1(u32 id, bool include_static)
+{ assert(id == 1 && include_static && locked == 0 && devs[0].gpu_removed && devs[2].gpu_removed); revoked++; }
 %s
 int main(void) {
     nv_rs_drm_cbs.gpu_remove = drm_remove;
     nv_rs_ms_cb_remove(1);
-    assert(drm_removed == 1 && settled == 1 && locked == 0 && lifecycle == 0);
+    assert(drm_removed == 1 && settled == 1 && revoked == 1 && locked == 0 && lifecycle == 0);
     assert(lock_log[0] == &nv_rs_kms_open_lock && lock_log[1] == &nv_rs_kms_lock);
     for (int i = 2; i < lock_n; i++)
         assert(lock_log[i] == &nv_rs_kms_lock);
@@ -358,11 +361,18 @@ struct list_head { struct list_head *next, *prev; };
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 #define list_splice_init(a, b) ((void)(a), (void)(b))
 #define list_for_each_entry_safe(pos, n, head, member) for ((pos) = NULL, (n) = NULL; (pos) || (n); )
-#define list_del(l) ((void)(l))
+#define list_del_init(l) ((void)(l))
+#define INIT_LIST_HEAD(l) ((void)(l))
+static int parked;
+#define list_add_tail(l, h) ((void)(l), (void)(h), parked++)
+struct device { int r; };
+struct sg_table { int r; };
+#define DMA_TO_DEVICE 1
 struct nv_rs_kms_memory { u32 page_count; u8 is_vidmem; u64 vram_token, bar1_phys, bar1_cookie;
                           u32 rm_mem_handle, rm_ctxdma_handle; u64 sysmem_pin_token; struct page **pages;
-                          void *kmap_addr; };
-struct nv_rs_kms_mem_entry { struct nv_rs_kms_memory mem; u32 fb_slot, unconfirmed_ctxdma_handle; };
+                          void *kmap_addr; int bar1_lock; };
+struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; u32 fb_slot, unconfirmed_ctxdma_handle;
+                             struct sg_table *sysmem_dma_sgt; struct device *sysmem_dma_dev; };
 struct nv_rs_kms_semsurf_waiter { struct list_head link; };
 struct nv_rs_kms_semsurf { int lock; struct list_head waiters; u32 rm_client, rm_max_mem_handle, rm_sem_mem_handle,
                            rm_semsurf_handle; u64 *values; };
@@ -382,7 +392,7 @@ struct nv_rs_kms_head_state { int vblank_work_lock, vblank_work; atomic_t hw_vbl
 static int queued, nv_rs_kms_wq_obj, *nv_rs_kms_wq = &nv_rs_kms_wq_obj;
 #define queue_delayed_work(wq, w, d) ((void)(wq), (void)(w), (void)(d), queued++)
 #define kms_vblank_delay_jiffies(hs) ((void)(hs), 1)
-struct nv_rs_kms_device { u32 gpu_id, h_client, num_heads; bool gpu_removed; int fb_slot_ida; struct nv_rs_kms_head_state heads[1]; };
+struct nv_rs_kms_device { u32 gpu_id, h_client, num_heads; bool gpu_removed; int fb_slot_ida, retained_mem_lock, retained_mem_list; struct nv_rs_kms_head_state heads[1]; };
 static int locked, nv_rs_kms_lock;
 #define mutex_lock(m) ((void)(m), locked++)
 #define mutex_unlock(m) ((void)(m), locked--)
@@ -398,7 +408,15 @@ static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *e) { (void)e;
 static void nv_rs_modeset_bar1_unmap(u32 g, u64 c) { (void)g; (void)c; unmaps++; }
 static void nv_rs_modeset_vram_free(u32 g, u64 t) { (void)g; (void)t; vram_frees++; }
 static void kms_rm_free(u32 c, u32 p, u32 h) { (void)c; (void)p; (void)h; rm_frees++; }
-static bool kms_rm_free_confirmed(u32 c, u32 p, u32 h) { kms_rm_free(c, p, h); return true; }
+static bool rm_refuses;
+static bool kms_rm_free_confirmed(u32 c, u32 p, u32 h) { kms_rm_free(c, p, h); return !rm_refuses; }
+static int dma_unmaps;
+static void dma_unmap_sgtable(struct device *d, struct sg_table *t, int dir, int a) {
+    (void)d; (void)dir; (void)a; assert(t && puts == 1); dma_unmaps++; /* before the pages go */
+}
+static void sg_free_table(struct sg_table *t) { (void)t; }
+static void put_device(struct device *d) { (void)d; }
+static void kms_semsurf_waiter_put(struct nv_rs_kms_semsurf_waiter *w) { (void)w; }
 static int slots_freed;
 #define ida_free(i, n) ((void)(i), (void)(n), slots_freed++)
 static int kms_validate_mode_locked(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c,
@@ -438,8 +456,21 @@ int main(void) {
     assert(zaps == 1 && iounmaps == 1 && puts == 1 && pin_releases == 1 && syncs == 2);
     assert(kms_validate_mode(&dev, 1, 0, 0, &mode, 0) == -ENODEV && validated == 0 && locked == 0);
     assert(kms_enable_vblank(&dev, 0) == -ENODEV && queued == 0 && dev.heads[0].vblank_enabled.v == 0);
-    /* Live: the same calls release everything. */
+    /* Memory the GPU could reach by DMA stays mapped: a removed GPU cannot confirm the free. */
+    struct nv_rs_kms_mem_entry *dma = sys_entry();
+    dma->sysmem_dma_sgt = calloc(1, sizeof(struct sg_table));
+    kms_free_memory_entry(&dev, dma);
+    assert(rm_frees == 0 && dma_unmaps == 0 && puts == 1 && pin_releases == 1 && syncs == 2 && parked == 0);
+    /* Live and refused: parked on the session.  Live and confirmed: unmapped, then released. */
     dev.gpu_removed = false;
+    rm_refuses = true;
+    kms_free_memory_entry(&dev, dma);
+    assert(rm_frees == 2 && dma_unmaps == 0 && puts == 1 && parked == 1 && slots_freed == 0);
+    rm_refuses = false;
+    kms_free_memory_entry(&dev, dma);
+    assert(rm_frees == 4 && dma_unmaps == 1 && puts == 2 && pin_releases == 2 && parked == 1 && slots_freed == 1);
+    rm_frees = slots_freed = 0;
+    /* Live: the same calls release everything. */
     kms_free_memory_entry(&dev, vid_entry());
     kms_free_memory_entry(&dev, sys_entry());
     kms_semsurf_destroy(&dev, semsurf());
@@ -539,7 +570,8 @@ class GpuRemovalLeak(unittest.TestCase):
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                            input=REMOVED_IOCTL_HARNESS.replace("%s", body), text=True, check=True)
             subprocess.run([str(exe)], check=True)
-        ops = "\n".join(fn(sig) for sig in ("static void kms_release_entry_rm_handles(", "static void kms_free_memory_entry(", "static void kms_semsurf_destroy(",
+        ops = "\n".join(fn(sig) for sig in ("static bool kms_release_entry_rm_handles(", "static void kms_release_sysmem_pages(",
+                                             "static void kms_release_sysmem_dma(", "static void kms_free_memory_entry(", "static void kms_semsurf_destroy(struct nv_rs_kms_device *dev,\n\t\t\t\tstruct nv_rs_kms_semsurf *ss)\n{",
                                              "static int kms_validate_commit_locked(",
                                              "static int kms_validate_commit(struct",
                                              "static int kms_validate_mode(struct", "static int kms_enable_vblank("))
@@ -555,7 +587,7 @@ class GpuRemovalLeak(unittest.TestCase):
                            ("static int kms_prepare_scanout(", "READ_ONCE(dev->gpu_removed)"),
                            ("static int kms_export_memory_fd(", "READ_ONCE(dev->gpu_removed)"),
                            ("static int kms_export_dmabuf_sgt_fd(", "READ_ONCE(dev->gpu_removed)"),
-                           ("static struct nv_rs_kms_semsurf *kms_semsurf_import(", "!READ_ONCE(dev->gpu_removed)")):
+                           ("static struct nv_rs_kms_semsurf *kms_semsurf_import(", "READ_ONCE(dev->gpu_removed)")):
             op = fn(sig)
             first_rm = min(i for i in (op.find("kms_rm_"), op.find("nv_rs_modeset_")) if i >= 0)
             self.assertLess(op.index(guard), first_rm, sig)
@@ -809,7 +841,8 @@ class KmsCloseOrdering(unittest.TestCase):
 
     def test_failed_root_free_retains_what_channels_can_fetch(self):
         close = func(self.src, "kms_close_device")
-        self.assertRegex(close, r"if \(root_freed\) \{\s*if \(dev->identity_lut_vram_token\) \{"
+        self.assertRegex(close, r"if \(root_freed\) \{\s*LIST_HEAD\(retained_mem\);\s*unsigned long flags;\s*"
+                                r"if \(dev->identity_lut_vram_token\) \{"
                                 r"\s*nv_rs_modeset_vram_free\(dev->gpu_id, dev->identity_lut_vram_token\);"
                                 r"\s*dev->identity_lut_vram_token = 0;\s*\}"
                                 r"\s*if \(dev->core_pb\.os_handle\)\s*nv_rs_modeset_dma_free")
@@ -1088,8 +1121,9 @@ typedef struct { struct drm_crtc_state *cs; struct drm_plane_state *moved; } nv_
 struct sg { u64 a; }; struct sg_table { int nents; struct sg *sgl; };
 #define sg_dma_address(s) ((s)->a)
 enum { NV_RS_GEM_DMABUF = 1 };
-struct nv_rs_kms_memory { int unused; };
-struct nv_rs_gem_object { int kind; struct sg_table *import_sgt; struct nv_rs_kms_memory *kms_mem; };
+#define dma_sync_sgtable_for_device(d, t, dir) ((void)(d), (void)(t))
+struct nv_rs_kms_memory { uint8_t is_vidmem; };
+struct nv_rs_gem_object { int kind; struct sg_table *import_sgt, *fbdev_sgt; struct nv_rs_kms_memory *kms_mem; };
 struct nv_rs_drm_fb { struct drm_framebuffer base; struct nv_rs_gem_object *nv_gem; bool has_modifier; };
 struct nv_rs_kms_head_commit { u32 head, dpy_id, connector_type, sor_index; uint8_t enable, tearing;
     u64 sink_epoch; struct nv_rs_kms_mode_timings { u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal, vdisplay, vsync_start, vsync_end,
@@ -1102,7 +1136,7 @@ struct nv_rs_drm_connector { struct { struct drm_connector_state *state; u64 epo
 #define NV_RS_KMS_MAX_HEADS 4
 struct nv_rs_drm_crtc;
 #define READ_ONCE(x) (x)
-struct nv_rs_drm_device { struct list_head link; struct drm_device *dev; u32 gpu_id;
+struct nv_rs_drm_device { struct list_head link; struct drm_device *dev; struct { int dev; } *pdev; u32 gpu_id;
                           void *kms_dev; bool hw_suspended; u32 num_connectors, num_heads;
                           struct nv_rs_drm_crtc *crtcs;
                           struct nv_rs_drm_connector connectors[2]; };

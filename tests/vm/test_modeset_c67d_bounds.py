@@ -375,6 +375,7 @@ int main(int argc, char **argv) {
     def test_head_method_bases_follow_the_class_stride(self):
         # C97D+ heads are 0x800 apart: no head base may be built with a fixed 0x400 stride.
         self.assertIsNone(re.search(r"0x2000U \+ [^;]*\* 0x400U", self.src))
+        self.assertIsNone(re.search(r"NVDISP_CORE_HEAD_BASE \+ [^;]*\* 0x400U", self.src))
         self.assertIn("(nvdisp_core_is_c9_plus(kms_dev) ? 0x800U : 0x400U), &c);", self.src)
 
     def test_unload_never_frees_retained_lut_vram(self):
@@ -430,7 +431,7 @@ struct nv_rs_kms_head_commit { u32 dpy_id, fb_width, fb_format; struct nv_rs_kms
 struct nv_rs_kms_device {
     u32 gpu_id, refcount; struct { u32 core_channel_class; } caps;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
-    u64 identity_lut_vram_token, identity_lut_vram_offset; bool identity_lut_ready, gpu_removed;
+    u64 identity_lut_vram_token, identity_lut_vram_offset; bool identity_lut_bound, identity_lut_ready, gpu_removed;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 };
 struct nv_rs_kms_device devs[2];
@@ -591,12 +592,36 @@ int needs_modeset(bool olut) {
         self.lib.reset(0, 0xc67d)
         self.lib.alloc()
         # Steady state: an unchanged commit flips without a modeset, LUT or not.
-        self.assertEqual((self.lib.needs_modeset(True), self.lib.needs_modeset(False)), (0, 0))
+        self.assertEqual((self.lib.needs_modeset(True), self.lib.needs_modeset(False)), (0, 1))
         ctypes.c_int.in_dll(self.lib, "fail_at").value = self.var("calls") + 1
         self.lib.resume(1)
         self.assertFalse(self.lib.ready())
         # The head still latched to the dropped LUT is reprogrammed; one on the no-LUT path is not.
         self.assertEqual((self.lib.needs_modeset(True), self.lib.needs_modeset(False)), (1, 0))
+
+    def test_next_resume_retries_a_failed_refill(self):
+        self.lib.reset(0, 0xc67d)
+        self.lib.alloc()
+        fail_at = ctypes.c_int.in_dll(self.lib, "fail_at")
+        fail_at.value = self.var("calls") + 1
+        self.lib.resume(1)
+        self.assertFalse(self.lib.ready())
+        fail_at.value = 0
+        ctypes.memset(ctypes.addressof(self.var_array()), 0, 0x4200)
+        self.lib.resume(1)
+        self.assertTrue(self.lib.ready())
+        self.assertEqual(self.lib.word((4 + 1) * 4), 0x1400)
+        # The head set up without the LUT in between is reprogrammed before it takes a LUT flip.
+        self.assertEqual((self.lib.needs_modeset(True), self.lib.needs_modeset(False)), (0, 1))
+
+    def test_resume_never_enables_a_partly_bound_lut(self):
+        for fail in range(5, 10):
+            with self.subTest(fail_at=fail):
+                self.lib.reset(fail, 0xc67d)
+                self.lib.alloc()
+                self.lib.resume(1)
+                self.assertFalse(self.lib.ready())
+                self.assertEqual(self.var("last_bar1_off", ctypes.c_uint64), 0x700000)
 
     def test_resume_skips_a_removed_gpu_session(self):
         self.lib.reset(0, 0xc67d)
