@@ -60,6 +60,14 @@ static bool test_reg_busy(u64 reg)
         }
     return reg == test_regs_stuck;
 }
+int nv_rs_pci_bar1_wc_read64(void *pci, u64 at, u64 *value)
+{
+    (void)pci, (void)at;
+    if (!test_regs_on)
+        abort();
+    *value = 0;
+    return 0;
+}
 u32 nv_rs_test_l2_evicts(void) { return test_l2_evicts; }
 u32 nv_rs_test_tlb_invalidates(void) { return test_tlb_invalidates; }
 
@@ -473,7 +481,6 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_words, void *, u64, const u32 *, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_read64, void *, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)

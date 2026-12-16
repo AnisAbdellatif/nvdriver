@@ -347,17 +347,15 @@ impl Ga10xMem {
         }
     }
 
-    /// Drains posted BAR1 WC writes (`kbusFlushSingle_GV100`, `BUS_FLUSH_VIDEO_MEMORY`) or BAR0 PRAMIN
-    /// writes (`BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW`) with a read back.
+    /// Drains posted BAR1 WC writes (`kbusFlushSingle_GV100`, `BUS_FLUSH_VIDEO_MEMORY`) and BAR0 PRAMIN
+    /// writes (`BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW`), each with its own read back: one caller can
+    /// have written through both.
     pub fn drain_bar1_wc(&self) {
-        let mut bar1_drained = false;
         if self.pt_wc {
             let mut dummy = 0u64;
-            bar1_drained = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) } == 0;
+            let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
         }
-        if !bar1_drained {
-            let _ = self.regs.rd(PRAMIN);
-        }
+        let _ = self.regs.rd(PRAMIN);
     }
 
     /// [`Self::drain_bar1_wc`], then the sysmembar flush of this chip through BAR0: the XAL ticket pair
@@ -2276,7 +2274,13 @@ mod tests {
             let g = g.get();
             g.mem.v3 = true;
             g.mem.flush_mode = fw::SysmembarFlush::GspControl;
-            assert_eq!(g.mem.flush_vram_writes(), Ok(()));
+            for pt_wc in [false, true] {
+                // `zero` writes above the BAR1 window through PRAMIN, so that is read back with a WC map too
+                g.mem.pt_wc = pt_wc;
+                set_busy(PRAMIN, 1);
+                assert_eq!(g.mem.flush_vram_writes(), Ok(()));
+                assert_eq!(g.mem.regs.rd(PRAMIN), 0, "the flush did not read PRAMIN, pt_wc={pt_wc}");
+            }
             assert!(g.mem.fb_flush_within(false).is_err());
             assert!(g.mem.evict_l2_sysmem(Err(EIO)).is_err());
             assert_eq!(g.mem.evict_l2_sysmem(Ok(())), Ok(()));
