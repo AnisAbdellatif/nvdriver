@@ -56,6 +56,7 @@ struct nv_rs_drm_device {
     struct list_head link; u32 gpu_id, num_heads, num_connectors; struct nv_rs_kms_device *kms_dev;
     struct caps caps; struct pci_dev *pdev; struct platform_device *plat_dev; struct drm_device *dev;
     bool mode_config_inited, removing, is_placeholder; struct crtc crtcs[1];
+    int master_lock, master_pid; uint64_t master_start_time; struct drm_file *active_master_file; void *active_master_filp;
 };
 static struct nv_rs_drm_device *listed;
 static int nv_rs_drm_reg_lock, nv_rs_drm_list_lock, nv_rs_drm_devices;
@@ -90,8 +91,9 @@ static struct {
     int (*get_gpu_caps)(struct nv_rs_kms_device *, struct caps *);
     void (*close_device)(struct nv_rs_kms_device *);
     void (*release_issuer_permissions)(u64);
+    void (*set_drm_master)(u32, u32, u64);
     void *(*free_memory)(), *(*semsurf_destroy)(), *(*export_memory)();
-} nv_kms = { open_dev, open_dev, get_caps, close_dev, NULL, NULL, NULL, NULL };
+} nv_kms = { open_dev, open_dev, get_caps, close_dev, NULL, NULL, NULL, NULL, NULL };
 static struct pci_dev *to_pci_dev(struct device *d) { (void)d; return &gpu; }
 static struct pci_dev *pci_dev_get(struct pci_dev *p) { p->refs++; return p; }
 static void pci_dev_put(struct pci_dev *p) { p->refs--; }
@@ -127,6 +129,12 @@ NEVER(drm_atomic_helper_shutdown) NEVER(drm_kms_helper_poll_fini) NEVER(drm_mode
 NEVER(drm_kms_helper_poll_disable) NEVER(drm_kms_helper_poll_enable) NEVER(drm_kms_helper_hotplug_event)
 NEVER(drm_crtc_handle_vblank)
 struct drm_file { void *driver_priv; void *filp; };
+#define mutex_init(l) ((void)(l))
+#define atomic_set(a, v) (*(a) = (v))
+#define atomic64_set(a, v) (*(a) = (v))
+#define atomic_xchg(a, v) ({ __auto_type old_ = *(a); *(a) = (v); old_; })
+#define atomic64_xchg atomic_xchg
+#define READ_ONCE(x) (x)
 struct nv_rs_drm_file_priv { u64 unique_id; };
 typedef int atomic64_t;
 static atomic64_t nv_rs_drm_file_id_gen;
@@ -192,7 +200,8 @@ static void use_without_kms(u32 gpu_id)
     struct nv_rs_gem_object *gem;
 
     drm_dev_get(&drm); /* the DRM core holds it for an open file */
-    assert(nv_rs_drm_open(&drm, &file) == 0 && file.driver_priv);
+    nv_rs_drm_master_set(&drm, &file, true); /* the first open of the primary node, as DRM core does it */
+    assert(nv_rs_drm_open(&drm, &file) == 0 && file.driver_priv && d->active_master_file == &file);
     assert(nv_rs_ioctl_get_dev_info(&drm, &info, &file) == 0);
     assert(info.gpu_id == gpu_id && !info.supports_alloc && !info.supports_sync_fd && !info.supports_semsurf);
     for (int m = 0; m < 2; m++) {
@@ -228,6 +237,10 @@ static void use_without_kms(u32 gpu_id)
     /* GPU removal while the file and the import are still there: the last one frees the device. */
     nv_rs_drm_cb_gpu_remove(gpu_id);
     assert(!listed && drm.unplugged && drm.refs == 2 && drm.dev_private == d && gpu.refs == 1);
+    assert(!d->active_master_file);
+    nv_rs_drm_master_set(&drm, &file, false); /* a removed GPU */
+    nv_rs_drm_master_drop(&drm, &file);
+    assert(!d->active_master_file);
     assert(nv_rs_ioctl_get_dev_info(&drm, &info, &file) == -ENODEV);
     assert(nv_rs_ioctl_gem_alloc_nvkms_memory(&drm, params, &file) == -ENODEV);
     nv_rs_gem_free_object(&gem->base);
@@ -330,6 +343,8 @@ class RenderNodeWithoutKms(unittest.TestCase):
             function(source, "nv_rs_drm_unplug_locked"),
             function(source, "nv_rs_drm_register_gpu"),
             function(source, "nv_rs_drm_issuer_id"),
+            *(function(source, f"nv_rs_drm_{n}") for n in (
+                "clear_master_locked", "clear_master", "master_set", "master_drop")),
             function(source, "nv_rs_drm_open"),
             function(source, "nv_rs_drm_postclose"),
             function(source, "nv_rs_drm_release"),
