@@ -1911,8 +1911,9 @@ CLOSE_CHANNEL_FIELDS = r"""
 
 
 GSP_CHANNELS = r"""
-#define writel(v, a) ((void)(v), (void)(a))
-#define nv_rs_modeset_gsp_detach_pushbuf(...) 0U
+static u32 gsp_accesses;    /* register writes and push-buffer detaches */
+#define writel(v, a) ((void)(v), (void)(a), (void)gsp_accesses++)
+#define nv_rs_modeset_gsp_detach_pushbuf(...) (gsp_accesses++, 0U)
 #define nv_rs_modeset_dma_park(b, g, c) ((void)(g), (void)(c), parked_bufs++, (void)((b)->os_handle = NULL))
 """
 
@@ -2376,7 +2377,8 @@ int main(void) {{
         )
         retain_masks_fn = extract_function(source, "static void kms_dp_retain_masks_locked(")
         retain_fn = extract_function(source, "static void kms_dp_retain_pending_cleanups(")
-        close_fn = "#define kms_put_table_index(i) ((void)(i))\n" + close_functions(source)
+        close_fn = ("#define kms_put_table_index(i) ((void)(i))\n#define WRITE_ONCE(x, v) ((x) = (v))\n"
+                    "static struct { u32 h_client; } nv_rs_kms_table_indexes[1];\n" + close_functions(source))
         harness = f"""
 #include <assert.h>
 #include <stdbool.h>
@@ -3090,6 +3092,7 @@ int main(void) {{
         set_dpy_attr_fn = extract_function(source, "static long nv_rs_modeset_set_dpy_attribute(")
         table_indexes = extract_block(
             source, "static struct {\n\tbool used;", "nv_rs_kms_table_indexes[NV_RS_KMS_MAX_GPUS];")
+        control_op = extract_block(source, "struct nv_rm_op_control_cmd {", "};")
         harness = f"""
 #include <assert.h>
 #include <errno.h>
@@ -3116,7 +3119,9 @@ typedef int64_t s64;
 #define NV_RS_KMS_MAX_GPUS 32U
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_KMS_H_DEVICE 0x00080001U
+#define NV_KMS_H_DISP_COMMON 0x00080003U
 #define NV_KMS_H_NVDISPLAY 0x00080004U
+#define NV_ERR_TIMEOUT 0x65U
 #define NV_UDISP_NVDISP_CORE_BASE 0x680000ULL
 
 struct list_head {{ struct list_head *next, *prev; }};
@@ -3159,7 +3164,17 @@ static void kms_release_retained_mem_list(struct list_head *l) {{
 typedef pthread_mutex_t mutex_t;
 typedef pthread_mutex_t spinlock_t;
 typedef struct {{ pthread_mutex_t m; pthread_cond_t c; }} wq_t;
-#define mutex_lock(m) pthread_mutex_lock(m)
+/* The removal thread tells when a lock makes it wait. */
+static __thread bool is_removal;
+static atomic_bool removal_waits;
+#define lock_or_tell(try, lock) do {{ \\
+    if (is_removal && (try) == 0) \\
+        break; \\
+    if (is_removal) \\
+        atomic_store(&removal_waits, true); \\
+    lock; \\
+}} while (0)
+#define mutex_lock(m) lock_or_tell(pthread_mutex_trylock(m), pthread_mutex_lock(m))
 #define mutex_unlock(m) pthread_mutex_unlock(m)
 #define mutex_init(m) pthread_mutex_init(m, NULL)
 #define mutex_destroy(m) pthread_mutex_destroy(m)
@@ -3167,7 +3182,7 @@ struct rw_semaphore {{ pthread_rwlock_t l; }};
 #define init_rwsem(s) pthread_rwlock_init(&(s)->l, NULL)
 #define down_read(s) pthread_rwlock_rdlock(&(s)->l)
 #define up_read(s) pthread_rwlock_unlock(&(s)->l)
-#define down_write(s) pthread_rwlock_wrlock(&(s)->l)
+#define down_write(s) lock_or_tell(pthread_rwlock_trywrlock(&(s)->l), pthread_rwlock_wrlock(&(s)->l))
 #define up_write(s) pthread_rwlock_unlock(&(s)->l)
 #define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_SEQ_CST)
 #define WRITE_ONCE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_SEQ_CST)
@@ -3298,12 +3313,13 @@ static void nv_rs_modeset_close_gpu(u32 g, void *p) {{ (void)g; (void)p; gpu_ope
 static int live_bufs, parked_bufs;
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{ live_bufs -= b->os_handle != NULL; b->os_handle = NULL; }}
 static bool mock_init_rm_ok = true;
+static u32 mock_client = 0xc1d00001U;
 static bool mock_init_rm_half;
 static bool mock_gsp, mock_core_ok;
 static bool nv_rs_modeset_gsp_session(u32 g) {{ (void)g; return mock_gsp; }}
 static bool kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
     if (mock_init_rm_ok)
-        d->h_client = 0xc1d00001U;
+        d->h_client = mock_client;
     if (mock_init_rm_ok && !mock_init_rm_half && mock_gsp) {{
         d->rm_disp_ready = d->core_ch_ready = d->win_ready[0] = d->cursor_ready[0] = true;
         d->core_pb.os_handle = d->win_pb[0].os_handle = d->heads[0].crc_notifier_buf.os_handle = d;
@@ -3418,9 +3434,19 @@ static void hw_use_registers(struct nv_rs_kms_device *dev) {{
         usleep(100);
     assert(__atomic_load_n(&dev->disp_bar0, __ATOMIC_SEQ_CST) != NULL && !dev->gpu_left);
 }}
+static bool commit_controls;    /* a commit sends one display control before it stops and two after */
+static u32 kms_rm_control(u32 h_client, u32 h_object, u32 ctrl_cmd, void *params, u32 params_size);
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev, const struct nv_rs_kms_head_commit *c,
                               void **ctrl, u32 *put) {{
     (void)put;
+    if (commit_controls) {{
+        u32 st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON, 1U, NULL, 0U);
+
+        hw_use_registers(dev);
+        st |= kms_rm_control(dev->h_client, NV_KMS_H_NVDISPLAY, 2U, NULL, 0U);
+        st |= kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON, 3U, NULL, 0U);
+        return st ? -EIO : 0;
+    }}
     if (c->tearing)
         *ctrl = dev->disp_bar0;
     else
@@ -3448,6 +3474,28 @@ static void nv_rs_nvkms_state_reset_gpu(u32 i) {{
     table_content[i] = 0U;
 }}
 {table_indexes}
+/* The PCI device of a GPU, by its bus. */
+enum {{ pci_channel_io_normal = 1, pci_channel_io_frozen, pci_channel_io_perm_failure }};
+static struct pci_dev {{ int error_state, refs; }} pdevs[256];
+#define PCI_DEVFN(slot, fn) (((slot) & 0x1fU) << 3 | (fn))
+static struct pci_dev *pci_get_domain_bus_and_slot(u32 domain, u32 bus, u32 devfn) {{
+    (void)domain; (void)devfn;
+    pdevs[bus].refs++;
+    return &pdevs[bus];
+}}
+static void pci_dev_put(struct pci_dev *p) {{ p->refs--; }}
+#define smp_load_acquire(p) __atomic_load_n(p, __ATOMIC_ACQUIRE)
+#define smp_store_release(p, v) __atomic_store_n(p, v, __ATOMIC_RELEASE)
+#define NV_RM_OP_CONTROL 0U
+{control_op}
+static u32 sent;                                /* display controls that reached RM */
+static void nv_rs_modeset_op(void *sp, void *op) {{
+    (void)sp;
+    sent++;
+    ((struct nv_rm_op_control_cmd *)op)->status = 0U;
+}}
+{extract_function(source, "static u32 kms_rm_control(u32 h_client, u32 h_object, u32 ctrl_cmd,")}
+{extract_function(source, "static void kms_mark_gpu_lost(")}
 {extract_function(source, "static int kms_table_index_of(")}
 {extract_function(source, "static void kms_put_table_index(")}
 {extract_function(source, "static void kms_mark_gpu_gone(")}
@@ -3462,10 +3510,18 @@ static void *closer_thread(void *arg) {{
 
 static atomic_bool removed;
 static void *removal_thread(void *arg) {{
-    (void)arg;
-    kms_mark_gpu_gone(0x40U, true);
+    u32 gpu = arg ? *(u32 *)arg : 0x40U;
+
+    is_removal = true;
+    kms_mark_gpu_lost(gpu);                     /* as nv_rs_ms_cb_remove() */
+    kms_mark_gpu_gone(gpu, true);
     atomic_store(&removed, true);
     return NULL;
+}}
+static void await_removal_waits(void) {{
+    for (int i = 0; i < 50000 && !atomic_load(&removal_waits); i++)
+        usleep(100);
+    assert(atomic_load(&removal_waits) && !atomic_load(&removed));
 }}
 static void *commit_thread(void *arg) {{
     const struct nv_rs_kms_head_commit *c = arg;
@@ -3665,15 +3721,15 @@ int main(void) {{
     assert(refused_gpu == 0x40U && refused_opens == 2U);
     kms_close_device(gone_dev);
     /* Once the removal callbacks are done its registers may be another driver's: an ioctl or commit
-     * already past kms_dev_get() finds no mapping, the close touches none (a write or a push-buffer
-     * detach aborts) and hands no sink state to the next GPU. */
+     * already past kms_dev_get() finds no mapping, the close touches none (no read, write or
+     * push-buffer detach) and hands no sink state to the next GPU. */
     gone_dev->disp_bar0 = ioremap(0, 0);
     gone_dev->disp_fe = ioremap(0, 0);
     gone_dev->rm_disp_ready = gone_dev->hw_channels_ready = gone_dev->core_ch_ready = true;
     gone_dev->win_ready[0] = gone_dev->heads[0].hw_dsc_enabled = true;
     gone_dev->heads[0].hw_dpy_id = gone_dev->dsc_teardown_sink_mask = 0x800U;
     gone_dev->dsc_pending_power_off_mask = 0x800U;
-    mmio_reads = 0U;
+    mmio_reads = gsp_accesses = 0U;
     kms_mark_gpu_gone(0x40U, true);
     assert(gone_dev->disp_bar0 == NULL && gone_dev->disp_fe == NULL && !gone_dev->hw_channels_ready);
     assert(kms_dev_get(gone_dev) == NULL);
@@ -3685,7 +3741,7 @@ int main(void) {{
     u32 power_calls = pwr_set_calls;
     kms_close_device(gone_dev);
     assert(pwr_set_calls == power_calls);
-    assert(mmio_reads == 0U && live_maps == maps_before);
+    assert(mmio_reads == 0U && gsp_accesses == 0U && live_maps == maps_before);
     assert(kms_open_device(0x40U, &next_dev) == 0 && next_dev != NULL && !next_dev->gpu_gone);
     assert(next_dev->dsc_teardown_sink_mask == 0U && next_dev->dsc_pending_power_off_mask == 0U);
     /* Nor does it get what was left to clean up by a device closed while its GPU was being removed, or
@@ -3942,6 +3998,7 @@ int main(void) {{
         dev->disp_bar0 = ioremap(0, 0);
         hw_dev = dev;
         atomic_store(&removed, false);
+        atomic_store(&removal_waits, false);
         atomic_store(&hw_entered, false);
         atomic_store(&hw_continue, false);
         atomic_store(&hw_pause, true);
@@ -3953,10 +4010,8 @@ int main(void) {{
         if (tearing)
             pthread_mutex_unlock(&dev->commit_lock);
         assert(pthread_create(&removal_th, NULL, removal_thread, NULL) == 0);
-        while (!READ_ONCE(dev->gpu_leaving))
-            usleep(100);
-        usleep(50000);
-        assert(!atomic_load(&removed) && live_maps == maps + 1);
+        await_removal_waits();
+        assert(READ_ONCE(dev->gpu_leaving) && live_maps == maps + 1);
         assert(kms_commit_head(dev, &next) == -ENODEV);     /* at once, not behind the removal */
         atomic_store(&hw_continue, true);
         assert(pthread_join(commit_th, &rc) == 0 && rc == NULL && dev->heads[0].flip_seq == 1U);
@@ -3969,6 +4024,71 @@ int main(void) {{
         pthread_mutex_unlock(&dev->commit_lock);
         kms_close_device(dev);
     }}
+    /* A GPU that was pulled out gets no more display controls: the commit in progress ends at once with the
+     * status of a timeout. After a plain unbind, or with a channel that can recover, it sends them all. */
+    {{
+        u32 gpu[4] = {{ 0x100U, 0x200U, 0x300U, 0x400U }};
+        struct nv_rs_kms_head_commit c = {{ .enable = true }};
+        struct nv_rs_kms_device *d[4];
+
+        mock_client = 0xc1d00400U;
+        assert(kms_open_device(gpu[3], &d[3]) == 0);    /* has its index from now on */
+        kms_close_device(d[3]);
+        commit_controls = true;
+        for (int state = 0; state <= pci_channel_io_perm_failure; state++) {{
+            bool lost = state == pci_channel_io_perm_failure;
+            pthread_t commit_th, removal_th;
+            void *rc;
+
+            for (int i = 0; i < 3; i++) {{
+                mock_client = 0xc1d00000U + gpu[i];
+                assert(kms_open_device(gpu[i], &d[i]) == 0);
+                pdevs[i + 1].error_state = i < 2 ? state : pci_channel_io_normal;
+            }}
+            d[0]->disp_bar0 = ioremap(0, 0);
+            hw_dev = d[0];
+            sent = 0U;
+            atomic_store(&removed, false);
+            atomic_store(&removal_waits, false);
+            atomic_store(&hw_entered, false);
+            atomic_store(&hw_continue, false);
+            atomic_store(&hw_pause, true);
+            assert(pthread_create(&commit_th, NULL, commit_thread, &c) == 0);
+            while (!atomic_load(&hw_entered))
+                usleep(100);
+            assert(pthread_create(&removal_th, NULL, removal_thread, &gpu[0]) == 0);
+            await_removal_waits();
+            kms_mark_gpu_lost(gpu[1]);                  /* a second one goes at the same time */
+            atomic_store(&hw_continue, true);
+            assert(pthread_join(commit_th, &rc) == 0 && pthread_join(removal_th, NULL) == 0);
+            atomic_store(&hw_pause, false);
+            assert((intptr_t)rc == (lost ? -EIO : 0) && sent == (lost ? 1U : 3U));
+            assert(atomic_load(&removed) && d[0]->gpu_left && d[0]->disp_bar0 == NULL);
+            sent = 0U;
+            assert(kms_commit_head(d[1], &c) == (lost ? -EIO : 0) && sent == (lost ? 0U : 3U));
+            sent = 0U;                                  /* other objects need no GPU; a third GPU is fine */
+            assert(kms_rm_control(d[1]->h_client, d[1]->h_client, 4U, NULL, 0U) == 0U && sent == 1U);
+            assert(kms_commit_head(d[2], &c) == 0 && sent == 4U);
+            /* RM gives the number of the closed client to the device of another GPU. */
+            mock_client = d[0]->h_client;
+            kms_close_device(d[0]);
+            assert(kms_open_device(gpu[3], &d[3]) == 0 && d[3]->h_client == mock_client);
+            sent = 0U;
+            assert(kms_commit_head(d[3], &c) == 0 && sent == 3U);
+            kms_mark_gpu_gone(gpu[1], true);
+            for (int i = 1; i < 4; i++)
+                kms_close_device(d[i]);
+            assert(pdevs[1].refs == 0 && pdevs[2].refs == 0);
+        }}
+        /* A GPU bound at the address of one that was pulled out is healthy again. */
+        pdevs[1].error_state = pci_channel_io_normal;
+        assert(kms_open_device(gpu[0], &d[0]) == 0);
+        sent = 0U;
+        assert(kms_commit_head(d[0], &c) == 0 && sent == 3U);
+        kms_close_device(d[0]);
+        commit_controls = false;
+        mock_client = 0xc1d00001U;
+    }}
     /* A last close in its teardown is off the list but still uses the registers: the removal waits. */
     {{
         struct nv_rs_kms_device *dev = NULL;
@@ -3980,6 +4100,7 @@ int main(void) {{
         dev->h_client = 0xc1d00001U;
         dev->heads[0].hw_detach_pending = true;
         atomic_store(&removed, false);
+        atomic_store(&removal_waits, false);
         atomic_store(&hw_entered, false);
         atomic_store(&hw_continue, false);
         atomic_store(&hw_pause, true);
@@ -3987,8 +4108,8 @@ int main(void) {{
         while (!atomic_load(&hw_entered))
             usleep(100);
         assert(pthread_create(&removal_th, NULL, removal_thread, NULL) == 0);
-        usleep(50000);
-        assert(!atomic_load(&removed) && live_maps == maps + 1);
+        await_removal_waits();
+        assert(live_maps == maps + 1);
         atomic_store(&hw_continue, true);
         assert(pthread_join(close_th, NULL) == 0 && pthread_join(removal_th, NULL) == 0);
         assert(live_maps == maps && list_empty(&nv_rs_kms_closing_devices));
@@ -4067,7 +4188,7 @@ int main(void) {{
             subprocess.run([probe], cwd=tmp, check=True, timeout=15)
         # The registers go only after DRM had its callback, and a commit checks before it adopts cleanups.
         remove = extract_function(source, "static void nv_rs_ms_cb_remove(")
-        steps = ["kms_mark_gpu_gone(gpu_id, false)", "nv_rs_drm_cbs.gpu_remove(gpu_id)", "kms_mark_gpu_gone(gpu_id, true)"]
+        steps = ["kms_mark_gpu_lost(gpu_id)", "kms_mark_gpu_gone(gpu_id, false)", "nv_rs_drm_cbs.gpu_remove(gpu_id)", "kms_mark_gpu_gone(gpu_id, true)"]
         at = [remove.index(step) for step in steps]
         self.assertEqual(at, sorted(at))
         commit = extract_function(source, "static int kms_commit_head(")

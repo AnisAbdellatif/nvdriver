@@ -4284,10 +4284,12 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	ret = (fallback_pdev ? nv_kms.open_unbound_device : nv_kms.open_device)(gpu_id,
 										&nv_dev->kms_dev);
 	if (ret && ret != -ENODEV && !modeset) {
-		/* The GPU, its display session or Core did not come up (whatever the error), or an
-		 * old device of a replaced GPU is still open.  As in stock, the render node of
-		 * modeset=0 does not need them: register it without a KMS device.  -ENODEV: the
-		 * GPU is gone. */
+		/* The GPU, its display session or Core did not come up, or an old device of a
+		 * replaced GPU is still open.  As in stock, the render node of modeset=0 does not
+		 * need them: register it without a KMS device.
+		 * shortcut: -ENODEV mostly means the GPU is gone, but a present GPU whose GSP-RM
+		 * transport stopped or whose display registers do not map gives it too and gets no
+		 * render node, until the two can be told apart. */
 		nv_dev->pdev = pci_get_domain_bus_and_slot(gpu_id >> 16, (gpu_id >> 8) & 0xffU,
 							   PCI_DEVFN(gpu_id & 0xffU, 0));
 		if (!nv_dev->pdev)

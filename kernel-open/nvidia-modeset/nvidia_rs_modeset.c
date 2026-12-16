@@ -980,6 +980,9 @@ static struct {
 	bool used;
 	bool removed;
 	u32 gpu_id;
+	/* The RM client of its open device, and "the hardware is gone": its display controls fail. */
+	u32 h_client;
+	bool lost;
 } nv_rs_kms_table_indexes[NV_RS_KMS_MAX_GPUS];
 /* Lock order: nv_rs_drm_lifecycle_rwsem (outer, probe/remove/suspend/resume) ->
  * nv_rs_drm_cbs_rwsem (inner, vblank/hotplug). Splitting lifecycle from vblank
@@ -1072,7 +1075,14 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 ctrl_cmd,
 			  void *params, u32 params_size)
 {
 	struct nv_rm_op_control_cmd cmd;
+	u32 i;
 
+	/* The status of a GSP-RM timeout, without the 10 s wait.  A commit uses these two objects only. */
+	if (h_client && (h_object == NV_KMS_H_DISP_COMMON || h_object == NV_KMS_H_NVDISPLAY))
+		for (i = 0; i < NV_RS_KMS_MAX_GPUS; i++)
+			if (READ_ONCE(nv_rs_kms_table_indexes[i].lost) &&
+			    READ_ONCE(nv_rs_kms_table_indexes[i].h_client) == h_client)
+				return NV_ERR_TIMEOUT;
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.op = NV_RM_OP_CONTROL;
 	cmd.h_client = h_client;
@@ -1365,8 +1375,10 @@ static int kms_table_index_of(u32 gpu_id, u32 *out)
 	nv_rs_nvkms_state_reset_gpu(found);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	nv_rs_kms_table_indexes[found].used = true;
-	nv_rs_kms_table_indexes[found].removed = false;
+	nv_rs_kms_table_indexes[found].lost = false;
 	nv_rs_kms_table_indexes[found].gpu_id = gpu_id;
+	/* kms_mark_gpu_lost() reads without a lock: never the new GPU under the old id. */
+	smp_store_release(&nv_rs_kms_table_indexes[found].removed, false);
 	*out = found;
 	return 0;
 }
@@ -1385,6 +1397,22 @@ static void kms_put_table_index(u32 index)
 	mutex_unlock(&nv_rs_kms_lock);
 	if (!in_use)
 		nv_rs_kms_table_indexes[index].used = false;
+}
+
+/* The GPU was pulled out (not a plain unbind): a commit in progress sends no more display controls, each
+ * of which would wait for its timeout.  Takes no lock, as that commit may hold any of them. */
+static void kms_mark_gpu_lost(u32 gpu_id)
+{
+	struct pci_dev *pdev = pci_get_domain_bus_and_slot(gpu_id >> 16, (gpu_id >> 8) & 0xffU,
+							   PCI_DEVFN(gpu_id & 0xffU, 0));
+	u32 i;
+
+	for (i = 0; pdev && pdev->error_state == pci_channel_io_perm_failure &&
+		    i < NV_RS_KMS_MAX_GPUS; i++)
+		if (!smp_load_acquire(&nv_rs_kms_table_indexes[i].removed) &&
+		    nv_rs_kms_table_indexes[i].gpu_id == gpu_id)
+			WRITE_ONCE(nv_rs_kms_table_indexes[i].lost, true);
+	pci_dev_put(pdev);
 }
 
 /* A GPU bound later at the same address must not get a device of the removed one: that device has
@@ -1450,6 +1478,7 @@ static void kms_mark_gpu_gone(u32 gpu_id, bool left)
 
 static void nv_rs_ms_cb_remove(u32 gpu_id)
 {
+	kms_mark_gpu_lost(gpu_id);
 	kms_mark_gpu_gone(gpu_id, false);
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_remove)
@@ -2600,8 +2629,10 @@ static int kms_open_device_as(u32 gpu_id, bool unbound, struct nv_rs_kms_device 
 	}
 
 	mutex_lock(&nv_rs_kms_lock);
-	if (dev->h_client != 0U)
+	if (dev->h_client != 0U) {
+		WRITE_ONCE(nv_rs_kms_table_indexes[dev->table_index].h_client, dev->h_client);
 		kms_dp_adopt_retained_cleanups_locked(dev);
+	}
 	list_add_tail(&dev->link, &nv_rs_kms_devices);
 	mutex_unlock(&nv_rs_kms_lock);
 	mutex_unlock(&nv_rs_kms_open_lock);
@@ -2822,7 +2853,7 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 
 static void kms_close_device(struct nv_rs_kms_device *dev)
 {
-	u32 index;
+	u32 index, h_client;
 
 	if (!dev)
 		return;
@@ -2854,7 +2885,11 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	mutex_unlock(&nv_rs_kms_lock);
 
 	index = dev->table_index;
+	h_client = dev->h_client;
 	kms_teardown_device(dev);
+	/* RM may give the number of a freed client to another GPU's device. */
+	if (h_client)
+		WRITE_ONCE(nv_rs_kms_table_indexes[index].h_client, 0U);
 	kms_put_table_index(index);
 	mutex_unlock(&nv_rs_kms_open_lock);
 }
