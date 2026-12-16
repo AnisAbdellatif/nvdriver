@@ -872,6 +872,8 @@ def skip_if_unsupported(note, missing):
 
 def check_nvml_identity(nv, st):
     name = nv.string("nvmlDeviceGetName")
+    if not name:
+        raise RuntimeError("empty GPU name")
     uuid = nv.string("nvmlDeviceGetUUID")
     if not uuid.startswith("GPU-"):
         raise RuntimeError(f"UUID {uuid!r} does not start with GPU-")
@@ -888,9 +890,13 @@ def check_nvml_identity(nv, st):
     gb = ctypes.create_string_buffer(80)
     if nv.opt("nvmlDeviceGetGspFirmwareVersion", nv.h, gb):
         gsp = gb.value.decode()
-    os.environ["GA10X_BDF"] = busid  # children (hwmon after a RAM-staged resume) bind to the same device
     st.update(busid=busid, domain=pci.domain, bus=pci.bus, device=pci.device, nvml_name=name)
-    return f"{name} {uuid} pci={busid} (dom={pci.domain:#x} bus={pci.bus:#x} dev={pci.device:#x}) drv={drv} vbios={vbios} gsp_fw={gsp}"
+    note = f"{name} {uuid} pci={busid} (dom={pci.domain:#x} bus={pci.bus:#x} dev={pci.device:#x}) drv={drv}"
+    if vbios is not None:
+        note += f" vbios={vbios}"
+    if gsp is not None:
+        note += f" gsp_fw={gsp}"
+    return skip_if_unsupported(note, [n for n, v in (("vbios_version", vbios), ("gsp_firmware_version", gsp)) if v is None])
 
 
 def check_nvml_pcie(nv, st):
@@ -901,8 +907,9 @@ def check_nvml_pcie(nv, st):
     for k, v in vals.items():
         if v is not None and v == 0:
             raise RuntimeError(f"PCIe {k}=0")
-    if vals["gen"] and vals["max_gen"] and vals["gen"] > vals["max_gen"]:
-        raise RuntimeError(f"current gen {vals['gen']} > max gen {vals['max_gen']}")
+    for cur, top in (("gen", "max_gen"), ("width", "max_width")):
+        if vals[cur] and vals[top] and vals[cur] > vals[top]:
+            raise RuntimeError(f"current {cur} {vals[cur]} > {top} {vals[top]}")
     return skip_if_unsupported(" ".join(f"{k}={v}" for k, v in vals.items() if v is not None), missing)
 
 
@@ -950,15 +957,21 @@ def check_nvml_memory(nv, st):
 def check_nvml_clocks_pstate_util(nv, st):
     parts, missing = [], []
     for nm, t in (("graphics", 0), ("sm", 1), ("mem", 2), ("video", 3)):
-        cur = nv.uint("nvmlDeviceGetClockInfo", ctypes.c_int(t), required=nm != "video")
+        cur = nv.uint("nvmlDeviceGetClockInfo", ctypes.c_int(t), required=False)
         mx = nv.uint("nvmlDeviceGetMaxClockInfo", ctypes.c_int(t), required=False)
         if cur is not None and mx and cur > mx + 50:
             raise RuntimeError(f"{nm} clock {cur} MHz above max {mx} MHz")
         parts.append(f"{nm}={cur}/{mx}MHz")
-        if mx is None and cur is not None:
+        if cur is None and nm != "video":
+            raise RuntimeError(f"nvmlDeviceGetClockInfo({nm}) not supported")
+        if cur is None:
+            missing.append(f"{nm}_clock")
+        elif mx is None:
             missing.append(f"max_{nm}_clock")
     ps = ctypes.c_int()
     if nv.opt("nvmlDeviceGetPerformanceState", nv.h, ctypes.byref(ps)):
+        if not 0 <= ps.value <= 15:  # 32 is NVML_PSTATE_UNKNOWN
+            raise RuntimeError(f"performance state {ps.value} is not P0..P15")
         parts.append(f"pstate=P{ps.value}")
     else:
         missing.append("pstate")
@@ -1025,7 +1038,7 @@ def check_nvml_power(nv, st):
         reason = "range<=1000mW" if abs(target - orig) <= 1000 else ("no_pm_limit" if lim is None else "read-only")
         raise Skip(note + f" set=skipped({reason}): no set/readback round trip")
     require_same_gpu(st, cuda_ordinal0_busid(CU()))  # never mutate a GPU other than the compute target
-    err, changed = None, True  # changed: the setter may have taken effect; the restore must run unless it reported NOT_SUPPORTED
+    err, changed = None, True  # changed: the setter may have taken effect; the restore runs unless it reported NOT_SUPPORTED
     try:
         rc = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(target))
         if rc == NVML_NOT_SUPPORTED:
@@ -1042,9 +1055,12 @@ def check_nvml_power(nv, st):
     finally:
         if changed:
             r2 = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(orig))
-            back = nv.uint("nvmlDeviceGetPowerManagementLimit")
-            if r2 or back != orig:
-                raise RuntimeError(f"FAILED TO RESTORE power limit: want {orig} mW rc={r2} got {back} mW (original error: {err})")
+            try:
+                back = nv.uint("nvmlDeviceGetPowerManagementLimit")
+            except Exception as e:  # keep the restore status and the first error in the report
+                raise RuntimeError(f"cannot read back the power limit after restore (want {orig} mW, restore rc={r2}): {e} (original error: {err})") from e
+            if back != orig:
+                raise RuntimeError(f"FAILED TO RESTORE power limit: want {orig} mW restore rc={r2} got {back} mW (original error: {err})")
     if err:
         raise err
     return note + f", restored {orig}mW"
@@ -1082,7 +1098,7 @@ def check_hwmon_if_nvdriver(nv, st):
 
 
 def check_hwmon(nv, st):
-    bdf = st.get("busid") or os.environ.get("GA10X_BDF", "")
+    bdf = st.get("busid", "")
     d = find_hwmon(bdf)
     if not d:
         raise RuntimeError("no /sys/class/hwmon/hwmon* with name == nvdriver" + (f" bound to {bdf}" if bdf else ""))
@@ -1096,6 +1112,8 @@ def check_hwmon(nv, st):
     ints = {f: int(rd(f)) for f in ("temp1_input", "temp1_max", "temp1_crit", "power1_average", "power1_cap",
                                     "in0_input", "gpc_clock_mhz", "mem_clock_mhz", "gpu_util_pct", "mem_util_pct")}
     pstate = rd("pstate")
+    if not pstate:
+        raise RuntimeError("pstate is empty")
     if not 0 < ints["temp1_input"] < 120000:
         raise RuntimeError(f"temp1_input={ints['temp1_input']} mC implausible")
     for f in ("temp1_max", "temp1_crit", "power1_cap"):
@@ -1194,8 +1212,6 @@ def child_main(args):
         if rc != CUDA_ERROR_ILLEGAL_ADDRESS:
             sys.exit(3)
         print("RC_FAULT_700", flush=True)
-    elif args.mode == "hwmon":
-        print("HWMON_CHILD_OK", check_hwmon(None, {}) if nvdriver_loaded() else "skipped (stock driver)", flush=True)
     elif args.mode == "ipc":
         g = Gpu()
         c, n = g.cu, 1024
@@ -1261,7 +1277,7 @@ class Runner:
 
 
 def unrun_requested(rows, args):
-    """Lanes the caller asked for that produced no PASS: a run that never suspended or never set the limit is not a pass."""
+    """Lanes the caller asked for that produced no PASS: a run that never set the limit is not a pass."""
     st = {}
     for n, s, _ in rows:
         st.setdefault(n, []).append(s)
@@ -1291,7 +1307,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--allow-power-limit-test", action="store_true",
                     help="allow mutating NVML power limit round-trip test")
-    ap.add_argument("--child", dest="mode", choices=("vec-add", "hwmon", "rc-fault", "ipc"), help=argparse.SUPPRESS)
+    ap.add_argument("--child", dest="mode", choices=("vec-add", "rc-fault", "ipc"), help=argparse.SUPPRESS)
     ap.add_argument("--mem-handle", help=argparse.SUPPRESS)
     ap.add_argument("--evt-handle", help=argparse.SUPPRESS)
     args = ap.parse_args()

@@ -312,6 +312,64 @@ def unsupported_rows_cases():
             raise AssertionError(f"{fn.__name__}: {type(e).__name__}: {e}") from None
         else:
             raise AssertionError(f"{fn.__name__} passed with {off} NOT_SUPPORTED")
+    # a valid-looking but wrong value in a neighbouring query still FAILs
+    class Bad(Nv):
+        def uint(self, name, *pre, required=True):
+            return {"nvmlDeviceGetCurrPcieLinkWidth": 16, "nvmlDeviceGetMaxPcieLinkWidth": 8}.get(name, 1)
+    try:
+        m.check_nvml_pcie(Bad(), {})
+    except RuntimeError as e:
+        must("width" in str(e), e)
+    else:
+        raise AssertionError("width above max accepted")
+    class Ps(Nv):
+        def opt(self, name, *a):
+            if name == "nvmlDeviceGetPerformanceState":
+                a[1]._obj.value = 32
+                return True
+            return super().opt(name, *a)
+        def call(self, name, *a): pass
+    try:
+        m.check_nvml_clocks_pstate_util(Ps(), {})
+    except RuntimeError as e:
+        must("P0..P15" in str(e), e)
+    else:
+        raise AssertionError("NVML_PSTATE_UNKNOWN accepted")
+    # clocks: the video clock NOT_SUPPORTED skips (names it); a missing graphics clock FAILs
+    for off, want in (("video", m.Skip), ("graphics", RuntimeError)):
+        class Ck(Nv):
+            def uint(self, name, *pre, required=True):
+                if name == "nvmlDeviceGetClockInfo" and pre[0].value == {"video": 3, "graphics": 0}[off]:
+                    return None
+                return 50
+            def opt(self, name, *a):
+                if name == "nvmlDeviceGetPerformanceState":
+                    a[1]._obj.value = 0
+                return True
+            def call(self, name, *a): pass
+        try:
+            m.check_nvml_clocks_pstate_util(Ck(), {})
+        except Exception as e:
+            must(type(e) is want, (off, type(e), e))
+        else:
+            raise AssertionError(f"{off} clock unsupported passed")
+    # identity: vbios/gsp version NOT_SUPPORTED is a Skip, and the identity is still recorded for later rows
+    class Id(Nv):
+        def string(self, name, size=96, required=True):
+            return None if name == "nvmlDeviceGetVbiosVersion" else ("GPU-x" if "UUID" in name else "name")
+        def call(self, name, *a):
+            if name == "nvmlDeviceGetPciInfo_v3":
+                a[1]._obj.busId, a[1]._obj.pciDeviceId = b"0000:01:00.0", 0x10DE
+            elif name == "nvmlSystemGetDriverVersion":
+                a[0].value = b"580"
+        def opt(self, name, *a): return False
+    st = {}
+    try:
+        m.check_nvml_identity(Id(), st)
+    except m.Skip as e:
+        must("vbios_version" in str(e) and st.get("busid") == "0000:01:00.0", (e, st))
+    else:
+        raise AssertionError("identity passed with vbios/gsp NOT_SUPPORTED")
     # power: unsupported usage/constraints is a Skip, not a FAIL
     for off in ("nvmlDeviceGetPowerUsage", "nvmlDeviceGetPowerManagementLimitConstraints"):
         try:
@@ -337,6 +395,17 @@ def unsupported_rows_cases():
             if not self.set_rc:
                 self.cur = v.value
             return self.set_rc
+    class RNv(PNv):  # set path variants: ok round trip, no-op setter, restore refused
+        def __init__(self, mode):
+            super().__init__(0); self.mode = mode
+        def raw(self, name, h, v):
+            self.sets.append(v.value)
+            if self.mode == "noop":
+                return 0
+            if self.mode == "refuse_restore" and len(self.sets) == 2:
+                return 4
+            self.cur = v.value
+            return 0
     os.environ["GA10X_ALLOW_POWER_LIMIT_TEST"] = "1"
     om = (m.require_same_gpu, m.cuda_ordinal0_busid, m.CU)
     m.require_same_gpu, m.cuda_ordinal0_busid, m.CU = (lambda *a: None), (lambda cu: ""), (lambda: None)
@@ -348,6 +417,16 @@ def unsupported_rows_cases():
             must(len(nv.sets) == 2 and nv.sets[-1] == 200000, nv.sets)
         else:
             raise AssertionError("setter exception swallowed")
+        nv = RNv("ok")
+        must("verified" in m.check_nvml_power(nv, {}) and nv.sets == [198000, 200000] and nv.cur == 200000, nv.sets)
+        for mode, text in (("noop", "the limit reads"), ("refuse_restore", "FAILED TO RESTORE")):
+            nv = RNv(mode)
+            try:
+                m.check_nvml_power(nv, {})
+            except RuntimeError as e:
+                must(text in str(e), (mode, e))
+            else:
+                raise AssertionError(f"power {mode} passed")
         nv = PNv(m.NVML_NOT_SUPPORTED)
         try:
             m.check_nvml_power(nv, {})
@@ -358,6 +437,21 @@ def unsupported_rows_cases():
     finally:
         m.require_same_gpu, m.cuda_ordinal0_busid, m.CU = om
         os.environ.pop("GA10X_ALLOW_POWER_LIMIT_TEST", None)
+
+
+def verdict_cases():
+    import io, contextlib, sys
+    def boom(*a, **k):
+        raise RuntimeError("stub")
+    saved = (m.Nvml, m.Gpu, m.require_vm, sys.argv)
+    m.Nvml, m.Gpu, m.require_vm, sys.argv = boom, boom, lambda: None, ["ga10x"]
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            rc = m.main()
+    finally:
+        m.Nvml, m.Gpu, m.require_vm, sys.argv = saved
+    must(rc == 1 and "GA10X_CORE_PARITY_FAIL" in out.getvalue() and "GA10X_CORE_PARITY_PASS" not in out.getvalue(), (rc, out.getvalue()))
 
 
 def main():
@@ -413,6 +507,7 @@ def main():
     nvml_cases()
     vm_guard_cases()
     unsupported_rows_cases()
+    verdict_cases()
     print("ga10x_core_parity cleanup: ok")
 
 
