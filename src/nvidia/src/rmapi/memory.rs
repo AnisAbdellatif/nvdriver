@@ -2189,7 +2189,8 @@ pub trait OsMemory {
     /// from the memory manager's page-level pools, which are framebuffer memory).
     fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus;
     /// Hardware: the three cache operations the original issues when GPU-cacheable system
-    /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled).
+    /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled; MMU v3
+    /// uses tickets instead). `false`: the GPU may still write the pages back, do not free them.
     fn flush_gpu_cache(&mut self, gpu: u32) -> bool;
     /// Resolves a POSIX file descriptor in the calling process to the `owner` token of the
     /// `/dev/nvidiactl` file it refers to, or `None` if invalid or not a control node file.

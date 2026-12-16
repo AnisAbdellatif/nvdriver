@@ -761,12 +761,12 @@ mod tests {
         let mem = include_str!("../../kernel/ga10x_mem.rs");
         for (f, drain, invalidate) in [
             (
-                "pub fn flush_and_invalidate(",
+                "pub(crate) fn flush_and_invalidate(",
                 "fb_flush()",
                 "tlb_invalidate_downgrade(pdb)",
             ),
             (
-                "pub fn flush_for_release(",
+                "pub(crate) fn flush_for_release(",
                 "fb_flush_within(true)",
                 "tlb_invalidate_downgrade_within(pdb, true)",
             ),

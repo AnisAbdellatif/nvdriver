@@ -35,7 +35,7 @@ only as a guide to name what the binary does.
   `osGetTimeoutParams` (arch/nvalloc/unix/src/os.c) sets to 4 s in graphics mode, 30 s in compute mode, flag
   `GPU_TIMEOUT_FLAGS_OSTIMER`.
 - Result: stock's limit is wall-clock time (one deadline for the whole cache op), not a read count. Fixed:
-  `flush_l2_sysmem_tu102`/`flush_l2_sysmem_gh100` take an `expired()` check; `Ga10xMem::flush_l2_sysmem` builds it
+  `flush_l2_sysmem_tu102`/`flush_l2_sysmem_gh100` take an `expired()` check; `Ga10xMem::evict_l2_sysmem` builds it
   from one `now_ns()` deadline of `L2_CACHE_OP_TIMEOUT_US` = 4 s (graphics-mode default) and pauses 1 us between
   reads. Compute mode (30 s) is not modelled.
 
@@ -166,8 +166,8 @@ Every call in `uvm_node.rs` that reaches changed code and can affect a managed r
   timed out the next waits 10 ms, so an external unmap whose evict then takes longer leaves its memory pinned for good. A
   full 4 s for each of up to 16384 unmaps would be worse, on a GPU whose L2 alone is stuck while the FB flush and the
   invalidate still complete. A GPU that answers nothing fails in the invalidate and never reaches the evict.
-- A register that reads as a bus-loss or PRI-fault word does not count as idle in the FB flush and L2 waits: the wait runs
-  to its limit and fails, and the memory is kept. Stock only tests the busy bits, so this is stricter than stock.
+- A register that reads as a bus-loss or PRI-fault word does not count as idle in the FB flush and L2 waits: the wait
+  fails, at once or at its limit, and the memory is kept. Stock only tests the busy bits, so this is stricter than stock.
   That includes the ticket pair `0x10f800`/`0x10f804` of #1707, whose wait took a fault word for a passed ticket.
 - On GH100, GB100 and GB102 the FB flush is a GSP control (#1707). Its limit is that of every RPC (10 s), the 10 ms retry
   does not apply to it, and a release or an L2 evict on a GPU whose GSP no longer answers waits for it each time. The

@@ -2476,7 +2476,9 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
 }
 
 /// Flushes dirty GPU L2 lines and invalidates clean L2 sysmem lines for published GA10x GPU
-/// `gpu_id` (caller holds the RM API node mutex; shared-ref only so it never aliases a `&mut`).
+/// `gpu_id`. The caller holds the RM API node mutex and no reference to the GPU or to its
+/// `scratch`: this takes the GPU by `&mut`, and the FB flush of GH100, GB100 and GB102 is an RPC
+/// whose reply overwrites `scratch`.
 /// Returns `true` when the flush completed (or no active GA10x slot owns `gpu_id`), `false` when
 /// it failed or `gpu_id`'s GSP-RM ended without a confirmed DMA stop ([`dma_quarantined`]): the
 /// device may still write back, so the caller must not free the pages. On MMU v3
@@ -2491,6 +2493,7 @@ pub(crate) fn flush_l2_sysmem(gpu_id: u32) -> bool {
 
 /// [`Ga10xGpu::prepare_cached_sysmem_map`] for GPU `gpu_id`, before GPU-cached system-memory PTEs
 /// are written outside `gsp_route`. `false`: do not install them. `true` on a GPU with no slot.
+/// Same precondition as [`flush_l2_sysmem`].
 pub(crate) fn prepare_cached_sysmem_map(gpu_id: u32) -> bool {
     get(gpu_id).is_none_or(|g| g.prepare_cached_sysmem_map().is_ok())
 }

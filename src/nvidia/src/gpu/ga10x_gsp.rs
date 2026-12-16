@@ -1003,9 +1003,9 @@ pub fn zero_vram_range<E>(
     Ok(())
 }
 
-/// Zeroes `[phys, phys + bytes)` via [`zero_vram_range`] and, when `bytes > 0`, flushes
-/// the GPU framebuffer (`NV_UFLUSH_FB_FLUSH`) before returning so GSP-RM and GPU engines
-/// never race with posted BAR1/PRAMIN zero writes.
+/// Zeroes `[phys, phys + bytes)` via [`zero_vram_range`] and, when `bytes > 0`, calls `fb_flush`
+/// before returning so GSP-RM and GPU engines never race with posted BAR1/PRAMIN zero writes. How
+/// it flushes depends on the chip ([`SysmembarFlush`]); GH100, GB100 and GB102 only read back.
 pub fn zero_vram_range_and_flush<E>(
     phys: u64,
     bytes: u64,
