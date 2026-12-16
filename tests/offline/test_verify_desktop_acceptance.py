@@ -1,6 +1,7 @@
 """Offline checks for tools/verify_desktop_acceptance.sh."""
 
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -147,6 +148,25 @@ class VerifyDesktopAcceptanceTests(unittest.TestCase):
             )
             self.assertEqual(p.stdout.split(), ["card0"], p.stderr)
             self.assertNotEqual(p.returncode, 0)
+
+    def test_two_nvidia_cards_are_ambiguous_for_egl_vulkan_cuda(self) -> None:
+        helpers = _source_helpers_snippet()
+        with tempfile.TemporaryDirectory() as tmp:
+            drm = Path(tmp)
+            for card in ("card0", "card1"):
+                (drm / card / "device").mkdir(parents=True)
+                (drm / card / "device/vendor").write_text("0x10de\n")
+            (drm / "card1-HDMI-A-1").mkdir()  # connector entries are not cards
+            check_fn = re.search(r"^check\(\) \{.*?^\}\n", SCRIPT.read_text(encoding="utf-8"), re.S | re.M).group(0)
+            script = (f'DRM_SYSFS_ROOT="{drm}"\n{check_fn}\n{helpers}\nPASS=0\nFAIL=0\nGPU_PROBE_ABORTED=0\n'
+                      'check_one_card --gpu "x_probe" true\necho "n=$(nvidia_card_count) fail=${FAIL} pass=${PASS}"\n')
+            p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertIn("FAIL: x_probe (2 NVIDIA cards: the tested card is ambiguous)", p.stdout, p.stderr)
+            self.assertIn("n=2 fail=1 pass=0", p.stdout)
+            (drm / "card1/device/vendor").write_text("0x1002\n")  # one NVIDIA card: runs the check
+            p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertIn("PASS: x_probe", p.stdout, p.stderr)
+            self.assertIn("n=1 fail=0 pass=1", p.stdout)
 
     def test_gpu_probes_use_kill_after_timeout(self) -> None:
         text = SCRIPT.read_text(encoding="utf-8")

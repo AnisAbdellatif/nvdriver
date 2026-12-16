@@ -107,6 +107,32 @@ find_nvidia_drm_card() {
     printf '%s\n' "${first}"
 }
 
+nvidia_card_count() {
+    local card base vendor n=0
+    for card in "${DRM_SYSFS_ROOT}"/card[0-9]*; do
+        [ -e "$card" ] || continue
+        base="$(basename -- "$card")"
+        case "$base" in
+            card*-*) continue ;;
+        esac
+        vendor="$(cat "$card/device/vendor" 2>/dev/null || true)"
+        [ "${vendor,,}" != "0x10de" ] || n=$((n + 1))
+    done
+    printf '%s\n' "${n}"
+}
+# EGL (4b), Vulkan and CUDA pick their device themselves and are not tied to the card chosen above: with more than one
+# NVIDIA card they cannot say which card they tested, so they do not PASS (the run is not accepted).
+check_one_card() {
+    local name="$1" n
+    [ "$name" != "--gpu" ] || name="$2"
+    n="$(nvidia_card_count)"
+    if [ "${n}" -gt 1 ]; then
+        echo "FAIL: ${name} (${n} NVIDIA cards: the tested card is ambiguous)"
+        FAIL=$((FAIL + 1))
+        return 0
+    fi
+    check "$@"
+}
 run_connected_mode_probe() {
     local card
     card="$(find_nvidia_drm_card)" || return 1
@@ -247,7 +273,7 @@ fi
 
 echo "=== 4b. OpenGL ES depth+stencil (S8Z24) clear & readback ==="
 NV_EGL_VENDOR_JSON="$(nvidia_egl_vendor_json)"
-check --gpu "gl_depth_stencil_clear" env -u PYTHONOPTIMIZE ${NV_EGL_VENDOR_JSON:+__EGL_VENDOR_LIBRARY_FILENAMES="${NV_EGL_VENDOR_JSON}"} EXPECTED_GPU_PATTERN="${EXPECTED_GPU_PATTERN}" timeout -k 2 15 python3 -c '
+check_one_card --gpu "gl_depth_stencil_clear" env -u PYTHONOPTIMIZE ${NV_EGL_VENDOR_JSON:+__EGL_VENDOR_LIBRARY_FILENAMES="${NV_EGL_VENDOR_JSON}"} EXPECTED_GPU_PATTERN="${EXPECTED_GPU_PATTERN}" timeout -k 2 15 python3 -c '
 import ctypes, os, subprocess
 
 c_void_p = ctypes.c_void_p
@@ -399,7 +425,7 @@ assert gl.glGetError() == 0
 
 echo "=== 5. Vulkan 1.4 enumeration ==="
 if command -v vulkaninfo >/dev/null 2>&1; then
-    check --gpu "vulkan_nvidia_device" run_vulkan_probe
+    check_one_card --gpu "vulkan_nvidia_device" run_vulkan_probe
 else
     echo "SKIP: vulkaninfo not installed"
 fi
@@ -446,7 +472,7 @@ else
 fi
 
 echo "=== 6. CUDA coexistence while GDM/Wayland active ==="
-check --gpu "cuda_coexistence_h2d_d2h" env -u PYTHONOPTIMIZE timeout -k 2 15 python3 -c '
+check_one_card --gpu "cuda_coexistence_h2d_d2h" env -u PYTHONOPTIMIZE timeout -k 2 15 python3 -c '
 import ctypes
 cu = ctypes.CDLL("libcuda.so.1")
 assert cu.cuInit(0) == 0
