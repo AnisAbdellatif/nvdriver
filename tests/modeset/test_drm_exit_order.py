@@ -859,8 +859,17 @@ struct nv_rs_drm_device { u32 num_heads; bool hw_suspended, mode_config_inited; 
 static struct nv_rs_kms_memory mem;
 static struct list_head revokers = { &revokers, &revokers };
 static void revoke(struct nv_rs_kms_bar1_revoker *r) { (void)r; assert(mem.bar1_revoked && locked >= 1); revokes++; }
+static int events;
+static void nv_rs_crtc_clear_pending_locked(struct nv_rs_drm_crtc *c, bool cancel_event)
+{ assert(locked == 1 && cancel_event); events += c->has_pending_commit; c->has_pending_commit = false; }
 %s
 int main(void) {
+    /* Teardown after a failed resume: the deferred flips of every head end while still suspended. */
+    struct nv_rs_drm_device s = { .num_heads = 3, .hw_suspended = true };
+    s.crtcs[0].has_pending_commit = s.crtcs[2].has_pending_commit = true;
+    nv_rs_drm_cancel_pending_flips(&s);
+    assert(events == 2 && locked == 0 && schedules == 0 && !s.crtcs[0].has_pending_commit && !s.crtcs[2].has_pending_commit);
+
     struct nv_rs_drm_device d = { .num_heads = 3 };
     d.crtcs[1].has_pending_commit = true;
     nv_rs_drm_set_suspended(&d, true);
@@ -932,7 +941,7 @@ class DrmExecutedLifecycleHelpers(unittest.TestCase):
         import tempfile
 
         drm = SRC.read_text()
-        body = (func(drm, "nv_rs_drm_set_suspended") + "\n" + func(drm, "nv_rs_gem_retire_bar1_revoker") + "\n" +
+        body = (func(drm, "nv_rs_drm_cancel_pending_flips") + "\n" + func(drm, "nv_rs_drm_set_suspended") + "\n" + func(drm, "nv_rs_gem_retire_bar1_revoker") + "\n" +
                 func(drm, "nv_rs_drm_retire_leaked_revokers"))
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "drm_helpers"
@@ -942,6 +951,14 @@ class DrmExecutedLifecycleHelpers(unittest.TestCase):
 
 
 class DrmSuspendStopsDeferredFlips(unittest.TestCase):
+    def test_every_shutdown_ends_the_deferred_flips_first(self):
+        drm = SRC.read_text()
+        calls = re.findall(r"\n\s*(.*)\n\s*drm_atomic_helper_shutdown\((.*)\);", drm)
+        self.assertEqual(sorted(calls), sorted((
+            ("nv_rs_drm_cancel_pending_flips(found);", "dev"),
+            ("nv_rs_drm_cancel_pending_flips(nv_dev);", "nv_dev->dev"),
+            ("nv_rs_drm_cancel_pending_flips(to_nv_drm_dev(devs[i]));", "devs[i]"))))
+
     def test_retry_work_never_commits_while_suspended(self):
         drm = SRC.read_text()
         retry = func(drm, "nv_rs_crtc_flip_retry_fn")
