@@ -306,8 +306,9 @@ typedef struct { int v; } atomic_t;
 #define atomic_set(a, x) ((a)->v = (x))
 #define down_read(x) ((void)(x))
 #define up_read(x) ((void)(x))
-/* Error-checking mutexes: a recursive lock fails instead of hanging. */
-#define mutex_lock(m) assert(pthread_mutex_lock(m) == 0)
+static sem_t entered, leave, blocked;
+/* Error-checking mutexes: a recursive lock fails instead of hanging. A caller that has to wait says so. */
+#define mutex_lock(m) do { if (pthread_mutex_trylock(m)) { sem_post(&blocked); assert(pthread_mutex_lock(m) == 0); } } while (0)
 #define mutex_unlock(m) assert(pthread_mutex_unlock(m) == 0)
 #define MUTEX PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP
 #define list_for_each_entry(pos, head, member) for (u32 _i = 0; _i < 2U && ((pos) = &devs[_i], 1); _i++)
@@ -325,7 +326,6 @@ static pthread_mutex_t nv_rs_kms_lock = MUTEX, nv_rs_kms_open_lock = MUTEX;
 static int nv_rs_drm_lifecycle_rwsem, commits, revoked, power_offs;
 static struct { void (*gpu_remove)(u32); } nv_rs_drm_cbs;
 static bool nv_rs_drm_cbs_set;
-static sem_t entered, leave;
 static void nv_rs_modeset_unregister_irq_callback(u32 slot) { (void)slot; }
 static void kms_revoke_bar1(u32 id, bool all) { (void)id; (void)all; revoked++; }
 static void kms_drop_retained_removed_locked(u32 id) { (void)id; }
@@ -362,10 +362,11 @@ int main(void) {
     alarm(20);
     sem_init(&entered, 0, 0);
     sem_init(&leave, 0, 0);
+    sem_init(&blocked, 0, 0);
     pthread_create(&t, NULL, commit_fn, NULL);
     sem_wait(&entered);
     pthread_create(&r, NULL, remove_fn, NULL);
-    usleep(100000);
+    sem_wait(&blocked); /* the removal waits for the commit; alarm() ends a removal that does not */
     assert(!__atomic_load_n(&devs[0].gpu_removed, __ATOMIC_SEQ_CST) && !revoked);
     assert(kms_commit_head(&devs[1], &c) == 0 && commits == 2); /* the other GPU is not held up */
     sem_post(&leave);

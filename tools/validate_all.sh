@@ -86,6 +86,8 @@ step test_modeset_output_protocol python3 tests/vm/test_modeset_output_protocol.
 step test_drm_imported_framebuffer python3 tests/vm/test_drm_imported_framebuffer.py
 step test_drm_connector_reprobe python3 tests/vm/test_drm_connector_reprobe.py
 step test_connector_edid python3 tests/vm/test_connector_edid.py
+step test_drm_wayland_syncobj python3 tests/vm/test_drm_wayland_syncobj.py
+step test_modeset_semsurf_rm python3 tests/offline/test_modeset_semsurf_rm.py
 step test_nvkms_static_routing python3 tests/vm/test_nvkms_static_routing.py
 step composable_qualification python3 tests/offline/test_qualify_composable_hardware.py
 step qualification_assembly python3 tests/offline/test_assemble_qualification_evidence.py
