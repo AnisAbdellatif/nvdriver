@@ -64,7 +64,6 @@ def expect(fn, g, text):
 
 
 def binding_cases():
-    import tempfile
     # CUDA ordinal 0 and NVML index 0 must be the same GPU (case/domain-width insensitive)
     m.require_same_gpu({"busid": "00000000:B3:00.0"}, "0000:b3:00.0")
     for st, cuda in (({"busid": "00000000:b3:00.0"}, "0000:b4:00.0"), ({}, "0000:b3:00.0")):
@@ -245,7 +244,7 @@ def nvml_cases():
 
 
 def vm_guard_cases():
-    import contextlib, io, subprocess, sys, tempfile
+    import subprocess, sys, tempfile
     with tempfile.TemporaryDirectory() as t:
         vm, host, none = (os.path.join(t, n) for n in ("vm", "host", "none"))
         open(vm, "w").write("processor : 0\nflags\t\t: fpu vme hypervisor lahf_lm\n")
@@ -268,13 +267,11 @@ def vm_guard_cases():
         finally:
             m.in_vm = orig
     # --help works anywhere; a real run on a non-VM host exits non-zero before any CUDA/NVML call
-    script = os.path.join(os.path.dirname(m.__file__))
     r = subprocess.run([sys.executable, m.__file__, "--help"], capture_output=True, text=True, timeout=60, check=False)
     must(r.returncode == 0, r)
     if not m.in_vm():
         r = subprocess.run([sys.executable, m.__file__], capture_output=True, text=True, timeout=60, check=False)
         must(r.returncode != 0 and "outside a VM" in r.stderr and "CHECK" not in r.stdout, r)
-    del script
 
 
 def unsupported_rows_cases():
