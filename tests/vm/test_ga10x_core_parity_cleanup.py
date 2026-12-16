@@ -338,8 +338,9 @@ def unsupported_rows_cases():
     # clocks: the video clock NOT_SUPPORTED skips (names it); a missing graphics clock FAILs
     for off, want in (("video", m.Skip), ("graphics", RuntimeError)):
         class Ck(Nv):
+            idx = {"video": 3, "graphics": 0}[off]
             def uint(self, name, *pre, required=True):
-                if name == "nvmlDeviceGetClockInfo" and pre[0].value == {"video": 3, "graphics": 0}[off]:
+                if name == "nvmlDeviceGetClockInfo" and pre[0].value == self.idx:
                     return None
                 return 50
             def opt(self, name, *a):
