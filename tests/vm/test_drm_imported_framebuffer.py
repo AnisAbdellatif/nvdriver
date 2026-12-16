@@ -135,8 +135,9 @@ static void check_no_scanout_source(void) {
 }
 /* Before C97E a primary needs a ContextDMA: imports and native buffers without one are refused
  * at check time, a native buffer with one is accepted; the cursor plane is not affected.  From
- * C97E a native primary needs VRAM (flush passes its offset) and an import one segment.  A
- * device with only virtual connectors (no Window class, KMS programs no Window) accepts both. */
+ * C97E a native primary needs VRAM (flush passes its offset) or, for the in-kernel console, a
+ * sysmem buffer with one DMA segment, and an import one segment.  A device with only virtual
+ * connectors (no Window class, KMS programs no Window) accepts both. */
 static bool fbdev; /* the next native buffer is the in-kernel console's: sysmem with one DMA segment */
 static void check_pre_c97e(u32 window_class, bool is_virtual, bool imported, u32 ctxdma, bool vidmem,
                            u64 vram_offset, int primary_error) {
