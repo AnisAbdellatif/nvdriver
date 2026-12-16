@@ -3525,6 +3525,11 @@ mod tests {
 
     /// `f` on a GPU with idle registers, a kernel-side area in use and one live space at [`ROOT`].
     fn with_space(gpu_id: u32, f: impl FnOnce(&mut Ga10xGpu)) {
+        with_space_unborrowed(gpu_id, || f(crate::ga10x::get(gpu_id).unwrap()));
+    }
+
+    /// [`with_space`] for an `f` that looks the GPU up itself: no `&mut Ga10xGpu` is live during the call.
+    fn with_space_unborrowed(gpu_id: u32, f: impl FnOnce()) {
         crate::ga10x_mem::test_regs::with_regs(|| {
             crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
                 crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
@@ -3532,8 +3537,8 @@ mod tests {
                     let g = crate::ga10x::get(gpu_id).unwrap();
                     g.mem.use_test_area(&mut map, AREA);
                     test_space(g, CLIENT, SPACE, ROOT);
-                    f(g);
-                    release_all(g);
+                    f();
+                    release_all(crate::ga10x::get(gpu_id).unwrap());
                 })
             })
         });
@@ -3587,7 +3592,7 @@ mod tests {
     fn an_unmap_whose_fb_flush_failed_still_invalidates_and_fails() {
         use crate::ga10x_mem::test_regs::{invalidates, set_stuck};
         use nv_rs_core::rmapi::status::{OK, TIMEOUT};
-        with_space(0x0007_0016, |_| {
+        with_space_unborrowed(0x0007_0016, || {
             for (stuck, st) in [(fw::UFLUSH_FB_FLUSH, TIMEOUT), (0, OK)] {
                 for restore_sparse in [false, true] {
                     set_stuck(stuck);
