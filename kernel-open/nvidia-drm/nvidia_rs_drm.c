@@ -4939,6 +4939,20 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 #endif
 }
 
+/* Before drm_atomic_helper_shutdown(): its commit waits up to 10 s per head for the event of the
+ * previous flip, before atomic_disable() could cancel it. A flip deferred over a suspend whose
+ * resume failed has no retry running that would send that event. */
+static void nv_rs_drm_cancel_pending_flips(struct nv_rs_drm_device *nv_dev)
+{
+	u32 i;
+
+	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+		mutex_lock(&nv_dev->crtcs[i].pending_lock);
+		nv_rs_crtc_clear_pending_locked(&nv_dev->crtcs[i], true);
+		mutex_unlock(&nv_dev->crtcs[i].pending_lock);
+	}
+}
+
 static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 				    struct drm_device *dev)
 {
@@ -4946,8 +4960,10 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
 	if (dev) {
 		drm_dev_unplug(dev);
-		if (modeset)
+		if (modeset) {
+			nv_rs_drm_cancel_pending_flips(found);
 			drm_atomic_helper_shutdown(dev);
+		}
 	}
 
 	mutex_lock(&nv_rs_drm_list_lock);
@@ -5248,8 +5264,10 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 	nv_rs_drm_clear_master(nv_dev);
 	if (nv_dev->dev) {
 		drm_dev_unplug(nv_dev->dev);
-		if (modeset)
+		if (modeset) {
+			nv_rs_drm_cancel_pending_flips(nv_dev);
 			drm_atomic_helper_shutdown(nv_dev->dev);
+		}
 		/* Confirm hardware detach or quiesce RM display channels before releasing
 		 * CRTC-held FB refs so GEM -> drm_device refcount reaches zero safely. */
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
@@ -5534,6 +5552,7 @@ static void __exit nv_rs_drm_exit(void)
 		}
 		mutex_unlock(&nv_rs_drm_list_lock);
 		for (i = 0; i < n; i++) {
+			nv_rs_drm_cancel_pending_flips(to_nv_drm_dev(devs[i]));
 			drm_atomic_helper_shutdown(devs[i]);
 			drm_dev_put(devs[i]);
 		}
