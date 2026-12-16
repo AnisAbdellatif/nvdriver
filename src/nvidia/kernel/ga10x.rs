@@ -1827,14 +1827,14 @@ impl Ga10xGpu {
         if !product.name.starts_with("NVIDIA GeForce") {
             return Ok(());
         }
+        // SEC2 is an exposed engine where the static 580 class database has a SEC2 class (AD106, GeForce, not the
+        // 615/GMC path: no evidence there). The query below decides only the PMU class, so its failure does not hide SEC2.
+        self.mem.sec2_class =
+            nv_rs_core::gpu::class_list_gmc::ad10x_580_has_sec2(id.implementation);
         // a stopped transport fails bring-up (boot_rm's error path tears GSP-RM down); other failures keep GSP-RM's list
         if let Some(found) = self.gsp_lists_pmu_class()? {
             self.gsp_lists_pmu_class = found;
             self.class_list_580 = true;
-            // SEC2 is an exposed engine where the 580 class database has a SEC2 class, under the class list's gate
-            // (AD106, GeForce, not the 615/GMC path: no evidence there)
-            self.mem.sec2_class =
-                nv_rs_core::gpu::class_list_gmc::ad10x_580_has_sec2(id.implementation);
         }
         Ok(())
     }
@@ -1917,7 +1917,7 @@ impl Ga10xGpu {
         );
         Ok(())
     }
-    /// Turing, GA100 and GB20x: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's
+    /// Turing, GA100, Ada and GB20x: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's
     /// internal subdevice, as NVIDIA's kernel side does when it loads its copy engines (`kceStateLoad_GP100` ->
     /// `kceTopLevelPceLceMappingsUpdate_IMPL` -> `kceUpdateClassDB_KERNEL`, `kernel_ce.c:618`): the copy engines
     /// without a physical engine are not exposed. A refusal leaves every copy engine of `engineCaps` exposed.

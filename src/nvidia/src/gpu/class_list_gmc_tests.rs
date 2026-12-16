@@ -477,6 +477,7 @@ fn stock_580_fixture_is_the_committed_capture() {
         rec.contains("\"cmd\": \"0x800292\""),
         "record 49 is not GET_CLASSLIST_V2"
     );
+    assert!(rec.contains("\"rc\": 0,"), "record 49 failed");
     let hex = rec
         .split_once("\"pout\": \"")
         .expect("record 49 has no pout")
