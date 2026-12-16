@@ -864,11 +864,12 @@ static void nv_rs_crtc_clear_pending_locked(struct nv_rs_drm_crtc *c, bool cance
 { assert(locked == 1 && cancel_event); events += c->has_pending_commit; c->has_pending_commit = false; }
 %s
 int main(void) {
-    /* Teardown after a failed resume: the deferred flips of every head end while still suspended. */
+    /* Teardown after a failed resume: the deferred flips of every head end, and later retries may run. */
     struct nv_rs_drm_device s = { .num_heads = 3, .hw_suspended = true };
     s.crtcs[0].has_pending_commit = s.crtcs[2].has_pending_commit = true;
     nv_rs_drm_cancel_pending_flips(&s);
-    assert(events == 2 && locked == 0 && schedules == 0 && !s.crtcs[0].has_pending_commit && !s.crtcs[2].has_pending_commit);
+    assert(events == 2 && locked == 0 && schedules == 0 && !s.hw_suspended &&
+           !s.crtcs[0].has_pending_commit && !s.crtcs[2].has_pending_commit);
 
     struct nv_rs_drm_device d = { .num_heads = 3 };
     d.crtcs[1].has_pending_commit = true;
@@ -951,13 +952,16 @@ class DrmExecutedLifecycleHelpers(unittest.TestCase):
 
 
 class DrmSuspendStopsDeferredFlips(unittest.TestCase):
-    def test_every_shutdown_ends_the_deferred_flips_first(self):
+    def test_deferred_flips_end_before_the_first_teardown_commit(self):
+        # drm_dev_unplug() removes the fbdev framebuffer, which is already a commit that waits for flips.
         drm = SRC.read_text()
-        calls = re.findall(r"\n\s*(.*)\n\s*drm_atomic_helper_shutdown\((.*)\);", drm)
-        self.assertEqual(sorted(calls), sorted((
-            ("nv_rs_drm_cancel_pending_flips(found);", "dev"),
-            ("nv_rs_drm_cancel_pending_flips(nv_dev);", "nv_dev->dev"),
-            ("nv_rs_drm_cancel_pending_flips(to_nv_drm_dev(devs[i]));", "devs[i]"))))
+        self.assertEqual(len(re.findall(r"\n\s*drm_atomic_helper_shutdown\(.*\);", drm)), 3)
+        for body, dev, first in ((func(drm, "nv_rs_drm_unplug_locked"), "found", "drm_dev_unplug(dev);"),
+                                 (func(drm, "nv_rs_drm_destroy_device"), "nv_dev", "drm_dev_unplug(nv_dev->dev);"),
+                                 (function_body(drm, "nv_rs_drm_exit"), "to_nv_drm_dev(devs[i])",
+                                  "drm_atomic_helper_shutdown(devs[i]);")):
+            self.assertLess(body.index(f"nv_rs_drm_cancel_pending_flips({dev});"), body.index(first))
+            self.assertLessEqual(body.index(first), body.index("drm_atomic_helper_shutdown(", body.index(first)))
 
     def test_retry_work_never_commits_while_suspended(self):
         drm = SRC.read_text()
