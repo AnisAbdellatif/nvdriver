@@ -1152,8 +1152,10 @@ static int commits, depth;
 static bool last_nb;
 static bool drm_dev_enter(struct drm_device *d, int *idx) { *idx = 0; if (d->unplugged) return false; depth++; return true; }
 static void drm_dev_exit(int idx) { (void)idx; depth--; }
+__attribute__((unused)) static bool drm_dev_is_unplugged(struct drm_device *d) { int i; if (!drm_dev_enter(d, &i)) return true; drm_dev_exit(i); return false; }
+/* The helper waits for fences: inside a section it would block drm_dev_unplug() of every DRM device. */
 static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb)
-{ (void)s; assert(depth == !d->unplugged); last_nb = nb; commits++; return 0; }
+{ (void)d; (void)s; assert(depth == 0); last_nb = nb; commits++; return 0; }
 %s
 int main(void) {
     struct drm_device d = { 0 };
@@ -1172,8 +1174,79 @@ int main(void) {
     assert(nv_rs_atomic_commit(&d, &attach, true) == -ENODEV && commits == 1);
     assert(nv_rs_atomic_commit(&d, &replace, false) == -ENODEV && commits == 1);
     assert(nv_rs_atomic_commit(&d, &detach, false) == 0 && commits == 2);
+    /* A disable-only commit of a plane that had an fb, as drm_atomic_helper_shutdown() makes, blocking. */
+    assert(!last_nb);
     /* rmfb's retry disables the CRTC and carries the cursor plane with its unchanged fb. */
     assert(nv_rs_atomic_commit(&d, &keep_cursor, false) == 0 && commits == 3 && depth == 0);
+    return 0;
+}
+"""
+
+COMMIT_UNPLUG_RACE_HARNESS = r"""
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <unistd.h>
+typedef uint32_t u32;
+#define ENODEV 19
+#define NV_RS_KMS_MAX_HEADS 1
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+#define list_for_each_entry(pos, head, member) for ((pos) = NULL; (pos); )
+struct drm_framebuffer { bool retired; };
+struct drm_plane_state { struct drm_framebuffer *fb; };
+struct drm_plane { struct drm_plane_state *state; pthread_mutex_t mutex; };
+struct drm_device { atomic_bool unplugged; struct drm_plane plane; };
+#define drm_for_each_plane(p, d) for ((p) = &(d)->plane; (p); (p) = NULL)
+struct nv_rs_inflight_fb { struct drm_framebuffer *fb; };
+struct nv_rs_drm_crtc { int pending_lock, inflight_fbs; struct drm_framebuffer *active_primary_fb, *active_cursor_fb,
+                        *pending_primary_fb, *pending_cursor_fb; };
+struct nv_rs_drm_device { u32 num_heads; bool mode_config_inited; struct nv_rs_drm_crtc crtcs[1]; struct drm_device *dev; };
+typedef struct { struct drm_plane *p; struct drm_plane_state *o, *s; } nv_rs_drm_atomic_state_t;
+#define for_each_oldnew_plane_in_state(st, plane, old, ps, i) \
+    for ((i) = 0; (i) < 1 && ((plane) = (st)->p, (void)(plane), (old) = (st)->o, (ps) = (st)->s, 1); (i)++)
+static struct drm_device d = { .plane = { .mutex = PTHREAD_MUTEX_INITIALIZER } };
+static struct nv_rs_drm_device nv = { .num_heads = 1, .mode_config_inited = true, .dev = &d };
+static pthread_t remover;
+static atomic_bool at_lock;
+static int walk_lock(pthread_mutex_t *m) { at_lock = true; return pthread_mutex_lock(m); }
+#define drm_modeset_lock(m, c) walk_lock(m)
+#define drm_modeset_unlock(m) pthread_mutex_unlock(m)
+__attribute__((unused)) static bool drm_dev_is_unplugged(struct drm_device *dev) { return dev->unplugged; }
+static void nv_rs_gem_retire_bar1_revoker(struct drm_framebuffer *fb) { if (fb) fb->retired = true; }
+static int drm_atomic_helper_commit(struct drm_device *dev, nv_rs_drm_atomic_state_t *s, bool nb);
+%s
+static void *remove_fn(void *a) { d.unplugged = true; nv_rs_drm_retire_leaked_revokers(&nv); return a; }
+static int drm_atomic_helper_commit(struct drm_device *dev, nv_rs_drm_atomic_state_t *s, bool nb) {
+    (void)nb;
+    if (!dev->unplugged) { /* The check passed; the GPU goes away while the commit waits for its fence. */
+        assert(pthread_create(&remover, NULL, remove_fn, NULL) == 0);
+        while (!at_lock)
+            usleep(100);
+        usleep(20000);
+    }
+    s->p->state = s->s;
+    return 0;
+}
+static int commit(nv_rs_drm_atomic_state_t *s) { /* DRM core: plane lock from drm_atomic_get_plane_state() to the end. */
+    pthread_mutex_lock(&s->p->mutex);
+    int rc = nv_rs_atomic_commit(&d, s, false);
+    pthread_mutex_unlock(&s->p->mutex);
+    return rc;
+}
+int main(void) {
+    struct drm_framebuffer fb = { 0 }, late = { 0 };
+    struct drm_plane_state off = { NULL }, on = { &fb }, next = { &late };
+    nv_rs_drm_atomic_state_t attach = { &d.plane, &off, &on }, after = { &d.plane, &on, &next }, detach = { &d.plane, &on, &off };
+    d.plane.state = &off;
+    assert(commit(&attach) == 0);
+    pthread_join(remover, NULL);
+    assert(d.plane.state == &on && fb.retired);
+    assert(commit(&after) == -ENODEV && d.plane.state == &on);
+    assert(commit(&detach) == 0 && d.plane.state == &off);
     return 0;
 }
 """
@@ -2057,12 +2130,17 @@ class DrmTeardownBlocksLateCommits(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "h"
-            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", str(exe)],
                            input=harness.replace("%s", body), text=True, check=True)
-            subprocess.run([str(exe)], check=True)
+            subprocess.run([str(exe)], check=True, timeout=60)
 
     def test_commit_wrapper_refuses_fb_attach_after_unplug(self):
         self._run(TEARDOWN_COMMIT_HARNESS, func(SRC.read_text(), "nv_rs_atomic_commit"))
+
+    def test_walk_sees_a_commit_that_passed_the_check_before_the_unplug(self):
+        drm = SRC.read_text()
+        self._run(COMMIT_UNPLUG_RACE_HARNESS, func(drm, "nv_rs_atomic_commit") + "\n" +
+                  func(drm, "nv_rs_drm_retire_leaked_revokers"))
 
     def test_wired_and_walk_locked(self):
         drm = SRC.read_text()
