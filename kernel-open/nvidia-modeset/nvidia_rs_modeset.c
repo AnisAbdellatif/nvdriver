@@ -1408,8 +1408,8 @@ static void nv_rs_ms_cb_resume(u32 gpu_id)
 
 	/* Stock nvResumeDevEvo -> nvInvalidateDefaultLut refills the default LUT: VRAM contents
 	 * are not assumed to survive suspend.  Done before DRM resumes so no flip reads it stale.
-	 * Under nv_rs_kms_lock a published device with refcount > 0 cannot be closed.  Not
-	 * commit_lock: an RM call made under it may be what resumes the GPU and runs this. */
+	 * Under nv_rs_kms_lock a published device with refcount > 0 cannot be closed.
+	 * nv_rs_kms_open_lock is not taken: an opener that holds it may be what resumes the GPU. */
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
 		if (dev->gpu_id != gpu_id || dev->refcount == 0U || dev->gpu_removed ||
