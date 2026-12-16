@@ -2492,9 +2492,13 @@ pub(crate) fn flush_l2_sysmem(gpu_id: u32) -> bool {
 }
 
 /// [`Ga10xGpu::prepare_cached_sysmem_map`] for GPU `gpu_id`, before GPU-cached system-memory PTEs
-/// are written outside `gsp_route`. `false`: do not install them. `true` on a GPU with no slot.
+/// are written outside `gsp_route`. `false` (also on a quarantined GPU): do not install them. `true`
+/// on a GPU with no slot.
 /// Same precondition as [`flush_l2_sysmem`].
 pub(crate) fn prepare_cached_sysmem_map(gpu_id: u32) -> bool {
+    if dma_quarantined(gpu_id) || crate::gsp_bringup::native_dma_quarantined(gpu_id) {
+        return false;
+    }
     get(gpu_id).is_none_or(|g| g.prepare_cached_sysmem_map().is_ok())
 }
 
@@ -3487,6 +3491,8 @@ mod tests {
         assert!(dma_quarantined(gpu_a));
         // no flush can stop its DMA: a cacheable release must keep the pages
         assert!(!flush_l2_sysmem(gpu_a));
+        // and no GPU-cached PTEs are installed for it
+        assert!(!prepare_cached_sysmem_map(gpu_a));
         assert_eq!(quarantine_state(gpu_a), PM_QUARANTINE_PERMANENT);
         assert_eq!(
             nv_rs_gpu_pm_quarantine_state(gpu_a),
