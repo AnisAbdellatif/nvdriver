@@ -71,6 +71,7 @@ step dev_health_module_state python3 tests/offline/test_dev_health_module_state.
 step generation_integration env NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
 step board_reference python3 tests/offline/test_board_reference.py
+step hda_audio_probe python3 tests/offline/test_hda_audio_probe.py
 step gsp_firmware_store python3 tests/offline/test_gsp_firmware_store.py
 step startup_provenance python3 tests/offline/test_startup_provenance.py
 step test_bind_dev_nodes python3 tests/offline/test_dev_loop_and_fw_extractor.py TestBindDevNodesArguments
@@ -85,6 +86,7 @@ step test_selected_device_aliases python3 tests/offline/test_dev_loop_and_fw_ext
 step test_ioctl_capture python3 tests/offline/test_ioctl_capture.py
 step test_capture_verdict_tools python3 tests/offline/test_capture_hello_and_verdict_tools.py
 step desktop_output_route python3 tests/vm/test_desktop_output_route.py
+step connector_edid python3 tests/vm/test_connector_edid.py
 step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
 step gl_vk_probe_egl_device python3 tests/vm/test_gl_vk_probe_egl_device.py
 step desktop_smoke_args python3 tests/vm/test_desktop_smoke_args.py
@@ -106,7 +108,6 @@ step test_modeset_c67d_bounds python3 tests/vm/test_modeset_c67d_bounds.py
 step test_modeset_dp_dsc python3 tests/vm/test_modeset_dp_dsc.py
 step test_drm_imported_framebuffer python3 tests/vm/test_drm_imported_framebuffer.py
 step test_drm_connector_reprobe python3 tests/vm/test_drm_connector_reprobe.py
-step test_connector_edid python3 tests/vm/test_connector_edid.py
 step test_drm_wayland_syncobj python3 tests/vm/test_drm_wayland_syncobj.py
 step test_modeset_semsurf_rm python3 tests/offline/test_modeset_semsurf_rm.py
 step test_nvkms_static_routing python3 tests/vm/test_nvkms_static_routing.py
