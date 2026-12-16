@@ -4939,15 +4939,18 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 #endif
 }
 
-/* Before drm_atomic_helper_shutdown(): its commit waits up to 10 s per head for the event of the
- * previous flip, before atomic_disable() could cancel it. A flip deferred over a suspend whose
- * resume failed has no retry running that would send that event. */
+/* Before the first teardown commit (the fbdev framebuffer removal inside drm_dev_unplug(), or
+ * drm_atomic_helper_shutdown()): it waits up to 10 s per head for the event of the previous flip,
+ * before atomic_disable() could cancel it. A flip deferred over a suspend whose resume failed has
+ * no retry running that would send that event. The suspended mark goes too, so the retry of a
+ * flip deferred from here on runs and ends it. */
 static void nv_rs_drm_cancel_pending_flips(struct nv_rs_drm_device *nv_dev)
 {
 	u32 i;
 
 	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
 		mutex_lock(&nv_dev->crtcs[i].pending_lock);
+		WRITE_ONCE(nv_dev->hw_suspended, false);
 		nv_rs_crtc_clear_pending_locked(&nv_dev->crtcs[i], true);
 		mutex_unlock(&nv_dev->crtcs[i].pending_lock);
 	}
@@ -4959,11 +4962,11 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 	/* Keep nv_dev on nv_rs_drm_devices while unplug/shutdown run so
 	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
 	if (dev) {
-		drm_dev_unplug(dev);
-		if (modeset) {
+		if (modeset)
 			nv_rs_drm_cancel_pending_flips(found);
+		drm_dev_unplug(dev);
+		if (modeset)
 			drm_atomic_helper_shutdown(dev);
-		}
 	}
 
 	mutex_lock(&nv_rs_drm_list_lock);
@@ -5263,11 +5266,11 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		return;
 	nv_rs_drm_clear_master(nv_dev);
 	if (nv_dev->dev) {
-		drm_dev_unplug(nv_dev->dev);
-		if (modeset) {
+		if (modeset)
 			nv_rs_drm_cancel_pending_flips(nv_dev);
+		drm_dev_unplug(nv_dev->dev);
+		if (modeset)
 			drm_atomic_helper_shutdown(nv_dev->dev);
-		}
 		/* Confirm hardware detach or quiesce RM display channels before releasing
 		 * CRTC-held FB refs so GEM -> drm_device refcount reaches zero safely. */
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
