@@ -150,20 +150,25 @@ class VerifyDesktopAcceptanceTests(unittest.TestCase):
             self.assertNotEqual(p.returncode, 0)
 
     def test_two_nvidia_cards_are_ambiguous_for_egl_vulkan_cuda(self) -> None:
+        text = SCRIPT.read_text(encoding="utf-8")
+        for name in ("gl_depth_stencil_clear", "vulkan_nvidia_device", "cuda_coexistence_h2d_d2h"):
+            self.assertIn(f'check_one_card --gpu "{name}"', text)
         helpers = _source_helpers_snippet()
         with tempfile.TemporaryDirectory() as tmp:
-            drm = Path(tmp)
-            for card in ("card0", "card1"):
-                (drm / card / "device").mkdir(parents=True)
-                (drm / card / "device/vendor").write_text("0x10de\n")
-            (drm / "card1-HDMI-A-1").mkdir()  # connector entries are not cards
-            check_fn = re.search(r"^check\(\) \{.*?^\}\n", SCRIPT.read_text(encoding="utf-8"), re.S | re.M).group(0)
-            script = (f'DRM_SYSFS_ROOT="{drm}"\n{check_fn}\n{helpers}\nPASS=0\nFAIL=0\nGPU_PROBE_ABORTED=0\n'
+            pci = Path(tmp)
+            # two NVIDIA display functions (one of them without any DRM card) + an NVIDIA audio function + an AMD GPU
+            for dev, vendor, cls in (("0000:01:00.0", "0x10de", "0x030000"), ("0000:02:00.0", "0x10de", "0x030200"),
+                                     ("0000:01:00.1", "0x10de", "0x040300"), ("0000:03:00.0", "0x1002", "0x030000")):
+                (pci / dev).mkdir()
+                (pci / dev / "vendor").write_text(vendor + "\n")
+                (pci / dev / "class").write_text(cls + "\n")
+            check_fn = re.search(r"^check\(\) \{.*?^\}\n", text, re.S | re.M).group(0)
+            script = (f'PCI_SYSFS_ROOT="{pci}"\n{check_fn}\n{helpers}\nPASS=0\nFAIL=0\nGPU_PROBE_ABORTED=0\n'
                       'check_one_card --gpu "x_probe" true\necho "n=$(nvidia_card_count) fail=${FAIL} pass=${PASS}"\n')
             p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
             self.assertIn("FAIL: x_probe (2 NVIDIA cards: the tested card is ambiguous)", p.stdout, p.stderr)
             self.assertIn("n=2 fail=1 pass=0", p.stdout)
-            (drm / "card1/device/vendor").write_text("0x1002\n")  # one NVIDIA card: runs the check
+            (pci / "0000:02:00.0/vendor").write_text("0x1002\n")  # one NVIDIA display function: runs the check
             p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
             self.assertIn("PASS: x_probe", p.stdout, p.stderr)
             self.assertIn("n=1 fail=0 pass=1", p.stdout)

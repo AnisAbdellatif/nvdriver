@@ -108,15 +108,15 @@ find_nvidia_drm_card() {
 }
 
 nvidia_card_count() {
-    local card base vendor n=0
-    for card in "${DRM_SYSFS_ROOT}"/card[0-9]*; do
-        [ -e "$card" ] || continue
-        base="$(basename -- "$card")"
-        case "$base" in
-            card*-*) continue ;;
-        esac
-        vendor="$(cat "$card/device/vendor" 2>/dev/null || true)"
-        [ "${vendor,,}" != "0x10de" ] || n=$((n + 1))
+    # PCI display-class NVIDIA functions, not DRM cards: a GPU whose DRM registration failed still counts
+    local dev vendor class n=0
+    for dev in "${PCI_SYSFS_ROOT:-/sys/bus/pci/devices}"/*; do
+        [ -e "$dev/vendor" ] || continue
+        vendor="$(cat "$dev/vendor" 2>/dev/null || true)"
+        class="$(cat "$dev/class" 2>/dev/null || true)"
+        if [ "${vendor,,}" = "0x10de" ] && [[ "${class,,}" == 0x03* ]]; then
+            n=$((n + 1))
+        fi
     done
     printf '%s\n' "${n}"
 }
