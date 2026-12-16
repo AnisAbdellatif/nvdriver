@@ -223,7 +223,7 @@ class KmsQuiesceScanout(unittest.TestCase):
             subprocess.run([str(exe)], check=True)
 
 def func(src, name):
-    m = re.search(rf"\nstatic (?:int|void|bool|u64) {name}\([^;{{]*\{{.*?\n\}}", src, re.S)
+    m = re.search(rf"\nstatic (?:int|void|bool|u64|long) {name}\([^;{{]*\{{.*?\n\}}", src, re.S)
     assert m, name
     return m.group(0)
 
@@ -729,8 +729,16 @@ class GpuRemovalLeak(unittest.TestCase):
     def test_nvkms_ioctls_on_a_removed_session_touch_no_hardware(self):
         # Every NVKMS ioctl that reaches display BAR0 checks the flag under commit_lock or nv_rs_kms_lock first.
         self.assertEqual(self.src.count("if (kms_dev->gpu_removed || !kms_dev->disp_bar0 || "
-                                        "!kms_dev->hw_channels_ready"), 7)
-        self.assertNotIn("if (!kms_dev->disp_bar0 ||", self.src)
+                                        "!kms_dev->hw_channels_ready"), 6)
+        # IDLE_BASE_CHANNEL answers "no display" with success, so it checks removal on its own, on every poll.
+        idle = func(self.src, "nv_rs_modeset_idle_base_channel")
+        poll = idle[idle.index("for (;;) {"):]
+        order = [poll.index(x) for x in ("mutex_lock(&nv_rs_kms_lock);",
+                                         "if (kms_dev->gpu_removed) {\n\t\t\tmutex_unlock(&nv_rs_kms_lock);\n"
+                                         "\t\t\tkms_close_device(kms_dev);\n\t\t\treturn -ENODEV;",
+                                         "if (!kms_dev->disp_bar0 ||", "kms_head_base_idle(")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(self.src.count("if (!kms_dev->disp_bar0 ||"), 1)
         self.assertIn("if (!kms_dev->gpu_removed && kms_dev->disp_bar0 && kms_dev->cursor_ready[req.head] &&",
                       self.src)
 
