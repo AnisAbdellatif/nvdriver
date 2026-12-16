@@ -7015,13 +7015,13 @@ static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 /* The Window flip picks ILUT or BYPASS from identity_lut_ready, so the Core OLUT must match it.
  * A failed refill on resume leaves the OLUT pointing at unrestored data, and a later successful
  * one finds a head programmed without it: the next commit then reprograms the head first. */
-static bool kms_head_needs_modeset(const struct nv_rs_kms_device *dev,
+static bool kms_head_needs_modeset(bool lut_ready,
 				   const struct nv_rs_kms_head_state *hs,
 				   const struct nv_rs_kms_head_commit *commit)
 {
 	return !hs->hw_active ||
 	       hs->hw_detach_pending ||
-	       hs->hw_olut_on != dev->identity_lut_ready ||
+	       hs->hw_olut_on != lut_ready ||
 	       hs->hw_dpy_id != commit->dpy_id ||
 	       memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
 	       (nvdisp_fourcc_is_10bpc(commit->fb_format) !=
@@ -7057,6 +7057,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + win * NV_UDISP_CHANNEL_STRIDE;
 	struct nv_rs_kms_head_state *hs;
 	u64 cur_handle_id;
+	/* The refill on resume changes it without commit_lock: Core and Window must use one value. */
+	const bool lut_ready = READ_ONCE(dev->identity_lut_ready);
 	bool needs_modeset, cursor_changed, will_flip, have_surface;
 	bool olut_used = false;
 
@@ -7185,7 +7187,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	}
 
 	cur_handle_id = commit->cursor_mem ? commit->cursor_mem->handle_id : 0ULL;
-	needs_modeset = kms_head_needs_modeset(dev, hs, commit);
+	needs_modeset = kms_head_needs_modeset(lut_ready, hs, commit);
 	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
 			 (hs->hw_cursor_w != commit->cursor_w);
 	have_surface = (commit->primary_mem || commit->primary_dma_addr != 0) &&
@@ -7436,7 +7438,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x0224U, 0x00000000U);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x0238U, 0x0fff0000U);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x023cU, 0x0fff0000U);
-			if (dev->identity_lut_ready) {
+			if (lut_ready) {
 				kms_hw_push_output_lut_core(dev, hbase);
 				hs->hw_olut_on = true;
 				olut_used = true;
@@ -7678,7 +7680,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * LUT surface this writes the BYPASS form stock uses for console restore
 		 * (EvoBypassCompositionC5, COMPOSITION_CONTROL_BYPASS 0x00010000), after
 		 * unbinding the ILUT as EvoFlipC5Common does: an earlier flip may have bound it. */
-		if (dev->caps.window_channel_class >= 0xc57eU && !dev->identity_lut_ready) {
+		if (dev->caps.window_channel_class >= 0xc57eU && !lut_ready) {
 			bool c9 = dev->caps.window_channel_class >= 0xc97eU;
 
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],

@@ -2174,7 +2174,7 @@ fn main() {{
         commit_fn = extract_function(source, "static int kms_hw_commit_head(")
         disable_block = extract_block(commit_fn, "\tif (!commit->enable) {", "\t\t\treturn 0;\n\t\t}\n\t}")
         needs_modeset_fn = extract_function(source, "static bool kms_head_needs_modeset(")
-        self.assertIn("needs_modeset = kms_head_needs_modeset(dev, hs, commit);", commit_fn)
+        self.assertIn("needs_modeset = kms_head_needs_modeset(lut_ready, hs, commit);", commit_fn)
         harness = f"""
 {DISABLE_ORDER_HEADER}
 {LOCK_STUBS}
@@ -2195,7 +2195,7 @@ static int run_disable(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state
 static bool eval_needs_modeset(const struct nv_rs_kms_device *dev,
                                const struct nv_rs_kms_head_state *hs,
                                const struct nv_rs_kms_head_commit *commit) {{
-    return kms_head_needs_modeset(dev, hs, commit);
+    return kms_head_needs_modeset(dev->identity_lut_ready, hs, commit);
 }}
 int main(void) {{
     struct nv_rs_kms_device dev;
@@ -3911,6 +3911,7 @@ typedef int32_t s32;
 #endif
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited pr_warn
+#define READ_ONCE(x) (x)
 static inline void usleep_range(unsigned long lo, unsigned long hi) {{ (void)lo; (void)hi; }}
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
@@ -3971,6 +3972,12 @@ static bool mock_make_room_ok = true;
 static bool mock_idle_ok = true;
 static int mock_idle_fail_at = 0; /* 1-based wait that times out, 0 = none */
 static u32 sor_off_writes = 0;
+/* LUT state changed by a concurrent resume refill: 1 = during validation, 2 = after Core's LUT methods. */
+static u32 mock_lut_flip_at = 0, win_comp_ctrl = 0;
+static void mock_lut_refill(struct nv_rs_kms_device *d, u32 at) {{
+    if (at == mock_lut_flip_at)
+        d->identity_lut_ready = !d->identity_lut_ready;
+}}
 static bool mock_link_train_ok = true;
 static bool mock_link_train_dsc = false;
 static bool mock_teardown_ok = true;
@@ -3993,6 +4000,7 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
     if (dev->caps.core_channel_class != 0U &&
         dev->caps.core_channel_class < 0xc97dU && pclk_hz > 0x7fffffffULL)
         return -EINVAL;
+    mock_lut_refill(dev, 1U);
     return mock_validate_mode_rc;
 }}
 
@@ -4006,6 +4014,8 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
     (void)pb; *put += 8U;
     if (m == 0x0300U + 1U * 0x20U && d == 0U)
         sor_off_writes++;
+    if (m == NVDISP_WIN_SET_COMP_CTRL)
+        win_comp_ctrl = d;
 }}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{ (void)c; (void)put; detach_kickoff_calls++; }}
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
@@ -4028,7 +4038,7 @@ static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct
 static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{ (void)d; (void)dpy; (void)on; }}
 static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) {{ (void)d; (void)dpy; (void)hz; return true; }}
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_dp_dsc_plan *p) {{ (void)d; (void)hbase; (void)p; }}
-static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)hbase; (void)c; }}
+static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_kms_head_commit *c) {{ (void)hbase; (void)c; mock_lut_refill(d, 2U); }}
 static void kms_hw_push_output_lut_core(struct nv_rs_kms_device *d, u32 hbase) {{ (void)d; (void)hbase; }}
 static void kms_hw_push_output_lut_off_core(struct nv_rs_kms_device *d, u32 hbase) {{ (void)d; (void)hbase; }}
 static u32 nvdisp_dither_control(u32 t, u32 a, bool dp, u32 bpc) {{ (void)t; (void)a; (void)dp; (void)bpc; return 0U; }}
@@ -4487,6 +4497,28 @@ int main(void) {{
         assert(kms_hw_commit_head(&dev, &c) == -EINPROGRESS && !dev.heads[0].hw_scanout_live);
         mock_power_off_rc = 0;
         assert(kms_hw_commit_head(&dev, &c) == 0 && dev.dsc_pending_power_off_mask == 0U);
+    }}
+
+    /* 12. A resume refill that changes the LUT state during a commit: Core OLUT and Window ILUT
+     * still use the state from the start of it, and the next commit moves both to the new one. */
+    for (u32 n = 0U; n < 6U; n++) {{
+        struct nv_rs_kms_memory fb = {{ .rm_ctxdma_handle = 1U }};
+        bool ready = (n & 1U) != 0U;
+
+        memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+        dev.identity_lut_ready = ready;
+        c.enable = 1U; c.primary_mem = &fb; c.fb_width = 3840U; c.fb_height = 2160U;
+        if (n >= 4U) /* lit head: cursor update and flip, no modeset */
+            assert(kms_hw_commit_head(&dev, &c) == 0);
+        c.cursor_w ^= 64U;
+        win_comp_ctrl = 0U;
+        mock_lut_flip_at = n < 2U ? 1U : 2U;
+        assert(kms_hw_commit_head(&dev, &c) == 0 && dev.identity_lut_ready == !ready);
+        assert(dev.heads[0].hw_olut_on == ready);
+        assert(win_comp_ctrl == (ready ? 0x80U : 0x10000U));
+        mock_lut_flip_at = 0U;
+        assert(kms_hw_commit_head(&dev, &c) == 0 && dev.heads[0].hw_olut_on == !ready);
+        assert(win_comp_ctrl == (ready ? 0x10000U : 0x80U));
     }}
     return 0;
 }}

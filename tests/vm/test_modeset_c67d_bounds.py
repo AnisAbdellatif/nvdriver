@@ -315,7 +315,7 @@ u32 dither(u32 t, u32 a, u32 dp, u32 bpc) { return nvdisp_dither_control(t, a, d
 
     def test_window_flip_binds_the_ilut_and_programs_composition_c3(self):
         c = function(self.src, "static int kms_hw_commit_head(")
-        arm = c[c.index("window_channel_class >= 0xc57eU && !dev->identity_lut_ready"):c.index("u32 fi;")]
+        arm = c[c.index("window_channel_class >= 0xc57eU && !lut_ready"):c.index("u32 fi;")]
         self.assertIn("NVDISP_WIN_SET_COMP_CTRL, 0x00010000U", arm[:arm.index("} else {")])
         lut = arm[arm.index("} else {"):]
         self.assertRegex(lut, r"if \(!fp16\)\s*nvdisp_pb_push1\([^;]*NVDISP_WIN_SET_ILUT_CONTROL,\s*NVDISP_LUT_CONTROL_DIRECT10\);")
@@ -330,7 +330,7 @@ u32 dither(u32 t, u32 a, u32 dp, u32 bpc) { return nvdisp_dither_control(t, a, d
     def test_window_composition_unbinds_the_ilut_before_bypass(self):
         # Stock flip with bypassComposition: SetILUTSurfaceAddress(NULL, 0), then BYPASS.
         c = function(self.src, "static int kms_hw_commit_head(")
-        start = c.index("if (dev->caps.window_channel_class >= 0xc57eU && !dev->identity_lut_ready)")
+        start = c.index("if (dev->caps.window_channel_class >= 0xc57eU && !lut_ready)")
         body = c[start:c.rindex("if (dev->caps.window_channel_class >= 0xc57eU)", start, c.index("u32 fi;", start))]
         names = sorted(set(re.findall(r"\bNVDISP_\w+", body)))
         defs = "\n".join(f"#define {n} {self.define(n):#x}U" for n in names)
@@ -344,9 +344,10 @@ typedef unsigned int u32;
 #define NV_DRM_FMT_ABGR16161616F 1U
 #define NV_DRM_FMT_XBGR16161616F 2U
 #define nvdisp_pb_push1(pb, put, m, d) ((void)(pb), (void)(put), (void)printf("%%x %%x\\n", (m), (d)))
-struct dev { struct { u32 window_channel_class; } caps; bool identity_lut_ready; int win_pb[1]; u32 win_put[1]; };
+struct dev { struct { u32 window_channel_class; } caps; int win_pb[1]; u32 win_put[1]; };
 int main(int argc, char **argv) {
-    struct dev d = { .caps = { (u32)strtoul(argv[1], 0, 16) }, .identity_lut_ready = argv[2][0] == '1' }, *dev = &d;
+    struct dev d = { .caps = { (u32)strtoul(argv[1], 0, 16) } }, *dev = &d;
+    const bool lut_ready = argv[2][0] == '1';
     struct { u32 fb_format; } c = { (u32)atoi(argv[3]) }, *commit = &c;
     int head = 0;
     (void)argc; (void)commit;
@@ -386,9 +387,9 @@ int main(int argc, char **argv) {
 
     def test_head_modeset_uses_output_lut_only_with_a_lut_surface(self):
         c = function(self.src, "static int kms_hw_commit_head(")
-        self.assertRegex(c, r"if \(dev->identity_lut_ready\) \{\s*kms_hw_push_output_lut_core\(dev, hbase\);"
+        self.assertRegex(c, r"if \(lut_ready\) \{\s*kms_hw_push_output_lut_core\(dev, hbase\);"
                             r"\s*hs->hw_olut_on = true;\s*olut_used = true;\s*\} else \{\s*kms_hw_push_output_lut_off_core\(dev, hbase\);")
-        self.assertIn("needs_modeset = kms_head_needs_modeset(dev, hs, commit);", c)
+        self.assertIn("needs_modeset = kms_head_needs_modeset(lut_ready, hs, commit);", c)
         self.assertRegex(c, r"hs->hw_active = true;\s*hs->hw_olut_on = olut_used;")
         self.assertIn("nvdisp_dither_control(dither_type, dither_algo,", c)
         alloc = function(self.src, "static void kms_alloc_identity_lut(")
@@ -507,7 +508,7 @@ int needs_modeset(bool olut) {
     struct nv_rs_kms_head_state *hs = &devs[0].heads[0];
     hs->hw_active = true; hs->hw_detach_pending = false; hs->hw_olut_on = olut;
     hs->hw_dpy_id = 0x100; hs->hw_fb_format = 0; hs->hw_mode = c.mode;
-    return kms_head_needs_modeset(&devs[0], hs, &c);
+    return kms_head_needs_modeset(devs[0].identity_lut_ready, hs, &c);
 }
 """,
         ))

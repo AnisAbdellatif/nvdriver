@@ -1160,7 +1160,7 @@ class KmsCommitCacheContract(unittest.TestCase):
     def test_c37e_composition_matches_stock_opaque_layer0(self):
         # Stock 580 UpdateCompositionC3, OPAQUE/OPAQUE, key disabled, depth 8 - layer 0.
         c = func(MODESET.read_text(), "kms_hw_commit_head")
-        arm = c[c.index("window_channel_class >= 0xc57eU && !dev->identity_lut_ready"):]
+        arm = c[c.index("window_channel_class >= 0xc57eU && !lut_ready"):]
         arm = arm[arm.index("} else {"):arm.index("u32 fi;")]
         vals = re.findall(r"NVDISP_WIN_SET_COMP_(CTRL|ALPHA|FACTOR), (0x[0-9a-f]+)U", arm)
         self.assertEqual(vals, [("CTRL", "0x00000080"), ("ALPHA", "0x00000000"),
