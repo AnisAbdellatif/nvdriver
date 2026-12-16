@@ -2737,8 +2737,8 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_is_runtime_suspended(storage: *const Kerne
 }
 
 /// Query whether a prior system S3/S4 resume failed before restoring hardware to D0
-/// (`PM_FLAG_RESUME_FAILED`). Used by `nv_rs_pmops_prepare` with `DPM_FLAG_SMART_PREPARE`
-/// to disable `direct_complete` so the next system suspend/resume cycle retries resume.
+/// (`PM_FLAG_RESUME_FAILED`). `nv_rs_pmops_prepare` reads it, but the retry of the resume does not depend on
+/// it: `DPM_FLAG_NO_DIRECT_COMPLETE` (or `DPM_FLAG_NEVER_SKIP`) rules out `direct_complete` for every suspend.
 /// # Safety
 /// `storage` is a live `KernelGpu` or null.
 #[unsafe(no_mangle)]

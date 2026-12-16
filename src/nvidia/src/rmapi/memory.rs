@@ -7412,6 +7412,49 @@ mod tests {
         assert!(table.find(7, 4).is_some() && table.video_extent(3, 1).is_none());
     }
 
+    /// The segments of a scattered scanout buffer go with its last handle on the removed GPU, not before.
+    #[test]
+    fn remove_client_gpu_frees_a_scatter_chain_with_its_last_handle() {
+        const KMS: u32 = crate::rmapi::server::INTERNAL_CLIENT_MODESET_VRAM;
+        const MIB: u64 = 1 << 20;
+        let object = |client, handle, offset, bytes, scatter_id| Object {
+            client,
+            handle,
+            gpu: 2,
+            size: bytes,
+            backing: Backing::Video {
+                offset,
+                bytes,
+                page: PAGE_2M,
+                pte_kind: 0,
+                scatter_id,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let region = VideoRegion {
+            base: 0,
+            last: 16 * MIB - 1,
+        };
+        let mut table: Table = Table::new();
+        // [4 MiB, 8 MiB) is taken, so 10 MiB need two segments.
+        table.insert(object(7, 1, 4 * MIB, 4 * MIB, 0)).unwrap();
+        let mut block = make_video_block(10 * MIB, 3, 0, 0);
+        let got = table.video_alloc(2, &mut block, &region).unwrap();
+        for (client, handle) in [(KMS, 2), (7, 3)] {
+            table
+                .insert(object(client, handle, got.offset, got.size, got.scatter_id))
+                .unwrap();
+        }
+        let segments = table.scatter_segment_count();
+        assert!(segments > 0);
+        table.remove_client_gpu(&mut NoOs, KMS, 2);
+        assert_eq!(table.scatter_segment_count(), segments);
+        table.remove_client_gpu(&mut NoOs, 7, 2);
+        assert_eq!(table.scatter_segment_count(), 0);
+    }
+
     #[test]
     fn video_allocated_bytes_counts_aliased_ranges_once() {
         let backing_a = Backing::Video {

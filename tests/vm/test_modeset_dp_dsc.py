@@ -3297,18 +3297,20 @@ static u64 atomic64_inc_return(atomic_uint_fast64_t *v) {{ return (u64)atomic_fe
 #define kms_hotplug_irq_trampoline NULL
 #define kms_vblank_irq_trampoline NULL
 static int live_maps;
-static void *ioremap(u64 a, unsigned long s) {{ (void)a; (void)s; live_maps++; return calloc(1, 0x20000); }}
+static bool mock_unmappable;
+static void *ioremap(u64 a, unsigned long s) {{ (void)a; (void)s; if (mock_unmappable) return NULL; live_maps++; return calloc(1, 0x20000); }}
 static void iounmap(void *p) {{ live_maps--; free(p); }}
 static bool mock_display_present;
 static bool mock_fuse_read_by_open;     /* display_present turns false with the first GPU open */
 static int mock_caps_rc, caps_queries;
 static int mock_gpu_open_rc, gpu_opens, gpu_open_calls;
+static bool mock_removed_by_open;      /* the GPU is unregistered while its open fails */
 static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{ (void)g; caps_queries++; if (mock_caps_rc) return mock_caps_rc; memset(c, 0, sizeof(*c)); c->max_heads = 2; c->display_present = mock_display_present && !(mock_fuse_read_by_open && gpu_open_calls); c->bar0_phys = 0x1000; c->bar0_size = 0x1000000; c->core_channel_class = 0xc67dU; c->window_channel_class = 0xc67eU; return 0; }}
 static bool mock_attached = true;
 static bool nv_rs_rmapi_kernel_gpu_starts(u32 g) {{ (void)g; return mock_attached; }}
 static u32 refused_gpu, refused_opens;
 static void nv_rs_modeset_open_refused_log(u32 g, u32 n) {{ refused_gpu = g; refused_opens = n; }}
-static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; gpu_open_calls++; gpu_opens += mock_gpu_open_rc == 0; return mock_gpu_open_rc; }}
+static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; gpu_open_calls++; if (mock_removed_by_open) mock_caps_rc = -ENODEV; gpu_opens += mock_gpu_open_rc == 0; return mock_gpu_open_rc; }}
 static void nv_rs_modeset_close_gpu(u32 g, void *p) {{ (void)g; (void)p; gpu_opens--; }}
 static int live_bufs, parked_bufs;
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{ live_bufs -= b->os_handle != NULL; b->os_handle = NULL; }}
@@ -3363,8 +3365,10 @@ static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *d) {{ r
 #define kms_dp_pending_dsc_mask kms_dp_pending_dsc_mask_locked
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 s, u32 f, u32 r) {{ d->dsc_teardown_sink_mask |= s | f | r; }}
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *h) {{ return h->hw_dsc_enabled || h->hw_detach_pending; }}
+static u32 audio_disables;
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
-    (void)dev; (void)hs; (void)pre_modeset;
+    (void)dev; (void)pre_modeset;
+    audio_disables += hs->hw_audio_active || hs->hw_audio_cleanup_mask != 0U;
 }}
 static void hw_use_registers(struct nv_rs_kms_device *dev);
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {{ (void)h; hw_use_registers(d); return true; }}
@@ -3618,7 +3622,17 @@ int main(void) {{
     mock_display_present = true;
     mock_gpu_open_rc = -EIO;                        /* a failed RTD3 wake */
     assert(kms_open_device(0x10U, &unopened_dev) == -EIO && unopened_dev == NULL);
-    mock_gpu_open_rc = 0;
+    /* -ENODEV means a GPU that is gone (no render node then), so a GPU that is still there never gives
+     * it: neither with a stopped GSP-RM transport nor with display registers that do not map. */
+    mock_gpu_open_rc = -ENODEV;
+    assert(kms_open_device(0x10U, &unopened_dev) == -EIO && unopened_dev == NULL);
+    mock_removed_by_open = true;
+    assert(kms_open_device(0x10U, &unopened_dev) == -ENODEV && unopened_dev == NULL);
+    mock_removed_by_open = false;
+    mock_gpu_open_rc = mock_caps_rc = 0;
+    mock_unmappable = true;
+    assert(kms_open_device(0x10U, &unopened_dev) == -EIO && unopened_dev == NULL);
+    mock_unmappable = false;
     mock_init_rm_ok = false;                        /* no RM client */
     assert(kms_open_device(0x10U, &unopened_dev) == -EIO && unopened_dev == NULL);
     mock_init_rm_ok = true;
@@ -3729,9 +3743,15 @@ int main(void) {{
     gone_dev->win_ready[0] = gone_dev->heads[0].hw_dsc_enabled = true;
     gone_dev->heads[0].hw_dpy_id = gone_dev->dsc_teardown_sink_mask = 0x800U;
     gone_dev->dsc_pending_power_off_mask = 0x800U;
+    gone_dev->dsc_teardown_fec_mask = gone_dev->dsc_teardown_fec_ready_mask = 0x800U;
+    gone_dev->heads[0].hw_detach_pending = gone_dev->heads[0].hw_audio_active = true;
+    gone_dev->heads[1].hw_audio_cleanup_mask = 1U;
+    audio_disables = 0U;
     mmio_reads = gsp_accesses = 0U;
     kms_mark_gpu_gone(0x40U, true);
     assert(gone_dev->disp_bar0 == NULL && gone_dev->disp_fe == NULL && !gone_dev->hw_channels_ready);
+    assert(!gone_dev->heads[0].hw_detach_pending && gone_dev->dsc_teardown_fec_mask == 0U &&
+           gone_dev->dsc_teardown_fec_ready_mask == 0U);
     assert(kms_dev_get(gone_dev) == NULL);
     /* The refused replacement is removed too, in both steps: the old device stays off limits. */
     kms_mark_gpu_gone(0x40U, false);
@@ -3741,7 +3761,7 @@ int main(void) {{
     u32 power_calls = pwr_set_calls;
     kms_close_device(gone_dev);
     assert(pwr_set_calls == power_calls);
-    assert(mmio_reads == 0U && gsp_accesses == 0U && live_maps == maps_before);
+    assert(mmio_reads == 0U && gsp_accesses == 0U && audio_disables == 0U && live_maps == maps_before);
     assert(kms_open_device(0x40U, &next_dev) == 0 && next_dev != NULL && !next_dev->gpu_gone);
     assert(next_dev->dsc_teardown_sink_mask == 0U && next_dev->dsc_pending_power_off_mask == 0U);
     /* Nor does it get what was left to clean up by a device closed while its GPU was being removed, or

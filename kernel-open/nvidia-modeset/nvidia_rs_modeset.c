@@ -2530,13 +2530,18 @@ static int kms_open_device_as(u32 gpu_id, bool unbound, struct nv_rs_kms_device 
 				kfree(dev->session_retention);
 				kfree(dev);
 				mutex_unlock(&nv_rs_kms_open_lock);
-				return -ENODEV;
+				return -EIO;
 			}
 			/* Publishing a device whose GPU did not open would leave it
 			 * without a display session: later opens reuse it and never
 			 * retry.  Fail instead, so the next open starts over. */
 			rc = nv_rs_modeset_open_gpu(gpu_id, NULL);
 			if (rc != 0) {
+				/* -ENODEV is for a GPU that is gone, but a stopped GSP-RM transport
+				 * gives it too. */
+				if (rc == -ENODEV &&
+				    nv_rs_modeset_query_gpu_caps(gpu_id, &dev->caps) == 0)
+					rc = -EIO;
 				pr_warn("nvidia_rs_modeset: GPU open failed (%d) for gpu_id=%u\n",
 					rc, gpu_id);
 				goto err_free;

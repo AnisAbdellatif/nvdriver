@@ -85,9 +85,12 @@ static void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *o) { return o; }
 static u32 nv_rs_gpu_pm_rtd3_mode(void *s) { return ((struct nv_rs_gpu_owner *)s)->mode; }
 static bool engines = true;
 static bool nv_rs_runtime_engines(void) { return engines; }
-static int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *o) { (void)o; return 0; }
+static int start_rc, open_rc;
+static bool rebound_by_start;       /* removed and bound again while the open waits for the start */
+static int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *o)
+{ (void)o; nv_rs_rmapi_gpu_nodes[1].generation += rebound_by_start; return start_rc; }
 static int nv_rs_rmapi_gpu_minor(void *s, u32 d, u8 b, u8 l) { (void)s; (void)d; (void)b; (void)l; return 1; }
-static int nv_rs_rmapi_gpu_open(void *s, u32 m) { (void)s; (void)m; return 0; }
+static int nv_rs_rmapi_gpu_open(void *s, u32 m) { (void)s; (void)m; return open_rc; }
 static void nv_rs_rmapi_gpu_release(void *s, u32 m) { (void)s; (void)m; }
 static void nv_rs_rmapi_read_attach_registers(struct nv_rs_rmapi_gpu_node *n, u32 m) { (void)n; (void)m; }
 
@@ -214,6 +217,20 @@ static void test_unlock(void *lock)
         assert(!nv_rs_rmapi_node_gpu_runtime(gpu, attach_owner));
 }
 
+/* An open that fails after its usage reference was taken gives it back, on both open paths. */
+static void failed_open(struct pci_dev *gpu, int expected)
+{
+    struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[1];
+    struct file file = { 0 };
+    u64 at = 0;
+
+    assert(nv_rs_rmapi_kernel_open_gpu(0x100, &at) == expected);
+    assert(gpu->dev.usage == 0 && gpu->dev.refs == 0);
+    assert(nv_rs_rmapi_gpu_open_index(1, NULL, &file) == expected);
+    assert(gpu->dev.usage == 0 && gpu->dev.refs == 0);
+    assert(node->pm_refs == 0 && node->runtime_start_users == 0);
+}
+
 static void run(u32 mode)
 {
     struct pci_bus bus = { 1 };
@@ -243,6 +260,16 @@ static void run(u32 mode)
     assert(gpu.dev.usage == 0 && node->pm_refs == 0 && gpu.dev.refs == 0);
     nv_rs_rmapi_kernel_close_gpu(at);            /* an extra close never underflows */
     assert(gpu.dev.usage == 0 && node->runtime_start_users == 0);
+
+    start_rc = -EPROTO;
+    failed_open(&gpu, -EPROTO);
+    start_rc = 0;
+    open_rc = -EIO;
+    failed_open(&gpu, -EIO);
+    open_rc = 0;
+    rebound_by_start = true;
+    failed_open(&gpu, -ENODEV);
+    rebound_by_start = false;
 
     /* a failed resume, or a removed PCI owner, fails the open and leaks no reference */
     pci.fail = -EIO;
