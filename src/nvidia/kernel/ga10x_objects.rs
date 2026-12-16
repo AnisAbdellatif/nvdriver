@@ -1289,8 +1289,7 @@ pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) -> 
 /// Clears the PTEs of the `(va, len)` ranges `maps` under `root` (0 entries: not mapped) and
 /// retires them. Returns `false` when the GPU may still reach what they mapped. `root` is live or
 /// quarantined (its tables exist), or 0: the space went first ([`retire_vas`]), or RM mapped nothing.
-/// In an externally owned space UVM mapped the buffers and cleared the PTEs, so the invalidate is
-/// needed there too, and it covers every space.
+/// The invalidate covers every space and is issued with `root` 0 too.
 #[inline(never)]
 #[must_use]
 fn retire_ctx_maps(g: &mut Ga10xGpu, root: u64, maps: &[(u64, u64)]) -> bool {

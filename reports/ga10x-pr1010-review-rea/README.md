@@ -158,8 +158,8 @@ Every call in `uvm_node.rs` that reaches changed code and can affect a managed r
 - `[S]` Stock `uvm_va_range_destroy_channel` (`nvidia-uvm/uvm_va_range.c:529-541`) clears the PTEs of a channel's buffers
   with a membar for a downgrade. `unmap_channel_resource` now invalidates too; a failure closes the tree to new
   mappings, as for an external unmap.
-- RM frees the buffers. On a GSP GPU it invalidates every space first (`retire_ctx_maps`), also when UVM and not RM mapped them, and
-  keeps the buffers when that fails. On master neither side invalidated.
+- On a GSP GPU RM invalidates the TLB for every space (`retire_ctx_maps`), then frees the buffers. It keeps them when the
+  invalidate fails. On master it did not invalidate for buffers that UVM mapped.
 - The sparse allocation and the media context now report a failed invalidate instead of dropping it. A failed sparse
   allocation takes its entries back and drops the object only when that was flushed and invalidated (#1707). The media
   context is reasoned only: no test runs it with a stuck register.
