@@ -3224,9 +3224,9 @@ static bool nv_rs_drm_has_physical_connector(const struct nv_rs_drm_device *nv_d
 }
 
 /* Mirrors the source atomic_flush hands kms_hw_commit_head: C97E+ Windows take a surface
- * address, which is the VRAM offset of a native buffer or the one segment of an import (sysmem
- * pages have neither); earlier Windows only a ContextDMA, which imports and sysmem pages never
- * get.  Refusing here lets userspace fall back instead of the commit failing after the atomic
+ * address, which is the VRAM offset of a native buffer or the one DMA segment of an import or of
+ * the in-kernel console's sysmem buffer (fbdev_sgt); earlier Windows only a ContextDMA, which
+ * imports never get.  Refusing here lets userspace fall back instead of the commit failing after the atomic
  * ioctl reported success.  Virtual-only devices program no Window. */
 static bool nv_rs_fb_has_scanout_source(const struct nv_rs_drm_device *nv_dev,
 					const struct nv_rs_drm_fb *nv_fb)
@@ -3245,8 +3245,11 @@ static bool nv_rs_fb_has_scanout_source(const struct nv_rs_drm_device *nv_dev,
 		return false;
 	if (virtual_only)
 		return true;
-	return by_address ? g->kms_mem->is_vidmem && g->kms_mem->vram_offset != 0ULL
-			  : g->kms_mem->rm_ctxdma_handle != 0U;
+	if (!by_address)
+		return g->kms_mem->rm_ctxdma_handle != 0U;
+	if (!g->kms_mem->is_vidmem)
+		return g->fbdev_sgt && g->fbdev_sgt->sgl && sg_dma_address(g->fbdev_sgt->sgl) != 0;
+	return g->kms_mem->vram_offset != 0ULL;
 }
 
 static int nv_rs_plane_atomic_check(struct drm_plane *plane,
