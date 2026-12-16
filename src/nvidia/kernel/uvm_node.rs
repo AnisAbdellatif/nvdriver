@@ -5769,6 +5769,7 @@ mod tests {
         use crate::ga10x_mem::test_regs::{invalidates, set_stuck, with_regs};
         const GPU: u32 = 0x0007_0021;
         const TOKEN: u64 = 0x100_0000_0021;
+        let _trees = PageTreesTestGuard::lock();
         with_regs(|| {
             with_test_enodev_transport(false, |gsp| {
                 with_test_control_gpu(GPU, gsp, || {

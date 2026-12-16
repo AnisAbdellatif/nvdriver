@@ -157,9 +157,9 @@ pub(crate) struct Ga10xMem {
     /// Which `init` of any GPU this allocator is (never 0): a table it handed out goes back only to it.
     pub generation: u32,
     /// A GPU-cached (`VOL = 0`) system-memory PTE was installed since boot: every downgrade
-    /// invalidate then also evicts L2 ([`Ga10xGpu::tlb_invalidate_downgrade`]).
+    /// invalidate then also evicts L2 ([`Ga10xGpu::tlb_invalidate_downgrade`]), unless the FB flush before it failed.
     l2_cached_sysmem: AtomicBool,
-    /// The last L2 cache operation failed: the next ones get [`fw::STUCK_RETRY_US`].
+    /// The last L2 cache operation timed out: the next ones get [`fw::STUCK_RETRY_US`].
     l2_stuck: AtomicBool,
     /// The same for the last FB flush, and for the last wait on the TLB invalidate register.
     fb_stuck: AtomicBool,
@@ -2060,6 +2060,7 @@ impl Ga10xGpu {
 
     /// [`Self::flush_and_invalidate`] in its downgrade form, for a caller that frees many objects in
     /// a row and keeps the memory of each one it failed for: a stuck GPU costs the full limits once.
+    /// Not on GH100, GB100 and GB102: their FB flush is a GSP control, and each one waits the full RPC limit.
     #[inline(never)]
     pub(crate) fn flush_for_release(&mut self, pdb: u64) -> Result<(), i32> {
         let flushed = self.fb_flush_within(true);

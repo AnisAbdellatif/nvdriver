@@ -3752,7 +3752,8 @@ pub(crate) unsafe fn flush_gpu_tlb_checked(
 }
 
 /// [`flush_gpu_tlb_checked`] for a caller that unmaps many ranges in a row and frees no page on it: a stuck GSP GPU
-/// costs the full limits once. A native GPU keeps its limits.
+/// costs the full limits once, except on GH100, GB100 and GB102 (`Ga10xGpu::flush_for_release`). A native GPU keeps its
+/// limits.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb_for_release(
     gpu_id: u32,

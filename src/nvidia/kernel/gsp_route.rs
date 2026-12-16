@@ -11777,7 +11777,7 @@ fn ga10x_flush_by(gpu: u32, flush: impl FnOnce(&mut Ga10xGpu) -> Result<(), i32>
     let g = ga10x::get(gpu)?;
     let ok = flush(g).is_ok();
     if !ok {
-        crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
+        crate::ga10x_gsp::error(g.pci, b"FB flush, TLB invalidate or L2 evict failed\0", 0, 0, 0, 0);
     }
     Some(ok)
 }
@@ -11792,7 +11792,7 @@ pub(crate) fn ga10x_flush_all() -> (bool, bool) {
         issued = true;
         if g.flush_and_invalidate(0, true).is_err() {
             completed = false;
-            crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
+            crate::ga10x_gsp::error(g.pci, b"FB flush, TLB invalidate or L2 evict failed\0", 0, 0, 0, 0);
         }
     });
     (issued, completed)

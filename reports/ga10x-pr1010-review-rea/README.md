@@ -51,7 +51,7 @@ only as a guide to name what the binary does.
   (TRIGGER|ALL_VA|ALL_PDB|SYS_MEMBAR|ACK_GLOBALLY, `_nv040663rm` order) for every UVM flush, and Pascal sets
   `sys_membar: true, ack_type: 1` - i.e. always the downgrade form.
 - Result: the GA10x arm issued the upgrade form. Fixed: `ga10x_flush`/`ga10x_flush_all` use
-  `tlb_invalidate_downgrade(0)` (`VfTlbInvalidate::AllPdbsDowngrade`). For a map-only caller this is a superset
+  `flush_and_invalidate(0, true)` (`VfTlbInvalidate::AllPdbsDowngrade`). For a map-only caller this is a superset
   (extra membar + global ack), the same as the GV100/Pascal arms.
 
 ## F9: SYS_COH / SYS_NONCOH choice for client sysmem mappings
@@ -116,11 +116,12 @@ Tags: [A] objdump of `nv-kernel.o_binary` 580.178.04, [S] open source of the sam
 - nvdriver before: evicted at map only, in two of the five places that install such PTEs, and the UVM bridge returned
   `bNeedL2InvalidateAtUnmap = 0`. On GA10x the needed half (unmap) was missing.
 - nvdriver now: every place that installs a `VOL = 0` system-memory PTE on a GSP GPU goes through
-  `Ga10xGpu::prepare_cached_sysmem_map`; every downgrade invalidate then evicts L2 after the TLB invalidate, and its
+  `Ga10xGpu::prepare_cached_sysmem_map`; every downgrade invalidate then evicts L2 after the TLB invalidate
+  (not when the FB flush before it failed: the call has failed then), and its
   failure is a failed unmap (pages kept). The bridge returns the stock flag.
 - Differences from stock: the map-side evict also runs on GA100 and later; the unmap-side evict
   is decided per GPU (any such PTE since boot), not per mapping, and also runs on Turing; after an L2 operation
-  timed out, the next ones wait 10 ms for L2 instead of 4 s until one succeeds. The FB flush before it has its own limit
+  timed out, the next ones wait 10 ms for L2 instead of 4 s until one ends without a timeout. The FB flush before it has its own limit
   (100 ms) and neither counts against the L2 limit nor marks L2 as stuck.
 - Round 3 added the fourth UVM site: the FECS event buffer, which `mmu_v2::channel_resource_pte` maps `VOL = 0`. Which
   `VOL` stock UVM picks for that buffer was not derived. The `VOL = 0` itself is master's (`channel_resource_pte` is not
