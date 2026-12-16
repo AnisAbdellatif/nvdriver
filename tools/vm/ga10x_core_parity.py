@@ -21,7 +21,8 @@ and checks, against whichever driver owns the GPU:
               GPU/CUDA/hwmon re-verification
 
 Prints GA10X_CORE_PARITY_PASS and exits 0 only if every non-optional check passes.
-SKIP means the capability is absent (NOT_SUPPORTED, missing symbol, no PM support).
+SKIP means a check did not run: the capability is absent (NOT_SUPPORTED, missing symbol, no PM support) or
+an opt-in is off (the power-limit round trip needs GA10X_ALLOW_POWER_LIMIT_TEST=1). A SKIP is not a PASS.
 """
 import argparse
 import array
@@ -668,14 +669,14 @@ def check_managed(g):
         soft(prefetch(pc, False), "prefetch->CPU")
         c.call("cuStreamSynchronize", st)
         C = (ctypes.c_float * n).from_address(pc.value)
-        for i in (0, 1, 1234, n // 2, n - 1):
+        Bw = (ctypes.c_uint32 * n).from_address(pb.value)
+        for i in range(n):  # every element: a migration bug on any page must fail
             want = float(i % 97) + float((i * 3) % 89)
             if C[i] != want:
                 raise RuntimeError(f"managed vec_add mismatch at {i}: got {C[i]} want {want}")
-        Bw = (ctypes.c_uint32 * n).from_address(pb.value)
-        b0 = struct.unpack("<I", struct.pack("<f", float((5 * 3) % 89)))[0] + 1
-        if Bw[5] != b0:
-            raise RuntimeError(f"managed GPU write not visible to CPU: got {Bw[5]:#x} want {b0:#x}")
+            b0 = struct.unpack("<I", struct.pack("<f", float((i * 3) % 89)))[0] + 1
+            if Bw[i] != b0:
+                raise RuntimeError(f"managed GPU write not visible to CPU at {i}: got {Bw[i]:#x} want {b0:#x}")
         return "advise/prefetch " + (", ".join(notes) if notes else "ok")
     finally:
         errs = []
@@ -937,7 +938,7 @@ class Nvml:
             raise NvmlError(name, rc, (self.lib.nvmlErrorString(rc) or b"?").decode())
 
     def opt(self, name, *a):
-        """None when the GPU/driver does not support the query; other errors raise."""
+        """False when the GPU/driver does not support the query; other errors raise."""
         try:
             getattr(self.lib, name)
         except AttributeError:
@@ -1002,8 +1003,9 @@ def check_nvml_pcie(nv, st):
 
 # nvmlMemory_v2_t: the sources disagree on whether `used` contains `reserved` (stock 580 nvidia-smi capture
 # reports/vfio-guest-0000_3d_00_0-stock.log: Total 32768, Reserved 274, Used 0, Free 32495 MiB adds up as
-# reserved + used + free; a CUDA 13 nvml.h reading says used includes reserved). Only the bound true under both
-# readings is checked: used + free <= total, reserved <= total. nvidia-smi prints whole MiB: allow 2 MiB.
+# reserved + used + free; a CUDA 13 nvml.h reading says used includes reserved). Either reading is accepted:
+# readings is accepted: reserved + used + free ~ total, or used >= reserved and used + free ~ total (and
+# reserved <= total). nvidia-smi prints whole MiB: allow 2 MiB.
 MEM_V2_TOLERANCE = 2 << 20
 
 
@@ -1203,7 +1205,10 @@ class ProcView:
             self.root = "/proc"
             return self
         self.mnt = tempfile.mkdtemp(prefix="procview.")
-        r = subprocess.run(["mount", "-t", "proc", "proc", self.mnt], capture_output=True, text=True)
+        try:
+            r = subprocess.run(["mount", "-t", "proc", "proc", self.mnt], capture_output=True, text=True)
+        except OSError as e:  # mount missing: __exit__ never runs after a failed __enter__
+            r = subprocess.CompletedProcess([], 127, "", str(e))
         if r.returncode:
             os.rmdir(self.mnt)
             self.mnt = None

@@ -318,6 +318,11 @@ def nvml_hwmon_staging_cases():
         old_env = {k: os.environ.get(k) for k in ("GA10X_PM_TMPDIR", "GA10X_RAM_STAGED")}
         os.environ["GA10X_PM_TMPDIR"] = t
         os.environ.pop("GA10X_RAM_STAGED", None)
+        old_run = m.subprocess.run
+
+        def no_run(*a, **k):  # a regressed guard must fail the test, never suspend the host
+            raise AssertionError(f"subprocess.run reached: {a}")
+        m.subprocess.run = no_run
         try:
             for fn in (lambda: m.pm_cycle("mem", None, {}), lambda: m.post_resume_verify(None, {})):
                 try:
@@ -329,8 +334,26 @@ def nvml_hwmon_staging_cases():
             m.write_owner(t)
             m.refuse_foreign_staged_tree()  # own tree passes
         finally:
+            m.subprocess.run = old_run
             for k, v in old_env.items():
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+    # ProcView: `mount` missing -> RuntimeError and no leaked directory
+    made, o_isfile, o_run, o_mk = [], m.os.path.isfile, m.subprocess.run, m.tempfile.mkdtemp
+    m.os.path.isfile = lambda p: False
+    m.tempfile.mkdtemp = lambda **k: made.append(o_mk(**k)) or made[-1]
+    def nomount(*a, **k):
+        raise FileNotFoundError("mount")
+    m.subprocess.run = nomount
+    try:
+        try:
+            m.ProcView().__enter__()
+        except RuntimeError as e:
+            must("fresh proc mount failed" in str(e), e)
+        else:
+            raise AssertionError("ProcView entered without mount")
+        must(len(made) == 1 and not os.path.exists(made[0]), made)
+    finally:
+        m.os.path.isfile, m.subprocess.run, m.tempfile.mkdtemp = o_isfile, o_run, o_mk
     # rows that did not do the check are SKIP, with the reason
     class FakeNv:
         h = 0
@@ -371,6 +394,8 @@ def nvml_hwmon_staging_cases():
         raise AssertionError("cleanup failure hidden by Skip") from None
     except RuntimeError as e:
         must("cleanup failed" in str(e), e)
+    else:
+        raise AssertionError("graph cleanup failure passed")
     # hwmon applies to the nvdriver arm only: stock is a SKIP, not a FAIL
     must(not m.nvdriver_loaded("/nonexistent-pci-drivers"), "nvidia_rs reported loaded")
     # the Rust-arm guest bind-mounts /sys/module with only nvidia and nvidia_uvm (run_vfio_guest.py): the marker is the
@@ -455,6 +480,8 @@ def nvml_hwmon_staging_cases():
 
 
 def main():
+    for k in [k for k in os.environ if k.startswith("GA10X_")] + ["LC_ALL"]:
+        os.environ.pop(k, None)  # the cases must not depend on the caller's environment
     # graph: launch fails after BeginCapture -> capture ended, stream/buffers released, original error kept
     cu = FakeCU(); g = FakeG(cu, launch_fails=True)
     expect(m.check_graph, g, "launch boom")
