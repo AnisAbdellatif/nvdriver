@@ -680,7 +680,9 @@ def check_managed(g):
             b0 = struct.unpack("<I", struct.pack("<f", float((i * 3) % 89)))[0] + 1
             if Bw[i] != b0:
                 raise RuntimeError(f"managed GPU write not visible to CPU at {i}: got {Bw[i]:#x} want {b0:#x}")
-        return "advise/prefetch " + (", ".join(notes) if notes else "ok")
+        if notes:  # the data compare above passed, but advise/prefetch did not all run
+            raise Skip("managed data ok, advise/prefetch not exercised: " + ", ".join(notes))
+        return "advise/prefetch ok"
     finally:
         errs = []
         if st is not None and st.value:
@@ -691,7 +693,7 @@ def check_managed(g):
                 g.free(p)
             except Exception as e:
                 errs.append(f"free raised {e}")
-        if errs and sys.exc_info()[0] is None:
+        if errs and sys.exc_info()[0] in (None, Skip):
             raise RuntimeError(f"cleanup failed: {'; '.join(errs)}")
 
 

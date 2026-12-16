@@ -395,6 +395,43 @@ def nvml_hwmon_staging_cases():
         must("cuGraphExecUpdate" in str(e) and len(g.allocated) == 2 and sorted(g.freed) == sorted(g.allocated), (e, g.freed))
     else:
         raise AssertionError("graph row passed without the update")
+    # managed: data compare ok but advise/prefetch NOT_SUPPORTED -> Skip; a wrong value still FAILs
+    class ManCU(FakeCU):
+        bufs = []
+        def raw(self, name, *a):
+            if name == "cuMemAllocManaged":
+                b = (ctypes.c_uint32 * 65536)(); self.bufs.append(b)
+                a[0]._obj.value = ctypes.addressof(b)
+                self.calls.append(name)
+                return 0
+            return super().raw(name, *a)
+    class ManG(FakeG):
+        corrupt = False
+        def launch(self, name, grid, blk, st, *p):
+            n = 65536
+            if name == "vec_add":
+                A, B, C = (ctypes.c_float * n).from_address(p[0].value), (ctypes.c_float * n).from_address(p[1].value), (ctypes.c_float * n).from_address(p[2].value)
+                for i in range(n):
+                    C[i] = A[i] + B[i]
+                if self.corrupt:
+                    C[40000] = -1.0
+            elif name == "inc_u32":
+                for i in range(n):
+                    (ctypes.c_uint32 * n).from_address(p[0].value)[i] += 1
+    cu = ManCU({"cuMemAdvise": 801, "cuMemPrefetchAsync": 801}); g = ManG(cu)
+    try:
+        m.check_managed(g)
+    except m.Skip as e:
+        must("not exercised" in str(e), e)
+    else:
+        raise AssertionError("managed row passed with NOT_SUPPORTED advise/prefetch")
+    cu = ManCU({"cuMemAdvise": 801}); g = ManG(cu); g.corrupt = True
+    try:
+        m.check_managed(g)
+    except RuntimeError as e:
+        must("mismatch at 40000" in str(e), e)
+    else:
+        raise AssertionError("corrupt managed data passed")
     # async allocator unsupported: clean skip, but a teardown failure under it fails
     for fail, want in (({"cuMemAllocAsync": 801}, m.Skip), ({"cuMemAllocAsync": 801, "cuStreamDestroy_v2": 1}, RuntimeError)):
         cu = FakeCU(fail); cu.has = lambda name: True; g = FakeG(cu)
