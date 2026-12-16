@@ -37,7 +37,7 @@ struct scatterlist { u64 len, addr; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 struct nv_rs_kms_device { int dummy; };
 struct nv_rs_kms_memory { u32 rm_ctxdma_handle; uint8_t is_vidmem; u64 vram_offset; int prepared; };
-struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct sg_table *import_sgt;
+struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct sg_table *import_sgt, *fbdev_sgt;
                           struct nv_rs_kms_memory *kms_mem; };
 #define NV_RS_KMS_CONN_HDMI 2
 #define NV_RS_KMS_CONN_DP 1
@@ -137,6 +137,7 @@ static void check_no_scanout_source(void) {
  * at check time, a native buffer with one is accepted; the cursor plane is not affected.  From
  * C97E a native primary needs VRAM (flush passes its offset) and an import one segment.  A
  * device with only virtual connectors (no Window class, KMS programs no Window) accepts both. */
+static bool fbdev; /* the next native buffer is the in-kernel console's: sysmem with one DMA segment */
 static void check_pre_c97e(u32 window_class, bool is_virtual, bool imported, u32 ctxdma, bool vidmem,
                            u64 vram_offset, int primary_error) {
     /* KMS types its virtual fallback DP (kms_query_connectors) and marks it is_virtual. */
@@ -149,7 +150,7 @@ static void check_pre_c97e(u32 window_class, bool is_virtual, bool imported, u32
     struct nv_rs_kms_memory mem = {ctxdma, vidmem, vidmem ? vram_offset : 0};
     struct nv_rs_gem_object native = {.base.size = 8192};
     struct nv_rs_gem_object buf = {.base.size = 8192, .kind = imported ? NV_RS_GEM_DMABUF : 0, .import_sgt = &sgt,
-                                   .kms_mem = imported ? NULL : &mem};
+                                   .fbdev_sgt = fbdev ? &sgt : NULL, .kms_mem = imported ? NULL : &mem};
     struct drm_file file = { .objects = {&native, &buf} };
     struct drm_mode_fb_cmd2 cmd = {.width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
                                    .handles = {2}, .pitches = {256}};
@@ -176,6 +177,11 @@ int main(void) {
     check_pre_c97e(0xc97e, false, true, 0, false, 0x100000, 0);
     check_pre_c97e(0xc97e, false, true, 0, false, 0, -EINVAL); /* KMS takes address 0 as no surface */
     check_pre_c97e(0xc97e, true, false, 0, false, 0, 0);
+    fbdev = true;
+    check_pre_c97e(0xc97e, false, false, 0x1234, false, 0x100000, 0); /* fbdev=1 console */
+    check_pre_c97e(0xc97e, false, false, 0x1234, false, 0, -EINVAL);
+    check_pre_c97e(0xc67e, false, false, 0x1234, false, 0x100000, 0);
+    fbdev = false;
     check_no_scanout_source();
     check(1, 2, 4096, 8192, true, 0, -EINVAL);
     check(2, 2, 4096, 8192, true, 0, -EINVAL);

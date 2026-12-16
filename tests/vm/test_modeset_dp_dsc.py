@@ -3352,6 +3352,7 @@ struct nv_rs_kms_device {{
     u32 refcount, gpu_id, h_client, num_heads;
     bool rm_open, hw_channels_ready;
     struct nv_rs_kms_gpu_caps caps;
+    bool is_placeholder;
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask, dsc_pending_power_off_mask;
