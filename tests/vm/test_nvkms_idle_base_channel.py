@@ -26,8 +26,8 @@ typedef long long ktime_t;
 #define NV_UDISP_CHANNEL_STRIDE 0x1000U
 #define readl(a) (*(volatile u32 *)(a))
 static u32 *drain; /* channel control block that goes idle while the ioctl sleeps */
-static ktime_t now_us;
-static ktime_t ktime_get(void) { return now_us += 700000; } /* each poll "takes" 0.7 s */
+static ktime_t now_us, step_us = 700000;
+static ktime_t ktime_get(void) { return now_us += step_us; } /* each poll "takes" 0.7 s */
 #define ktime_add_us(t, us) ((t) + (us))
 #define ktime_after(a, b) ((a) > (b))
 struct nv_rs_kms_head_state { bool active, hw_active; };
@@ -42,7 +42,8 @@ static bool nv_rs_modeset_is_owner_locked(const struct nv_rs_modeset_file *f, co
 static u8 nv_rs_nvkms_perm_has(u64 file, u32 id, u32 type) { const struct nv_rs_modeset_file *f = (const void *)(uintptr_t)file; assert(nv_rs_modeset_owner_lock && f->lock); return id == 7 && type == 3u && f->sub_owner; }
 struct nv_rs_kms_ioctl_params { uintptr_t address; u32 size; };
 static int closes;
-static void kms_close_device(struct nv_rs_kms_device *d) { (void)d; closes++; }
+/* the real one takes both locks */
+static void kms_close_device(struct nv_rs_kms_device *d) { (void)d; assert(!nv_rs_kms_lock && !nv_rs_modeset_owner_lock); closes++; }
 static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h, void *a, void *b, void *c,
 					  struct nv_rs_kms_device **out)
 {
@@ -74,6 +75,8 @@ int main(void) {
     now_us = 0; RUN(1, 1, 0);
     assert(rc == 0 && args[5] == 1 && args[6] == 0 && args[7] == 0 && args[8] == 0 && args[1] == 1);
     assert(now_us >= 2000000LL && now_us <= 2800000LL);
+    /* a fine clock pins stock's 2 s */
+    step_us = 10000; now_us = 0; RUN(1, 1, 0); assert(args[5] == 1 && now_us >= 2000000LL && now_us <= 2050000LL); step_us = 700000;
     /* busy on the first pass, drained on the second: idle, well before the timeout */
     drain = ctrl(&dev, 0);
     now_us = 0; RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && now_us < 2000000LL);
@@ -100,6 +103,14 @@ int main(void) {
     dev.win_ready[1] = false;
     now_us = 0; RUN(1, 0, 1); assert(rc == 0 && args[6] == 0 && now_us < 2000000LL);
     dev.win_ready[1] = true; dev.heads[1].active = false;
+    /* heads 2 and 3 are polled too; their request words are at +12 and +16 */
+    for (u32 h = 2; h < 4; h++) {
+        dev.heads[h].active = true; ctrl(&dev, h)[1] = 3;
+        memset(args, 0, sizeof(args)); args[0] = 1; args[1 + h] = 1;
+        now_us = 0; rc = nv_rs_modeset_idle_base_channel(&f, &p);
+        assert(rc == 0 && args[5] == 0 && args[6] == 0 && args[7] == (h == 2) && args[8] == (h == 3));
+        dev.heads[h].active = false; ctrl(&dev, h)[1] = 0;
+    }
     /* errors */
     freed = true; closes = 0; RUN(1, 1, 0); assert(rc == -EPERM && closes == 0); freed = false;
     RUN(2, 1, 0); assert(rc == -EPERM); /* stock: unknown device handle returns FALSE -> -EPERM */
@@ -108,9 +119,9 @@ int main(void) {
     /* a committed SUB_OWNER grant is admitted (nvKmsOpenDevHasSubOwnerPermissionOrBetter) */
     f.sub_owner = true; RUN(1, 1, 0); assert(rc == 0 && closes == 1); f.sub_owner = false; f.owner = true;
     /* no display hardware to poll: stock succeeds with an empty reply */
-    dev.hw_channels_ready = false; closes = 0;
+    dev.hw_channels_ready = false; closes = 0; ctrl(&dev, 0)[1] = 5; /* would be busy */
     RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && args[6] == 0 && closes == 1);
-    dev.hw_channels_ready = true; dev.disp_bar0 = NULL;
+    ctrl(&dev, 0)[1] = 0; dev.hw_channels_ready = true; dev.disp_bar0 = NULL;
     RUN(1, 1, 0); assert(rc == 0 && args[5] == 0);
     /* device without display (no kms_dev): stock succeeds with a zeroed reply, nothing to close */
     f.dev = 0; closes = 0;

@@ -14,7 +14,8 @@ replacement driver (guest VM, and a physical GPU in a VFIO guest); they are not 
 ## Callers [D][S]
 - `.text+0x1cb0` tests pOpenDev byte `+0xe50` (privileged) before the owner `pDevEvo[0x4e]` and sub-owner checks [D]. Every
   ioctl client is allocated with that flag FALSE (`nvkms.c:1404`); only NVKMS's internal open has it (`nvkms-evo.c:9241`) [S].
-  So for ioctl callers the gate is owner or sub-owner, as here: the modeset owner and a committed SUB_OWNER acquire
+  So for ioctl callers the gate is owner or sub-owner, as here (stock compares the sub-owner with the open device,
+  this driver with the file and GPU, so a second handle to the same GPU in one file also passes here): the modeset owner and a committed SUB_OWNER acquire
   (`has_permission`: in use, not pending, acquirer == this file) pass.
 - `deviceHandle == 0`: the stock handle lookup fails, so the ioctl returns `-EPERM` [D]; the validator no longer
   rejects it with `-EINVAL`. A handle freed by another thread during the call gives `-EPERM` too.

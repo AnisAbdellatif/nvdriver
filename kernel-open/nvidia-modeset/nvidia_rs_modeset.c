@@ -9050,7 +9050,8 @@ static long nv_rs_modeset_check_lut_notifier(struct nv_rs_modeset_file *f,
 /* [D] stock IdleBaseChannel (.text+0x1cb0, 580.178.04) returns FALSE, which nvkms_ioctl_common maps to -EPERM,
  * for an unknown device handle (handle 0 included) or a caller that is neither the modeset owner
  * (pDevEvo[0x4e]) nor the sub-owner. nv_rs_nvkms_perm_has is called under f->lock, as the other
- * SUB_OWNER-admitting gates do; it matches only a committed SUB_OWNER acquire by this file. Stock also admits a
+ * SUB_OWNER-admitting gates do; it matches a committed SUB_OWNER acquire by this file on this GPU, where stock
+ * matches the device handle (pDevEvo's sub-owner is one open device). Stock also admits a
  * privileged open (pOpenDev byte +0xe50), but only NVKMS's internal one has that flag, never an ioctl client. */
 static bool nv_rs_modeset_file_is_owner(struct nv_rs_modeset_file *f, u32 device_handle)
 {

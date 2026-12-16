@@ -1859,11 +1859,10 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			uint32_t stop[4], i;
 
 			memcpy(stop, idle + 20, sizeof(stop));
+			/* Nothing is queued here, so a head still busy after 2 s is a wedged channel. */
 			for (i = 0; i < 4; i++)
-				if (stop[i] > 1u)
+				if (stop[i] != 0)
 					MS_FAIL(41);
-			if (r->gpu_id == 0 && (stop[0] || stop[1] || stop[2] || stop[3]))
-				MS_FAIL(41);
 		}
 
 		memset(ddpy, 0, sizeof(ddpy));
