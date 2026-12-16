@@ -31,7 +31,7 @@ void nv_rs_gpu_registry_unlock(size_t flags)
 // reads all ones, and the clock only moves by 1 ms with each read of it. The tests run on one thread.
 static bool test_regs_on;
 static struct { u32 reg, reads; } test_regs_busy[2];
-static u32 test_regs_stuck, test_regs_word, test_l2_evicts, test_tlb_invalidates;
+static u32 test_regs_stuck, test_regs_word, test_fb_flushes, test_l2_evicts, test_tlb_invalidates;
 static u64 test_clock_ns;
 
 void nv_rs_test_regs(bool on, u32 stuck)
@@ -40,6 +40,7 @@ void nv_rs_test_regs(bool on, u32 stuck)
     test_regs_stuck = stuck;
     test_regs_word = 0xffffffff;
     test_regs_busy[0].reads = test_regs_busy[1].reads = 0;
+    test_fb_flushes = 0;
     test_l2_evicts = 0;
     test_tlb_invalidates = 0;
 }
@@ -68,6 +69,7 @@ int nv_rs_pci_bar1_wc_read64(void *pci, u64 at, u64 *value)
     *value = 0;
     return 0;
 }
+u32 nv_rs_test_fb_flushes(void) { return test_fb_flushes; }
 u32 nv_rs_test_l2_evicts(void) { return test_l2_evicts; }
 u32 nv_rs_test_tlb_invalidates(void) { return test_tlb_invalidates; }
 
@@ -529,6 +531,7 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     if (pci)
         abort();
     if (test_regs_on) {
+        test_fb_flushes += offset == 0x70000 && value == 1;
         test_l2_evicts += offset == 0xb80f00 && value == 1;
         test_tlb_invalidates += offset == 0xb830b0 && (value >> 31);
         return 0;

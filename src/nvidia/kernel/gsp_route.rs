@@ -4577,8 +4577,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         effective_sz,
     )?;
     if unmap_dma_ga10x_no_flush(g, &unmap).is_err() {
-        let _ = g.fb_flush();
-        let _ = g.tlb_invalidate_downgrade(unmap.root); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
+        let _ = g.flush_and_invalidate(unmap.root, true); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
         return Some(ST_NO_MEMORY);
     }
     if g.fb_flush().is_err() || g.tlb_invalidate_downgrade(unmap.root).is_err() {
@@ -5442,12 +5441,11 @@ fn pre_free_virtual_sparse(
     };
     let len = range.last.saturating_sub(range.base).saturating_add(1);
     let res = g.mem.unsparsify_range(root, range.base, len);
-    let flush_ok = g.fb_flush().is_ok();
-    let tlb_ok = g.tlb_invalidate_downgrade(root).is_ok();
+    let flushed = g.flush_and_invalidate(root, true).is_ok();
     if res.is_err() {
         Some(ST_NO_MEMORY)
     } else {
-        if flush_ok && tlb_ok {
+        if flushed {
             record_pre_unmapped_dma(mem.gpu, root, receipt_space_id, range.base, len);
         }
         None
@@ -10485,8 +10483,7 @@ pub(crate) fn ga10x_unmap_root(
             // `pre_free_virtual_sparse` was bypassed): clear any sparse PD1/PD0 directory entries
             // as well as 2 MiB / 64 KiB / 4 KiB leaf PTEs covering `[va, va + size)`.
             if g.mem.unsparsify_range(root, va, size).is_err() {
-                let _ = g.fb_flush();
-                let _ = g.tlb_invalidate_downgrade(root); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
+                let _ = g.flush_and_invalidate(root, true); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
                 return Some(nv_rs_core::rmapi::status::NO_MEMORY);
             }
         } else {
@@ -10497,8 +10494,7 @@ pub(crate) fn ga10x_unmap_root(
                 let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
                 let cur_va = va + (done << 12);
                 if g.mem.unmap4k_range_opt(root, cur_va, chunk, true).is_err() {
-                    let _ = g.fb_flush();
-                    let _ = g.tlb_invalidate_downgrade(root); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
+                    let _ = g.flush_and_invalidate(root, true); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
                     return Some(nv_rs_core::rmapi::status::NO_MEMORY);
                 }
                 done += chunk;

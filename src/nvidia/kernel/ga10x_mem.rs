@@ -2029,12 +2029,20 @@ impl Ga10xGpu {
     #[inline(never)]
     pub(crate) fn flush_and_invalidate(&mut self, pdb: u64, downgrade: bool) -> Result<(), i32> {
         let flushed = self.fb_flush();
-        let invalidated = if downgrade {
-            self.tlb_invalidate_downgrade(pdb)
-        } else {
-            self.mem.tlb_invalidate(pdb)
-        };
-        flushed.and(invalidated)
+        if downgrade {
+            return self.downgrade_after(flushed, pdb, false);
+        }
+        flushed.and(self.mem.tlb_invalidate(pdb))
+    }
+
+    /// The downgrade after the sysmembar `flushed`. One that failed fails the call whatever follows: the TLB
+    /// invalidate is still issued, but not the L2 evict, which starts with a second sysmembar (on GH100, GB100
+    /// and GB102 a GSP control with its own reply limit).
+    fn downgrade_after(&mut self, flushed: Result<(), i32>, pdb: u64, retry: bool) -> Result<(), i32> {
+        if flushed.is_err() {
+            return flushed.and(self.mem.tlb_invalidate_inner(pdb, true, retry));
+        }
+        self.tlb_invalidate_downgrade_within(pdb, retry)
     }
 
     /// [`Self::flush_and_invalidate`] in its downgrade form, for a caller that frees many objects in
@@ -2042,7 +2050,7 @@ impl Ga10xGpu {
     #[inline(never)]
     pub(crate) fn flush_for_release(&mut self, pdb: u64) -> Result<(), i32> {
         let flushed = self.fb_flush_within(true);
-        flushed.and(self.tlb_invalidate_downgrade_within(pdb, true))
+        self.downgrade_after(flushed, pdb, true)
     }
 }
 
@@ -2055,6 +2063,7 @@ pub(crate) mod test_regs {
         fn nv_rs_test_regs(on: bool, stuck: u32);
         fn nv_rs_test_regs_busy(reg: u32, reads: u32);
         fn nv_rs_test_regs_word(word: u32);
+        fn nv_rs_test_fb_flushes() -> u32;
         fn nv_rs_test_l2_evicts() -> u32;
         fn nv_rs_test_tlb_invalidates() -> u32;
     }
@@ -2086,6 +2095,11 @@ pub(crate) mod test_regs {
     /// Makes the next `reads` reads of `reg` all ones, until the next [`set_stuck`]. At most two registers.
     pub(crate) fn set_busy(reg: u32, reads: u32) {
         unsafe { nv_rs_test_regs_busy(reg, reads) };
+    }
+
+    /// BAR0 sysmembars issued since the last [`set_stuck`].
+    pub(crate) fn fb_flushes() -> u32 {
+        unsafe { nv_rs_test_fb_flushes() }
     }
 
     /// L2 evicts issued since the last [`set_stuck`].
@@ -2137,6 +2151,26 @@ mod tests {
                 set_stuck(0);
                 assert_eq!(g.flush_and_invalidate(0, downgrade), Ok(()));
                 assert_eq!(invalidates(), 1);
+            }
+        });
+    }
+
+    #[test]
+    fn a_failed_sysmembar_is_not_followed_by_a_second_one() {
+        with_regs(|| {
+            let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            let g = g.get();
+            g.mem.l2_cached_sysmem.store(true, Ordering::Relaxed);
+            for release in [
+                (|g| g.flush_and_invalidate(0, true)) as fn(&mut Ga10xGpu) -> Result<(), i32>,
+                |g| g.flush_for_release(0),
+            ] {
+                set_stuck(fw::UFLUSH_FB_FLUSH);
+                assert_eq!(release(g), Err(ETIMEDOUT));
+                assert_eq!((fb_flushes(), invalidates(), evicts()), (1, 1, 0));
+                set_stuck(0);
+                assert_eq!(release(g), Ok(()));
+                assert_eq!((fb_flushes(), invalidates(), evicts()), (2, 1, 1));
             }
         });
     }

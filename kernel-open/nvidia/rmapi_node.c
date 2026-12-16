@@ -5483,19 +5483,25 @@ static void nv_rs_dma_sync_range_dev(void *dm_ptr, void *ctx_ptr)
 
 /* Stops the CPU syncs through the DMA maps of `dev` that are still registered when its GPU is removed: abandoned ones, and
  * all of them while the stop of a native GPU is unconfirmed. Called before remove() returns. Syncs run under
- * nv_rs_rmapi_alloc_lock, so none is in flight afterwards, and the node is no longer live, so no map is added. Data that
- * is only in a bounce buffer is not copied back: the CPU may have newer data in the page. The unmap also leaves out the
- * cache maintenance, so on a platform without coherent DMA the CPU may read older data from its cache. */
+ * nv_rs_rmapi_alloc_lock, so none is in flight afterwards, and the node is no longer live, so no map is added. A last
+ * sync hands the CPU what the GPU wrote so far; later writes are lost, as the unmap leaves out the copy back and the
+ * cache maintenance. No sync for an abandoned map: its owner freed the pages and may have newer data in them. */
 void nv_rs_rmapi_stop_dev_dma_syncs(struct device *dev)
 {
     size_t idx;
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     for (idx = 0; idx < nv_rs_dma_reg_slot_len(); idx++) {
-        void *map_dev, *dm;
+        const struct nv_rs_dma_sync_ctx whole = { .length = U64_MAX, .dir = DMA_BIDIRECTIONAL };
+        struct nv_rs_rmapi_dma_map *dm;
+        void *map_dev, *entry;
 
-        if (nv_rs_dma_reg_entry_at(idx, NULL, &map_dev, &dm, NULL) && map_dev == dev)
-            ((struct nv_rs_rmapi_dma_map *)dm)->gpu_removed = true;
+        if (!nv_rs_dma_reg_entry_at(idx, NULL, &map_dev, &entry, NULL) || map_dev != dev)
+            continue;
+        dm = entry;
+        if (dm->needs_sync && dm->dir != DMA_TO_DEVICE && !dm->abandoned)
+            nv_rs_dma_sync_range(dm, &whole, false);
+        dm->gpu_removed = true;
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }

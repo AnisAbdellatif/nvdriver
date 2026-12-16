@@ -1,5 +1,6 @@
 """A DMA map can stay registered after its GPU is removed (abandoned pages, or a native GPU whose stop is not confirmed).
-DMA syncs stop before the removal completes, and the map left behind is not copied back over the page. Compiles the real
+The removal copies back what the GPU wrote so far, then DMA syncs stop, and the map left behind is not copied back over the
+page. Compiles the real
 functions of rmapi_node.c against a small host fixture with a one-page bounce buffer."""
 
 from pathlib import Path
@@ -31,7 +32,7 @@ typedef u64 dma_addr_t;
 #define PAGE_SIZE (1ull << PAGE_SHIFT)
 #define PAGE_MASK (~(PAGE_SIZE - 1))
 #define DMA_ATTR_SKIP_CPU_SYNC 1ul
-enum dma_data_direction { DMA_BIDIRECTIONAL };
+enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE, DMA_FROM_DEVICE };
 struct device;
 struct scatterlist { int unused; };
 struct sg_table { int unused; };
@@ -40,7 +41,7 @@ struct sg_table { int unused; };
 #define sg_dma_address(sg) 0
 struct nv_rs_rmapi_dma_map {
     struct device *dev; u32 gpu_id; bool contiguous; u64 count; struct sg_table sgt; bool sg_mapped;
-    u64 map_bytes; bool coherent; bool abandoned; bool gpu_removed; u64 *encoded;
+    u64 map_bytes; bool coherent; bool abandoned; bool gpu_removed; bool needs_sync; u64 *encoded;
     enum dma_data_direction dir;
 };
 struct nv_rs_dma_sync_ctx { u64 offset; u64 length; u32 gpu_id; bool filter_gpu; enum dma_data_direction dir; };
@@ -49,15 +50,20 @@ static struct device { bool removed; } gpu, other;
 static bool nv_rs_rmapi_alloc_lock;
 static char page, bounce;
 static int syncs;
-static struct nv_rs_rmapi_dma_map *maps[3];
+static struct nv_rs_rmapi_dma_map *maps[6], *unmapped;
 
-static void mutex_lock(bool *lock) { assert(!*lock); *lock = true; }
+static void mutex_lock(bool *lock)
+{
+    assert(!*lock); *lock = true;
+    for (int i = 0; i < 6; i++)                 /* a concurrent unmap took the lock first */
+        if (unmapped && maps[i] == unmapped) maps[i] = NULL;
+}
 static void mutex_unlock(bool *lock) { assert(*lock); *lock = false; }
-static size_t nv_rs_dma_reg_slot_len(void) { return 4; }
+static size_t nv_rs_dma_reg_slot_len(void) { return 7; }
 static bool nv_rs_dma_reg_entry_at(size_t i, void **alloc, void **dev, void **map, bool *needs_sync)
 {
     assert(nv_rs_rmapi_alloc_lock);
-    if (i == 0) return false;                   /* an empty slot */
+    if (i == 0 || !maps[i - 1]) return false;   /* an empty slot */
     assert(!alloc && !needs_sync);
     *dev = maps[i - 1]->dev; *map = maps[i - 1];
     return true;
@@ -65,7 +71,11 @@ static bool nv_rs_dma_reg_entry_at(size_t i, void **alloc, void **dev, void **ma
 static void dma_sync_single_for_device(struct device *d, dma_addr_t a, size_t n, enum dma_data_direction r)
 { assert(!d->removed); (void)a; (void)n; (void)r; if (d == &gpu) bounce = page; syncs++; }
 static void dma_sync_single_for_cpu(struct device *d, dma_addr_t a, size_t n, enum dma_data_direction r)
-{ assert(!d->removed); (void)a; (void)n; (void)r; if (d == &gpu) page = bounce; syncs++; }
+{
+    assert(!d->removed && r != DMA_TO_DEVICE && n == 4096);
+    if (d == &gpu) { assert(nv_rs_rmapi_alloc_lock && a == 0x1000); page = bounce; }
+    syncs++;
+}
 static void dma_unmap_page_attrs(struct device *d, dma_addr_t a, size_t n, enum dma_data_direction r, unsigned long attrs)
 { (void)a; (void)n; (void)r; if (d == &gpu && !(attrs & DMA_ATTR_SKIP_CPU_SYNC)) page = bounce; }
 static void dma_unmap_sgtable(struct device *d, struct sg_table *t, enum dma_data_direction r, unsigned long attrs)
@@ -77,28 +87,35 @@ static void dma_unmap_sgtable(struct device *d, struct sg_table *t, enum dma_dat
 
 int main(void)
 {
-    u64 encoded[1] = { 0x1001 };
-    struct nv_rs_rmapi_dma_map removed = { .dev = &gpu, .gpu_id = 7, .count = 1, .encoded = encoded };
-    struct nv_rs_rmapi_dma_map removed2 = removed;
-    struct nv_rs_rmapi_dma_map bound = { .dev = &other, .gpu_id = 8, .count = 1, .encoded = encoded };
-    struct nv_rs_dma_sync_ctx ctx = { .offset = 0, .length = 64 };
+    u64 encoded[1] = { 0x1001 }, poison[1] = { 0x2001 };    /* a sync at 0x2000 fails in dma_sync_single_for_cpu() */
+    struct nv_rs_rmapi_dma_map removed = { .dev = &gpu, .gpu_id = 7, .count = 1, .encoded = encoded, .needs_sync = true };
+    struct nv_rs_rmapi_dma_map bound = { .dev = &other, .gpu_id = 8, .count = 1, .encoded = encoded, .needs_sync = true };
+    struct nv_rs_rmapi_dma_map abandoned = removed, direct = removed, to_device = removed, popped = removed;
+    struct nv_rs_dma_sync_ctx ctx = { .offset = 0, .length = 4096 };
 
-    maps[0] = &removed; maps[1] = &bound; maps[2] = &removed2;
+    abandoned.abandoned = true; direct.needs_sync = false; to_device.dir = DMA_TO_DEVICE;
+    abandoned.encoded = direct.encoded = to_device.encoded = popped.encoded = poison;
+    maps[0] = &removed; maps[1] = &bound; maps[2] = &abandoned; maps[3] = &direct; maps[4] = &to_device; maps[5] = &popped;
     page = 'a';
     nv_rs_dma_sync_range(&removed, &ctx, true);
     assert(bounce == 'a' && syncs == 1);        /* bound: synced */
 
     bounce = 'g';                               /* a GPU write nobody read */
-    page = 'c';                                 /* a CPU write through a user mapping: never synced */
+    unmapped = &popped;
     nv_rs_rmapi_stop_dev_dma_syncs(&gpu);
     gpu.removed = true;
-    assert(page == 'c' && syncs == 1);          /* marking copies nothing */
+    assert(page == 'g' && syncs == 2);          /* readable after the removal; no sync for the other maps */
+    assert(abandoned.gpu_removed && direct.gpu_removed && to_device.gpu_removed && !popped.gpu_removed);
+
+    page = 'c';                                 /* the CPU reuses the page */
+    bounce = 'l';                               /* a GPU write after the last sync */
+    nv_rs_rmapi_stop_dev_dma_syncs(&gpu);       /* a second call finds only stopped maps */
     nv_rs_dma_sync_range(&removed, &ctx, true);
     nv_rs_dma_sync_range(&removed, &ctx, false);
-    nv_rs_dma_sync_range(&removed2, &ctx, true);
-    assert(page == 'c' && syncs == 1);          /* every map of the GPU, both directions */
+    nv_rs_dma_sync_range(&abandoned, &ctx, true);
+    assert(page == 'c' && syncs == 2);          /* every map of the GPU, both directions */
     nv_rs_dma_sync_range(&bound, &ctx, true);
-    assert(syncs == 2);                         /* the bound GPU's map still syncs */
+    assert(syncs == 3);                         /* the bound GPU's map still syncs */
     nv_rs_rmapi_dma_map_unmap_hw(&removed, 0);
     assert(page == 'c');                        /* the bounce buffer is not copied back */
 
@@ -128,7 +145,7 @@ def build_and_run(source):
 
 
 class RemovedGpuDmaSyncTest(unittest.TestCase):
-    def test_map_is_not_synced_after_gpu_removal(self):
+    def test_removal_syncs_once_and_never_again(self):
         run()
 
     def test_both_removal_paths_stop_the_syncs_after_the_unmap(self):
