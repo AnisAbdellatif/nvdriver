@@ -45,14 +45,26 @@ check_log_absent() {
     ! grep -qE -- "${pattern}" <<<"${out}"
 }
 
+nvidia_egl_vendor_json() {
+    # glvnd picks the default EGL vendor; on a hybrid laptop pin the NVIDIA one so the checks test it
+    local j
+    for j in /usr/share/glvnd/egl_vendor.d/10_nvidia.json /etc/glvnd/egl_vendor.d/10_nvidia.json; do
+        [ -r "$j" ] && { printf '%s\n' "$j"; return 0; }
+    done
+    return 0
+}
 run_gl_egl_gbm_probe() {
-    local out
+    local out vendor_json
+    vendor_json="$(nvidia_egl_vendor_json)"
     local node gles_line
     node="$(find_nvidia_render_node)" && [ -e "${node}" ] || {
         echo "error: NVIDIA DRM render node not found" >&2
         return 1
     }
-    out="$(timeout -k 2 15 "${PROBE}" "${node}")" || return $?
+    out="$(
+        [ -z "${vendor_json}" ] || export __EGL_VENDOR_LIBRARY_FILENAMES="${vendor_json}"
+        timeout -k 2 15 "${PROBE}" "${node}"
+    )" || return $?
     printf '%s\n' "${out}" >&2
     grep -qE 'gl_pixel=64,(12[4-9]|13[0-2]),191,255([^0-9]|$)' <<<"${out}" || return 1
     # a pixel match alone does not say which GPU rendered it: the probe's gles_result line carries the renderer
@@ -74,7 +86,8 @@ find_nvidia_drm_card() {
         printf '%s\n' "${EXPECTED_DRM_CARD}"
         return 0
     fi
-    local card base vendor
+    # one card for the mode check AND the render probes: the first NVIDIA card with a render node, else the first NVIDIA card
+    local card base vendor first=""
     for card in "${DRM_SYSFS_ROOT}"/card[0-9]*; do
         [ -e "$card" ] || continue
         base="$(basename -- "$card")"
@@ -83,11 +96,15 @@ find_nvidia_drm_card() {
         esac
         vendor="$(cat "$card/device/vendor" 2>/dev/null || true)"
         if [ "${vendor,,}" = "0x10de" ]; then
-            printf '%s\n' "$base"
-            return 0
+            [ -n "${first}" ] || first="${base}"
+            if compgen -G "${card}/device/drm/renderD*" >/dev/null; then
+                printf '%s\n' "$base"
+                return 0
+            fi
         fi
     done
-    return 1
+    [ -n "${first}" ] || return 1
+    printf '%s\n' "${first}"
 }
 
 run_connected_mode_probe() {
@@ -139,30 +156,12 @@ find_nvidia_render_node() {
         printf '%s\n' "${EXPECTED_RENDER_NODE}"
         return 0
     fi
-    local card base vendor rnode
-    if [ -n "${EXPECTED_DRM_CARD:-}" ]; then
-        for rnode in "${DRM_SYSFS_ROOT}/${EXPECTED_DRM_CARD}/device/drm"/renderD*; do
-            [ -e "$rnode" ] || continue
-            printf '/dev/dri/%s\n' "$(basename -- "$rnode")"
-            return 0
-        done
-        return 1
-    fi
-    for card in "${DRM_SYSFS_ROOT}"/card[0-9]*; do
-        [ -e "$card" ] || continue
-        base="$(basename -- "$card")"
-        case "$base" in
-            card*-*) continue ;;
-        esac
-        vendor="$(cat "$card/device/vendor" 2>/dev/null || true)"
-        if [ "${vendor,,}" != "0x10de" ]; then
-            continue
-        fi
-        for rnode in "${card}/device/drm"/renderD*; do
-            [ -e "$rnode" ] || continue
-            printf '/dev/dri/%s\n' "$(basename -- "$rnode")"
-            return 0
-        done
+    local card rnode
+    card="$(find_nvidia_drm_card)" || return 1
+    for rnode in "${DRM_SYSFS_ROOT}/${card}/device/drm"/renderD*; do
+        [ -e "$rnode" ] || continue
+        printf '/dev/dri/%s\n' "$(basename -- "$rnode")"
+        return 0
     done
     return 1
 }
@@ -247,9 +246,7 @@ else
 fi
 
 echo "=== 4b. OpenGL ES depth+stencil (S8Z24) clear & readback ==="
-# glvnd picks the default EGL vendor; on a hybrid laptop pin the NVIDIA one so this check tests it
-NV_EGL_VENDOR_JSON=""
-for j in /usr/share/glvnd/egl_vendor.d/10_nvidia.json /etc/glvnd/egl_vendor.d/10_nvidia.json; do [ -r "$j" ] && { NV_EGL_VENDOR_JSON="$j"; break; }; done
+NV_EGL_VENDOR_JSON="$(nvidia_egl_vendor_json)"
 check --gpu "gl_depth_stencil_clear" env -u PYTHONOPTIMIZE ${NV_EGL_VENDOR_JSON:+__EGL_VENDOR_LIBRARY_FILENAMES="${NV_EGL_VENDOR_JSON}"} EXPECTED_GPU_PATTERN="${EXPECTED_GPU_PATTERN}" timeout -k 2 15 python3 -c '
 import ctypes, os, subprocess
 

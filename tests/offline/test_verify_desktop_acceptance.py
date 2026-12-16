@@ -125,6 +125,29 @@ class VerifyDesktopAcceptanceTests(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(p.stdout.strip(), "/dev/dri/renderD129")
 
+    def test_mode_card_and_render_node_are_the_same_card(self) -> None:
+        helpers = _source_helpers_snippet()
+        with tempfile.TemporaryDirectory() as tmp:
+            drm = Path(tmp)
+            # card0: NVIDIA, no render node; card1: NVIDIA with renderD129 -> both helpers must name card1
+            (drm / "card0/device/drm").mkdir(parents=True)
+            (drm / "card0/device/vendor").write_text("0x10de\n")
+            (drm / "card1/device/drm/renderD129").mkdir(parents=True)
+            (drm / "card1/device/vendor").write_text("0x10de\n")
+            p = subprocess.run(
+                ["bash", "-c", f'DRM_SYSFS_ROOT="{drm}"\n{helpers}\nfind_nvidia_drm_card; find_nvidia_render_node'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p.stdout.split(), ["card1", "/dev/dri/renderD129"], p.stderr)
+            # no render node anywhere: the card is still found (mode check), the render node is not
+            (drm / "card1/device/drm/renderD129").rmdir()
+            p = subprocess.run(
+                ["bash", "-c", f'DRM_SYSFS_ROOT="{drm}"\n{helpers}\nfind_nvidia_drm_card; find_nvidia_render_node'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p.stdout.split(), ["card0"], p.stderr)
+            self.assertNotEqual(p.returncode, 0)
+
     def test_gpu_probes_use_kill_after_timeout(self) -> None:
         text = SCRIPT.read_text(encoding="utf-8")
         self.assertNotIn("timeout 15 ", text)

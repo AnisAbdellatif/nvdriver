@@ -8,6 +8,7 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[2] / "tools/verify_desktop_acceptance.sh"
 TEXT = SCRIPT.read_text(encoding="utf-8")
 FUNC = re.search(r"^run_gl_egl_gbm_probe\(\) \{.*?^\}\n", TEXT, re.S | re.M).group(0)
+VEND = re.search(r"^nvidia_egl_vendor_json\(\) \{.*?^\}\n", TEXT, re.S | re.M).group(0)
 FIND = re.search(r"^find_nvidia_drm_card\(\) \{.*?^\}\n\n.*?^find_nvidia_render_node\(\) \{.*?^\}\n", TEXT, re.S | re.M)
 OK_PIXEL = "gl_pixel=64,128,191,255"
 
@@ -25,7 +26,7 @@ class GlProbeTests(unittest.TestCase):
             if node:
                 rnode.touch()
             script = (f'set -euo pipefail\nEXPECTED_GPU_PATTERN=\'{pattern}\'\nEXPECTED_RENDER_NODE="{rnode}"\n'
-                      f'PROBE="{probe}"\n{FIND.group(0)}\n{FUNC}\nrun_gl_egl_gbm_probe\n')
+                      f'PROBE="{probe}"\n{FIND.group(0)}\n{VEND}\n{FUNC}\nrun_gl_egl_gbm_probe\n')
             return subprocess.run(["bash", "-c", script], capture_output=True, text=True).returncode
 
     def test_discovery_picks_the_nvidia_render_node(self):
