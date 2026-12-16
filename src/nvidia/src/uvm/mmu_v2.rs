@@ -982,27 +982,21 @@ mod tests {
             "pub(crate) fn ga10x_flush(",
             "pub(crate) fn ga10x_flush_all(",
         ] {
-            assert!(
-                body(route, f).contains("flush_and_invalidate(0, true)"),
-                "{f}"
-            );
+            assert!(body(route, f).contains("flush_for_uvm(false)"), "{f}");
         }
+        assert!(body(route, "fn pre_unmap_memory_dma(")
+            .contains("if g.flush_and_invalidate(unmap.root, true).is_err() {"));
         let mem = include_str!("../../kernel/ga10x_mem.rs");
         for (f, drain, invalidate) in [
             (
                 "pub(crate) fn flush_and_invalidate(",
                 "fb_flush()",
-                "downgrade_after(flushed, pdb, false)",
+                "tlb_invalidate(pdb)",
             ),
             (
-                "pub(crate) fn flush_for_release(",
-                "fb_flush_within(true)",
-                "downgrade_after(flushed, pdb, true)",
-            ),
-            (
-                "fn downgrade_after(",
-                "tlb_invalidate_inner(pdb, true, retry)",
-                "tlb_invalidate_downgrade_within(pdb, retry)",
+                "fn downgrade_flush(",
+                "fb_flush_within(retry)",
+                "tlb_invalidate_inner(pdb, membar, retry)",
             ),
         ] {
             let flush = body(mem, f);

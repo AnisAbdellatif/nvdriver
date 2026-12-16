@@ -31,7 +31,7 @@ void nv_rs_gpu_registry_unlock(size_t flags)
 // reads all ones, and the clock only moves by 1 ms with each read of it. The tests run on one thread.
 static bool test_regs_on;
 static struct { u32 reg, reads; } test_regs_busy[2];
-static u32 test_regs_stuck, test_regs_word, test_fb_flushes, test_l2_evicts, test_tlb_invalidates;
+static u32 test_regs_stuck, test_regs_word, test_fb_flushes, test_l2_evicts, test_tlb_invalidates, test_tlb_word;
 static u64 test_clock_ns;
 
 void nv_rs_test_regs(bool on, u32 stuck)
@@ -72,6 +72,7 @@ int nv_rs_pci_bar1_wc_read64(void *pci, u64 at, u64 *value)
 u32 nv_rs_test_fb_flushes(void) { return test_fb_flushes; }
 u32 nv_rs_test_l2_evicts(void) { return test_l2_evicts; }
 u32 nv_rs_test_tlb_invalidates(void) { return test_tlb_invalidates; }
+u32 nv_rs_test_tlb_word(void) { return test_tlb_word; }
 
 // DMA maps of a test that calls nv_rs_test_dma(): page n is at (n + 1) << 12, and the allocation counts as bounced once
 // a batch with page `bounce_from` or a later one is mapped.
@@ -578,6 +579,8 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
         test_fb_flushes += offset == 0x70000 && value == 1;
         test_l2_evicts += offset == 0xb80f00 && value == 1;
         test_tlb_invalidates += offset == 0xb830b0 && (value >> 31);
+        if (offset == 0xb830b0)
+            test_tlb_word = value;
         return 0;
     }
     if (gsp_regs_on) {

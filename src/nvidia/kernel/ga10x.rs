@@ -2057,6 +2057,7 @@ impl Ga10xGpu {
         self.mem
             .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
         self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
+        self.mem.rm_downgrade_membar = fw::rm_downgrade_membar(self.boot_id());
         if self.mem.info.pma != Default::default() {
             self.mem.access_map = self.user_register_access_map()?;
         }

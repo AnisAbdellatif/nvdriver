@@ -617,8 +617,8 @@ pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 pub enum VfTlbInvalidate {
     AllPdbs,
     VideoPdb(u64),
-    AllPdbsDowngrade,
-    VideoPdbDowngrade(u64),
+    AllPdbsMembar,
+    VideoPdbMembar(u64),
     TuringBar1(u64),
     AmpereBar1(u64),
 }
@@ -642,8 +642,8 @@ impl VfTlbInvalidate {
         let (pdb, command) = match self {
             Self::AllPdbs => (None, mmu_invalidate_reg_val(true, false)),
             Self::VideoPdb(pdb) => (Some(pdb), mmu_invalidate_reg_val(false, false)),
-            Self::AllPdbsDowngrade => (None, mmu_invalidate_reg_val(true, true)),
-            Self::VideoPdbDowngrade(pdb) => (Some(pdb), mmu_invalidate_reg_val(false, true)),
+            Self::AllPdbsMembar => (None, mmu_invalidate_reg_val(true, true)),
+            Self::VideoPdbMembar(pdb) => (Some(pdb), mmu_invalidate_reg_val(false, true)),
             Self::TuringBar1(pdb) => (Some(pdb), crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
             Self::AmpereBar1(pdb) => (Some(pdb), TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
         };
@@ -1031,15 +1031,21 @@ pub const VF_MMU_INVALIDATE_SYS_MEMBAR: u32 = 1 << 6;
 /// `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_ACK_GLOBALLY` (bits 8:7 = 1, `kgmmuSetTlbInvalidateMembarWarParameters_TU102`).
 pub const VF_MMU_INVALIDATE_ACK_GLOBALLY: u32 = 1 << 7;
 
-/// Builds the `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE` trigger word matching
-/// `kgmmuInvalidateTlb_GM107` + `kgmmuSetTlbInvalidateMembarWarParameters_TU102`:
-/// sets `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` on PTE downgrades/unmaps/teardown.
-pub const fn mmu_invalidate_reg_val(all_pdb: bool, downgrade: bool) -> u32 {
+/// Whether stock RM sets `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` in the invalidate of a PTE downgrade on `chip`.
+/// 580.178.04 `_nv040843rm` (`kgmmuInvalidateTlb_GM107`) calls HAL slot `+0x178`, which `_nv005914rm` sets to
+/// `_nv040948rm` (sets both bits) for TU102..TU117 only; GA100 and later get `_nv040944rm`, which returns 0.
+pub fn rm_downgrade_membar(chip: crate::gpu::chip_arch::BootId) -> bool {
+    chip.arch_family() == Some(crate::gpu::chip_arch::ArchFamily::Turing)
+}
+
+/// Builds the `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE` trigger word of `kgmmuInvalidateTlb_GM107`; `membar` adds
+/// `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` ([`rm_downgrade_membar`], or a UVM flush: `Ga10xGpu::flush_for_uvm`).
+pub const fn mmu_invalidate_reg_val(all_pdb: bool, membar: bool) -> u32 {
     let mut v = (1u32 << 31) | 1; // TRIGGER | ALL_VA
     if all_pdb {
         v |= 1 << 1; // ALL_PDB
     }
-    if downgrade {
+    if membar {
         v |= VF_MMU_INVALIDATE_SYS_MEMBAR | VF_MMU_INVALIDATE_ACK_GLOBALLY;
     }
     v
@@ -8841,7 +8847,7 @@ mod tests {
     }
 
     #[test]
-    fn mmu_invalidate_reg_val_sets_membar_and_ack_on_downgrade() {
+    fn mmu_invalidate_reg_val_sets_membar_and_ack_on_request() {
         assert_eq!(mmu_invalidate_reg_val(false, false), (1u32 << 31) | 1);
         assert_eq!(mmu_invalidate_reg_val(true, false), (1u32 << 31) | 3);
         assert_eq!(

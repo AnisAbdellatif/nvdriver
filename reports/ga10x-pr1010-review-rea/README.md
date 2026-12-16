@@ -45,14 +45,20 @@ only as a guide to name what the binary does.
   `gsp_route::ga10x_flush`/`ga10x_flush_all` on GSP GPUs): `uvm_node.rs` unmaps (semaphore pool, sked reflected,
   external ranges), page-tree teardown and `uvm_interface_ffi.rs` page-directory switches (old root retired).
   These are PTE downgrades in RM terms (`gvaspaceInvalidateTlb(..., PTE_DOWNGRADE)` on unmap/root change).
-- [A] stock `kgmmuInvalidateTlb_GM107` + `kgmmuSetTlbInvalidateMembarWarParameters_TU102` set `SYS_MEMBAR_TRUE`
-  (bit 6) and `ACK_GLOBALLY` (bit 7) for a downgrade (already modelled by `mmu_invalidate_reg_val`, master).
-- [A] the GV100 arm of the same nvdriver entry point (`flush_tlb_for_root_checked`) writes `0x800000c3`
-  (TRIGGER|ALL_VA|ALL_PDB|SYS_MEMBAR|ACK_GLOBALLY, `_nv040663rm` order) for every UVM flush, and Pascal sets
-  `sys_membar: true, ack_type: 1` - i.e. always the downgrade form.
-- Result: the GA10x arm issued the upgrade form. Fixed: `ga10x_flush`/`ga10x_flush_all` use
-  `flush_and_invalidate(0, true)` (`VfTlbInvalidate::AllPdbsDowngrade`). For a map-only caller this is a superset
-  (extra membar + global ack), the same as the GV100/Pascal arms.
+- [A] Stock RM, PTE downgrade: `_nv040843rm` (`kgmmuInvalidateTlb_GM107`) calls HAL slot `+0x178`
+  (`kgmmuSetTlbInvalidateMembarWarParameters`). The HAL constructor `_nv005914rm` sets the slot to `_nv040948rm`
+  (bits 6 `SYS_MEMBAR` and 7 `ACK_GLOBALLY`, returns 0) only for chip mask `0x3e0`, TU102..TU117. GA100, GA10x, AD10x
+  and later get `_nv040944rm` (`xor eax,eax; ret`). The open source agrees (`g_kern_gmmu_nvoc.c:577-585`). So the word
+  is `0x80000001` for one PDB and `0x80000003` for all, with `0xc0` added on Turing only.
+- [A] Stock UVM never writes this register. It pushes a method (`uvm_hal_ampere_host_tlb_invalidate_all`) with
+  `ACK_GLOBALLY` for any membar, and `SYSMEMBAR` enabled for a SYS membar, which `uvm_hal_downgrade_membar_type` picks
+  except for local video memory.
+- Result: RM downgrades (`flush_and_invalidate(_, true)`, `flush_for_release`) write stock RM's word per chip
+  (`rm_downgrade_membar`). An earlier version of this PR set both bits for them on every chip, which was wrong from
+  GA100 on. Master set them on no chip, which is wrong on Turing.
+- UVM flushes (`ga10x_flush`, `ga10x_flush_for_release`, `ga10x_flush_all`: `flush_for_uvm`) write `0x800000c3` on every
+  chip. This word is derived from the method above, not from a register write of stock, and has not run on hardware.
+  The callers pass no aperture, so `SYS_MEMBAR` is also set for local video memory and for map-only callers.
 
 ## F9: SYS_COH / SYS_NONCOH choice for client sysmem mappings
 

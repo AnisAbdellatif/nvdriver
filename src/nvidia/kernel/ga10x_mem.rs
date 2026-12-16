@@ -116,6 +116,8 @@ pub(crate) struct Ga10xMem {
     pub v3: bool,
     /// Per-chip sysmembar flush transport (stock 580.178.04 `kbusSendSysmembarSingle`).
     pub flush_mode: fw::SysmembarFlush,
+    /// [`fw::rm_downgrade_membar`] of the chip.
+    pub rm_downgrade_membar: bool,
     pub info: fw::StaticInfo,
     pub bar1_phys: u64,
     pub bar1_size: u64,
@@ -157,7 +159,7 @@ pub(crate) struct Ga10xMem {
     /// Which `init` of any GPU this allocator is (never 0): a table it handed out goes back only to it.
     pub generation: u32,
     /// A GPU-cached (`VOL = 0`) system-memory PTE was installed since boot: every downgrade
-    /// invalidate then also evicts L2 ([`Ga10xGpu::tlb_invalidate_downgrade`]), unless the FB flush before it failed.
+    /// invalidate then also evicts L2 ([`Ga10xGpu::downgrade_flush`]), unless the FB flush before it failed.
     l2_cached_sysmem: AtomicBool,
     /// The last L2 cache operation timed out: the next ones get [`fw::STUCK_RETRY_US`].
     l2_stuck: AtomicBool,
@@ -801,12 +803,12 @@ impl Ga10xMem {
         self.tlb_invalidate_inner(pdb, false, false)
     }
 
-    fn tlb_invalidate_inner(&self, pdb: u64, downgrade: bool, retry: bool) -> Result<(), i32> {
-        let command = match (pdb == 0, downgrade) {
+    fn tlb_invalidate_inner(&self, pdb: u64, membar: bool, retry: bool) -> Result<(), i32> {
+        let command = match (pdb == 0, membar) {
             (true, false) => fw::VfTlbInvalidate::AllPdbs,
             (false, false) => fw::VfTlbInvalidate::VideoPdb(pdb),
-            (true, true) => fw::VfTlbInvalidate::AllPdbsDowngrade,
-            (false, true) => fw::VfTlbInvalidate::VideoPdbDowngrade(pdb),
+            (true, true) => fw::VfTlbInvalidate::AllPdbsMembar,
+            (false, true) => fw::VfTlbInvalidate::VideoPdbMembar(pdb),
         };
         command.issue(
             || self.invalidate_wait(retry),
@@ -2018,44 +2020,15 @@ impl Ga10xGpu {
         Ok(())
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB) for PTE downgrades/unmaps/teardown, setting
-    /// `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` (`kgmmuSetTlbInvalidateMembarWarParameters_TU102`).
-    /// Then evicts L2 when the unmapped pages may be cached there (`dmaFreeMapping_GM107`:
-    /// `bNeedL2InvalidateAtUnmap`), so no dirty line is written back to a page already reused. An
-    /// error from either step: the GPU may still write the unmapped pages, the caller keeps them.
-    // shortcut: one flag per GPU, not per mapping; track it per mapping if unmap cost shows up.
-    #[inline(never)]
-    pub(crate) fn tlb_invalidate_downgrade(&mut self, pdb: u64) -> Result<(), i32> {
-        self.tlb_invalidate_downgrade_within(pdb, false)
-    }
-
-    fn tlb_invalidate_downgrade_within(&mut self, pdb: u64, retry: bool) -> Result<(), i32> {
-        self.mem.tlb_invalidate_inner(pdb, true, retry)?;
-        if self.mem.l2_cached_sysmem.load(Ordering::Relaxed) {
-            self.flush_l2_sysmem()?;
-        }
-        Ok(())
-    }
-
-    /// FB flush, then [`Ga10xMem::tlb_invalidate`] or its downgrade form. A failed flush does not skip
+    /// FB flush, then [`Ga10xMem::tlb_invalidate`] or the downgrade of RM. A failed flush does not skip
     /// the invalidate: callers that cannot act on the error still need the stale entries gone.
     #[inline(never)]
     pub(crate) fn flush_and_invalidate(&mut self, pdb: u64, downgrade: bool) -> Result<(), i32> {
-        let flushed = self.fb_flush();
         if downgrade {
-            return self.downgrade_after(flushed, pdb, false);
+            return self.downgrade_flush(pdb, self.mem.rm_downgrade_membar, false);
         }
+        let flushed = self.fb_flush();
         flushed.and(self.mem.tlb_invalidate(pdb))
-    }
-
-    /// The downgrade after the sysmembar `flushed`. One that failed fails the call whatever follows: the TLB
-    /// invalidate is still issued, but not the L2 evict, which starts with a second sysmembar (on GH100, GB100
-    /// and GB102 a GSP control with its own reply limit).
-    fn downgrade_after(&mut self, flushed: Result<(), i32>, pdb: u64, retry: bool) -> Result<(), i32> {
-        if flushed.is_err() {
-            return flushed.and(self.mem.tlb_invalidate_inner(pdb, true, retry));
-        }
-        self.tlb_invalidate_downgrade_within(pdb, retry)
     }
 
     /// [`Self::flush_and_invalidate`] in its downgrade form, for a caller that frees many objects in
@@ -2063,8 +2036,31 @@ impl Ga10xGpu {
     /// Not on GH100, GB100 and GB102: their FB flush is a GSP control, and each one waits the full RPC limit.
     #[inline(never)]
     pub(crate) fn flush_for_release(&mut self, pdb: u64) -> Result<(), i32> {
-        let flushed = self.fb_flush_within(true);
-        self.downgrade_after(flushed, pdb, true)
+        self.downgrade_flush(pdb, self.mem.rm_downgrade_membar, true)
+    }
+
+    /// The downgrade of every PDB for UVM, with `SYS_MEMBAR` and `ACK_GLOBALLY` on every chip. Stock UVM never writes
+    /// this register: the word is derived from the method it pushes (`uvm_hal_ampere_host_tlb_invalidate_all`), which
+    /// sets `ACK_GLOBALLY` for any membar and `SYSMEMBAR` when system memory is unmapped. The callers pass no aperture,
+    /// so both bits are always set. Not run on hardware. `retry`: as in [`Self::flush_for_release`].
+    #[inline(never)]
+    pub(crate) fn flush_for_uvm(&mut self, retry: bool) -> Result<(), i32> {
+        self.downgrade_flush(0, true, retry)
+    }
+
+    /// FB flush, TLB invalidate, then an L2 evict when the unmapped pages may be cached there
+    /// (`dmaFreeMapping_GM107`: `bNeedL2InvalidateAtUnmap`), so no dirty line is written back to a page already
+    /// reused. An error from any step: the GPU may still write the unmapped pages, the caller keeps them. After a
+    /// failed FB flush the invalidate is still issued, but not the L2 evict, which starts with a second sysmembar (on
+    /// GH100, GB100 and GB102 a GSP control with its own reply limit).
+    // shortcut: one flag per GPU, not per mapping; track it per mapping if unmap cost shows up.
+    fn downgrade_flush(&mut self, pdb: u64, membar: bool, retry: bool) -> Result<(), i32> {
+        let flushed = self.fb_flush_within(retry);
+        flushed.and(self.mem.tlb_invalidate_inner(pdb, membar, retry))?;
+        if self.mem.l2_cached_sysmem.load(Ordering::Relaxed) {
+            self.flush_l2_sysmem()?;
+        }
+        Ok(())
     }
 }
 
@@ -2080,6 +2076,7 @@ pub(crate) mod test_regs {
         fn nv_rs_test_fb_flushes() -> u32;
         fn nv_rs_test_l2_evicts() -> u32;
         fn nv_rs_test_tlb_invalidates() -> u32;
+        fn nv_rs_test_tlb_word() -> u32;
     }
 
     /// Runs `f` with every BAR0 register idle.
@@ -2126,6 +2123,11 @@ pub(crate) mod test_regs {
         unsafe { nv_rs_test_tlb_invalidates() }
     }
 
+    /// The last TLB invalidate word written.
+    pub(crate) fn invalidate_word() -> u32 {
+        unsafe { nv_rs_test_tlb_word() }
+    }
+
     impl Ga10xMem {
         /// Gives a zeroed instance a kernel-side area of `64 * map.len()` pages at `floor`; a set bit in `map` is a page in use.
         pub(crate) fn use_test_area(&mut self, map: &mut [u64], floor: u64) {
@@ -2170,6 +2172,38 @@ mod tests {
     }
 
     #[test]
+    fn only_turing_and_uvm_downgrades_carry_the_membar() {
+        with_regs(|| {
+            let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            let g = g.get();
+            // TU102, TU117, GA100, GA102, AD106, GH100
+            for (chip, rm) in [
+                (0x162, 0xc0),
+                (0x167, 0xc0),
+                (0x170, 0),
+                (0x172, 0),
+                (0x196, 0),
+                (0x180, 0),
+            ] {
+                g.mem.rm_downgrade_membar =
+                    fw::rm_downgrade_membar(nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, chip << 20));
+                for (word, flush) in [
+                    (3, (|g| g.flush_and_invalidate(0, false)) as fn(&mut Ga10xGpu) -> Result<(), i32>),
+                    (1, |g| g.flush_and_invalidate(0x1000, false)),
+                    (3 | rm, |g| g.flush_and_invalidate(0, true)),
+                    (1 | rm, |g| g.flush_and_invalidate(0x1000, true)),
+                    (1 | rm, |g| g.flush_for_release(0x1000)),
+                    (0xc3, |g| g.flush_for_uvm(false)),
+                    (0xc3, |g| g.flush_for_uvm(true)),
+                ] {
+                    assert_eq!(flush(g), Ok(()));
+                    assert_eq!(invalidate_word(), 0x8000_0000 | word, "{chip:#x}");
+                }
+            }
+        });
+    }
+
+    #[test]
     fn a_failed_sysmembar_is_not_followed_by_a_second_one() {
         with_regs(|| {
             let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
@@ -2178,6 +2212,7 @@ mod tests {
             for release in [
                 (|g| g.flush_and_invalidate(0, true)) as fn(&mut Ga10xGpu) -> Result<(), i32>,
                 |g| g.flush_for_release(0),
+                |g| g.flush_for_uvm(false),
             ] {
                 set_stuck(fw::UFLUSH_FB_FLUSH);
                 assert_eq!(release(g), Err(ETIMEDOUT));
@@ -2194,17 +2229,17 @@ mod tests {
         with_regs(|| {
             let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
             let g = g.get();
-            assert_eq!(g.tlb_invalidate_downgrade(0), Ok(()));
+            assert_eq!(g.flush_and_invalidate(0, true), Ok(()));
             assert_eq!(evicts(), 0);
             assert_eq!(g.prepare_cached_sysmem_map(), Ok(()));
             assert_eq!(evicts(), 1);
             assert_eq!(g.mem.tlb_invalidate(0), Ok(()));
             assert_eq!(evicts(), 1);
-            assert_eq!(g.tlb_invalidate_downgrade(0), Ok(()));
+            assert_eq!(g.flush_and_invalidate(0, true), Ok(()));
             assert_eq!(evicts(), 2);
             // an unmap whose evict fails is an unmap that failed
             set_stuck(fw::NV_VF_PRIV_L2_SYSMEM_INVALIDATE);
-            assert_eq!(g.tlb_invalidate_downgrade(0), Err(ETIMEDOUT));
+            assert_eq!(g.flush_and_invalidate(0, true), Err(ETIMEDOUT));
         });
     }
 
@@ -2218,7 +2253,7 @@ mod tests {
                 assert_eq!(g.prepare_cached_sysmem_map(), Err(ETIMEDOUT));
                 set_stuck(0);
                 let before = evicts();
-                assert_eq!(g.tlb_invalidate_downgrade(0), Ok(()));
+                assert_eq!(g.flush_and_invalidate(0, true), Ok(()));
                 assert_eq!(evicts() - before, u32::from(mapped));
                 // an earlier map keeps the evicts on
                 assert_eq!(g.prepare_cached_sysmem_map(), Ok(()));
@@ -2276,7 +2311,7 @@ mod tests {
                 (0, (|g| g.flush_for_release(0)) as fn(&mut Ga10xGpu) -> Result<(), i32>),
                 (1, |g| g.flush_and_invalidate(0, true)),
                 (1, |g| g.mem.tlb_invalidate(0)),
-                (1, |g| g.tlb_invalidate_downgrade(0)),
+                (1, |g| g.flush_for_uvm(false)),
             ] {
                 set_stuck(0);
                 g.mem.tlb_stuck.store(true, Ordering::Relaxed);

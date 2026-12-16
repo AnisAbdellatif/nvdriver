@@ -5210,7 +5210,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         let _ = g.flush_and_invalidate(unmap.root, true); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
         return Some(ST_NO_MEMORY);
     }
-    if g.fb_flush().is_err() || g.tlb_invalidate_downgrade(unmap.root).is_err() {
+    if g.flush_and_invalidate(unmap.root, true).is_err() {
         return Some(ST_TIMEOUT);
     }
     record_pre_unmapped_dma(gpu, unmap.root, space_id, va_aligned, effective_sz);
@@ -11621,7 +11621,7 @@ pub(crate) fn ga10x_unmap_root(
                 done += chunk;
             }
         }
-        if g.fb_flush().is_err() || g.tlb_invalidate_downgrade(root).is_err() {
+        if g.flush_and_invalidate(root, true).is_err() {
             return Some(nv_rs_core::rmapi::status::TIMEOUT);
         }
         return Some(nv_rs_core::rmapi::status::OK);
@@ -11762,15 +11762,14 @@ pub(crate) fn scrub_retire(gpu: u32) {
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the flush or invalidate timed out.
-/// The downgrade form (`SYS_MEMBAR|ACK_GLOBALLY`): the UVM callers unmap, tear down or switch roots, and the
-/// GV100 arm of the same entry point issues `0x800000c3` (`_nv040663rm`); see reports/ga10x-pr1010-review-rea (F2).
+/// For UVM only, which unmaps, tears down or switches roots: `Ga10xGpu::flush_for_uvm`.
 pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
-    ga10x_flush_by(gpu, |g| g.flush_and_invalidate(0, true))
+    ga10x_flush_by(gpu, |g| g.flush_for_uvm(false))
 }
 
 /// [`ga10x_flush`] with the limits of `Ga10xGpu::flush_for_release`, for a caller that frees no page on it.
 pub(crate) fn ga10x_flush_for_release(gpu: u32) -> Option<bool> {
-    ga10x_flush_by(gpu, |g| g.flush_for_release(0))
+    ga10x_flush_by(gpu, |g| g.flush_for_uvm(true))
 }
 
 fn ga10x_flush_by(gpu: u32, flush: impl FnOnce(&mut Ga10xGpu) -> Result<(), i32>) -> Option<bool> {
@@ -11790,7 +11789,7 @@ pub(crate) fn ga10x_flush_all() -> (bool, bool) {
     let mut completed = true;
     ga10x::each_active(|g| {
         issued = true;
-        if g.flush_and_invalidate(0, true).is_err() {
+        if g.flush_for_uvm(false).is_err() {
             completed = false;
             crate::ga10x_gsp::error(g.pci, b"FB flush, TLB invalidate or L2 evict failed\0", 0, 0, 0, 0);
         }

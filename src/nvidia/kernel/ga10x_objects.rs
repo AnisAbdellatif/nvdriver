@@ -3583,6 +3583,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unmap_whose_fb_flush_failed_still_invalidates_and_fails() {
+        use crate::ga10x_mem::test_regs::{invalidates, set_stuck};
+        use nv_rs_core::rmapi::status::{OK, TIMEOUT};
+        with_space(0x0007_0016, |_| {
+            for (stuck, st) in [(fw::UFLUSH_FB_FLUSH, TIMEOUT), (0, OK)] {
+                for restore_sparse in [false, true] {
+                    set_stuck(stuck);
+                    let got = crate::gsp_route::ga10x_unmap_root(0x0007_0016, ROOT, 0, CTX_VA, 0x1000, restore_sparse);
+                    assert_eq!((got, invalidates()), (Some(st), 1), "{stuck:#x}");
+                }
+            }
+        });
+    }
+
     /// In an externally owned space UVM maps the buffers, so RM has no root for them.
     #[test]
     fn ctx_buffers_uvm_mapped_are_freed_only_after_an_invalidate() {
