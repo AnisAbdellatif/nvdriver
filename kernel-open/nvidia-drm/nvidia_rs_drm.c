@@ -3170,26 +3170,25 @@ typedef struct drm_atomic_commit nv_rs_drm_atomic_state_t;
 typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 #endif
 
-/* drm_ioctl()'s unplug check is not a drm_dev_enter() section, so a commit could otherwise
- * attach a framebuffer after the leaked-device revoker walk.  Inside the section the swap
- * happens before drm_dev_unplug() returns.  After unplug only commits that put no new
- * framebuffer on a plane pass (teardown shutdown, rmfb and fd-close removals, possibly from a
- * kworker, which may carry an unchanged cursor fb): the walk cannot miss a revoker then. */
+/* After unplug only commits that put no new framebuffer on a plane pass (teardown shutdown,
+ * rmfb and fd-close removals, possibly from a kworker, which may carry an unchanged cursor fb):
+ * the leaked-device revoker walk cannot miss a revoker then.  No drm_dev_enter() section: a
+ * blocking commit waits for its fences here, and drm_dev_unplug() of any DRM device would wait
+ * for it, even when only that device's removal signals the fence.  The caller holds the lock of
+ * every plane in the state until the swap, and the walk takes each one after the unplug, so a
+ * commit that passed the check is seen by the walk and a later one is refused. */
 static int nv_rs_atomic_commit(struct drm_device *dev, nv_rs_drm_atomic_state_t *state,
 			       bool nonblock)
 {
 	struct drm_plane_state *old_ps, *ps;
 	struct drm_plane *plane;
-	int idx, ret, i;
+	int i;
 
-	if (drm_dev_enter(dev, &idx)) {
-		ret = drm_atomic_helper_commit(dev, state, nonblock);
-		drm_dev_exit(idx);
-		return ret;
+	if (drm_dev_is_unplugged(dev)) {
+		for_each_oldnew_plane_in_state(state, plane, old_ps, ps, i)
+			if (ps->fb && ps->fb != old_ps->fb)
+				return -ENODEV;
 	}
-	for_each_oldnew_plane_in_state(state, plane, old_ps, ps, i)
-		if (ps->fb && ps->fb != old_ps->fb)
-			return -ENODEV;
 	return drm_atomic_helper_commit(dev, state, nonblock);
 }
 
@@ -4024,9 +4023,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		u32 ci;
 
 		/* Teardown detaches each head once, so nothing may light one after unplug.  The
-		 * section covers the submission, the fb pins and the retry arming (a nonblocking
-		 * tail runs outside nv_rs_atomic_commit()'s section): drm_dev_unplug() waits for
-		 * it, and the quiesce that follows sees all three. */
+		 * section covers the submission, the fb pins and the retry arming, so
+		 * drm_dev_unplug() waits for them and the quiesce that follows sees all three. */
 		if (!drm_dev_enter(crtc->dev, &idx)) {
 			mutex_lock(&nv_crtc->pending_lock);
 			nv_crtc->pending_event = crtc_state->event;
@@ -4953,7 +4951,7 @@ static void nv_rs_gem_retire_bar1_revoker(struct drm_framebuffer *fb)
  * module; the framebuffers themselves are kept.  Also run after a successful quiesce: it
  * does not look at plane state, and a framebuffer a failed shutdown left there keeps the
  * device alive through its GEM object's drm_device reference.  Call only after drm_dev_unplug():
- * nv_rs_atomic_commit() then refuses every commit that attaches a new framebuffer. */
+ * nv_rs_atomic_commit() then refuses every new commit that attaches a framebuffer. */
 static void nv_rs_drm_retire_leaked_revokers(struct nv_rs_drm_device *nv_dev)
 {
 	struct drm_plane *plane;
@@ -4974,9 +4972,10 @@ static void nv_rs_drm_retire_leaked_revokers(struct nv_rs_drm_device *nv_dev)
 	}
 	if (!nv_dev->mode_config_inited)
 		return; /* modeset=0: the plane list was never initialised */
-	/* Unplugged, so nv_rs_atomic_commit() refuses fb-attaching commits and drm_dev_unplug()
-	 * waited out any that had entered; a later swap can only clear plane->state->fb.  The
-	 * swap holds the plane lock; a NULL acquire context makes this a wait that cannot fail. */
+	/* Unplugged, so nv_rs_atomic_commit() refuses fb-attaching commits.  One that passed its
+	 * check before the unplug holds the plane lock until after its swap, so the lock waits for
+	 * it; a later swap can only clear plane->state->fb.  A NULL acquire context makes this a
+	 * wait that cannot fail. */
 	drm_for_each_plane(plane, nv_dev->dev) {
 		(void)drm_modeset_lock(&plane->mutex, NULL);
 		if (plane->state)
