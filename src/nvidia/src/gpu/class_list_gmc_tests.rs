@@ -564,7 +564,7 @@ fn boot_probe_fails_bring_up_only_when_the_transport_stopped() {
 }
 
 #[test]
-fn bring_up_ends_failed_when_any_boot_step_stopped_the_transport() {
+fn boot_transport_check_fails_only_when_the_transport_stopped() {
     assert_eq!(boot_transport_check(true), Ok(()));
     assert_eq!(boot_transport_check(false), Err(TransportStopped));
 }

@@ -1228,8 +1228,8 @@ fn class_list_status(params: &mut [u8], r: Result<usize, usize>) -> u32 {
     st
 }
 
-/// The CPU-RM's own `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` answer on an AD10x: 615's ([`class_list_gmc`]) or
-/// 580.178.04's ([`class_list_580`]); `None` elsewhere.
+/// The CPU-RM's own `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` answer: 615's ([`class_list_gmc`]) or 580.178.04's
+/// ([`class_list_580`]); `None` where neither applies (under 580: every board `class_list_580_boot` did not admit).
 fn class_list_cpu_rm(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
     if g.gmc() {
         class_list_gmc(g, params)
@@ -1239,7 +1239,7 @@ fn class_list_cpu_rm(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
 }
 
 /// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (804 B) for every path that builds it (the control itself and its v1 form):
-/// on an AD10x the CPU-RM's own answer ([`class_list_cpu_rm`]), otherwise GSP-RM's.
+/// the CPU-RM's own answer where there is one ([`class_list_cpu_rm`]), otherwise GSP-RM's.
 fn class_list_v2(g: &mut Ga10xGpu, client: u32, object: u32, v2: &mut [u8]) -> Result<u32, i32> {
     if let Some(st) = class_list_cpu_rm(g, v2) {
         return Ok(st);
@@ -1708,7 +1708,7 @@ pub(crate) fn pre(
         return fb_get_info_v1_gsp(g, node, m.gpu, client, object, top, params, nested);
     }
     // Deprecated v1 NV0080_CTRL_CMD_GPU_GET_CLASSLIST (0x0080_0201): its classList pointer
-    // lives in `nested`; translate through GSP-RM 0x0080_0292 (GET_CLASSLIST_V2) so
+    // lives in `nested`; translate through GET_CLASSLIST_V2 (`class_list_v2`: CPU-RM's or GSP-RM's) so
     // stock nvidia-modeset.ko and userspace see real Turing–Blackwell display & 3D classes.
     if cmd == 0x0080_0201 && m.is_device() && params.len() >= 16 {
         return class_list_v1_gsp(g, client, object, top, params, nested);
@@ -1809,8 +1809,9 @@ pub(crate) fn pre(
             wr(top, 28, 0);
             return Some(0);
         }
-        // NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 on an AD10x (580 and 615): CPU-RM's own answer from its class database
-        // (stock does not forward it to GSP-RM, whose list differs: `nv_rs_core::gpu::class_list_gmc`)
+        // NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2: CPU-RM's own answer from its class database (stock does not forward it
+        // to GSP-RM, whose list differs: `nv_rs_core::gpu::class_list_gmc`). Boards without one here (under 580: all
+        // but the AD106 GeForce boards `class_list_580_boot` admits) still get GSP-RM's list, unlike stock.
         0x0080_0292 if m.is_device() => {
             if let Some(st) = class_list_cpu_rm(g, params) {
                 wr(top, 28, st);
@@ -2952,7 +2953,7 @@ fn fb_get_info_v1_gsp(
 }
 
 /// Translates v1 `NV0080_CTRL_CMD_GPU_GET_CLASSLIST` (`0x0080_0201`, 16 B + nested `u32[]`)
-/// through GSP-RM `0x0080_0292` (`GET_CLASSLIST_V2`, 804 B inline).
+/// through `0x0080_0292` (`GET_CLASSLIST_V2`, 804 B inline; [`class_list_v2`]: the CPU-RM's answer or GSP-RM's).
 #[inline(never)]
 fn class_list_v1_gsp(
     g: &mut Ga10xGpu,
