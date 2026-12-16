@@ -616,7 +616,7 @@ def check_async_alloc(g):
         if pin is not None and pin.value:
             _cleanup_cuda(cleanup_errors, c, "cuMemFreeHost", pin)
         _cleanup_cuda(cleanup_errors, c, "cuStreamDestroy_v2", st)
-        if cleanup_errors and sys.exc_info()[0] is None:
+        if cleanup_errors and sys.exc_info()[0] in (None, Skip):
             raise RuntimeError(f"cleanup failed: {'; '.join(cleanup_errors)}")
 
 

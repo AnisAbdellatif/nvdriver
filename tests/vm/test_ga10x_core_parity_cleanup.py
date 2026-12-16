@@ -355,6 +355,15 @@ def nvml_hwmon_staging_cases():
         must("cuGraphExecUpdate" in str(e) and len(g.allocated) == 2 and sorted(g.freed) == sorted(g.allocated), (e, g.freed))
     else:
         raise AssertionError("graph row passed without the update")
+    # async allocator unsupported: clean skip, but a teardown failure under it fails
+    for fail, want in (({"cuMemAllocAsync": 801}, m.Skip), ({"cuMemAllocAsync": 801, "cuStreamDestroy_v2": 1}, RuntimeError)):
+        cu = FakeCU(fail); cu.has = lambda name: True; g = FakeG(cu)
+        try:
+            m.check_async_alloc(g)
+        except Exception as e:
+            must(type(e) is want, (fail, type(e), e))
+        else:
+            raise AssertionError("async row passed")
     cu = FakeCU({"cuGraphDestroy": 1}); g = FakeG(cu); g.d2h = lambda p, n: (5).to_bytes(4, "little") * (n // 4)  # cleanup failure under the Skip must still fail
     try:
         m.check_graph(g)
