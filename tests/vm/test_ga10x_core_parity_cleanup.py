@@ -63,75 +63,6 @@ def expect(fn, g, text):
     raise AssertionError(f"expected failure containing {text!r}")
 
 
-def pm_cycle_cases():
-    """pm_cycle('devices'): a failed suspend write FAILs (not SKIP); a failed pm_test restore always raises."""
-    import io
-    from unittest import mock
-
-    def run(fail_paths):
-        files = {"/sys/power/state": "freeze mem", "/sys/power/pm_test": "[none] devices"}
-        writes = []
-
-        def fake_open(path, mode="r", *a, **k):
-            spec = fail_paths.get(path)
-            fail = spec is not None and "w" in mode and len(writes) >= spec[1]
-            if fail and spec[0] == "open":
-                raise OSError(5, "fake EIO on open")
-            if "w" in mode:
-                class W(io.StringIO):
-                    def write(s, v):
-                        if fail:  # the open succeeded; the write itself fails
-                            raise OSError(5, "fake EIO on write")
-                        writes.append((path, v))
-                        if path == "/sys/power/pm_test":  # the mode reads back as the last value written
-                            files[path] = f"[{v}]"
-                        return len(v)
-                return W()
-            return io.StringIO(files[path])
-
-        with mock.patch.object(m, "open", fake_open, create=True), \
-             mock.patch.object(m, "has_9p_root_or_repo", lambda: False), \
-             mock.patch.object(m, "post_resume_verify", lambda *a: "stub"), \
-             mock.patch.object(m.time, "sleep", lambda *a: None), \
-             mock.patch.object(m.os, "access", lambda *a: True), \
-             mock.patch.object(m.os.path, "exists", lambda p: p in files):
-            try:
-                m.pm_cycle("devices", None, None)
-            except BaseException as e:
-                return e, writes
-        return None, writes
-
-    e, w = run({"/sys/power/state": ("write", 0)})
-    must(type(e) is RuntimeError and "suspend failed" in str(e), e)
-    must(("/sys/power/pm_test", "none") in w, w)  # restored
-    e, w = run({"/sys/power/pm_test": ("write", 1)})  # second pm_test write (restore) fails after open succeeds
-    must(type(e) is RuntimeError and "failed to restore" in str(e), e)
-    with mock.patch.object(m, "pm_test_selected", lambda: "none"):  # mode cleared by someone else before the suspend
-        e, w = run({})
-    must(type(e) is RuntimeError and "no longer" in str(e), e)
-    must(("/sys/power/state", "freeze") not in w and ("/sys/power/pm_test", "none") in w, w)  # no suspend, restored
-    # rtcwake lane: the mode must still be 'none' right before rtcwake runs (stubbed, never executed)
-    calls = []
-    with mock.patch.object(m, "pm_test_selected", lambda: "devices"), \
-         mock.patch.object(m.shutil, "which", lambda n: "/bin/true"), \
-         mock.patch.object(m.subprocess, "run", lambda *a, **k: calls.append(a)), \
-         mock.patch.object(m, "pm_tmp_dir", lambda *a, **k: None), \
-         mock.patch.object(m, "has_9p_root_or_repo", lambda: False), \
-         mock.patch.object(m.os.path, "exists", lambda p: p in ("/sys/power/state", "/sys/power/pm_test", "/bin/true")), \
-         mock.patch.object(m, "open", lambda p, *a, **k: io.StringIO("freeze mem" if p.endswith("state") else "[none] devices"), create=True):
-        try:
-            m.pm_cycle("freeze", None, None)
-        except RuntimeError as e:
-            must("right before the suspend request" in str(e), e)
-        else:
-            raise AssertionError("rtcwake lane ran with a changed pm_test")
-    must(not calls, "rtcwake was started")
-    e, w = run({"/sys/power/pm_test": ("open", 0)})
-    must(isinstance(e, m.Skip), e)
-    e, w = run({"/sys/power/pm_test": ("write", 0)})  # open ok, write fails: still unavailable -> SKIP
-    must(isinstance(e, m.Skip), e)
-
-
 def binding_cases():
     import tempfile
     # CUDA ordinal 0 and NVML index 0 must be the same GPU (case/domain-width insensitive)
@@ -143,26 +74,10 @@ def binding_cases():
             pass
         else:
             raise AssertionError(f"different GPU accepted: {st} {cuda}")
-    # an inherited staging dir must be ours and not group/world-writable
-    d = tempfile.mkdtemp()
-    os.environ["GA10X_PM_TMPDIR"] = d
-    try:
-        os.chmod(d, 0o700)
-        must(m.pm_tmp_dir() == d, "private dir refused")
-        os.chmod(d, 0o777)
-        try:
-            m.pm_tmp_dir()
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("world-writable GA10X_PM_TMPDIR accepted")
-    finally:
-        del os.environ["GA10X_PM_TMPDIR"]
-        os.rmdir(d)
 
 
-def hwmon_and_staging_cases():
-    import argparse, atexit, subprocess, tempfile
+def hwmon_cases():
+    import tempfile
     # hwmon: two nvdriver nodes, the one bound to the tested BDF must be chosen; unknown BDF finds nothing
     tmp = tempfile.TemporaryDirectory()
     root = tmp.name
@@ -176,128 +91,10 @@ def hwmon_and_staging_cases():
     must(m.find_hwmon("0000:01:00.0", root) == os.path.join(root, "hwmon0"), "wrong hwmon for 01")
     must(m.find_hwmon("0000:99:00.0", root) is None, "hwmon found for an absent device")
     must(m.find_hwmon("", root) == os.path.join(root, "hwmon0"), "unbound lookup")
-    # staging tree: deletion rights come from an owner file of THIS process, never from env markers
-    reg = []
-    orig = atexit.register
-    m.atexit.register = lambda *a: reg.append(a)
-    base = tempfile.TemporaryDirectory()
-    try:
-        for k in ("GA10X_PM_TMPDIR", "GA10X_PM_TMPDIR_OWNED"):
-            os.environ.pop(k, None)
-        # normal path: created here, owner file matches, removal registered (also after "re-exec": same pid/starttime)
-        dst = os.path.join(base.name, "ours")
-        os.mkdir(dst, 0o700)
-        os.chmod(dst, 0o700)  # a setgid TMPDIR would add a mode bit
-        m.write_owner(dst)
-        os.environ["GA10X_PM_TMPDIR"] = dst
-        n = len(reg)
-        must(not m.own_staging_tree_if_top_level(argparse.Namespace(mode="ipc")) and len(reg) == n, "a --child worker registered removal")
-        must(m.own_staging_tree_if_top_level(argparse.Namespace(mode=None)) and len(reg) == n + 1, "owner did not register removal")
-        open(os.path.join(dst, "f"), "w").write("x")
-        m.remove_owned_staging_tree(dst)
-        must(not os.path.exists(dst), "owned tree not removed")
-        # stale env marker pointing at an unrelated directory with a file: survives
-        keep = os.path.join(base.name, "keep")
-        os.mkdir(keep, 0o700)
-        open(os.path.join(keep, "precious"), "w").write("x")
-        os.environ["GA10X_PM_TMPDIR"] = keep
-        os.environ["GA10X_PM_TMPDIR_OWNED"] = "1"
-        n = len(reg)
-        must(not m.own_staging_tree_after_reexec() and len(reg) == n, "env marker alone granted deletion")
-        m.remove_owned_staging_tree(keep)
-        must(os.path.exists(os.path.join(keep, "precious")), "unrelated directory was deleted")
-        # another incarnation's owner file (other pid): survives
-        other = os.path.join(base.name, "other")
-        os.mkdir(other, 0o700)
-        os.chmod(other, 0o700)  # a setgid TMPDIR would add a mode bit
-        open(os.path.join(other, m.OWNER_FILE), "w").write(f"{os.getpid() + 1} {m.proc_starttime()} {os.geteuid()}\n")
-        os.environ["GA10X_PM_TMPDIR"] = other
-        must(not m.own_staging_tree_after_reexec(), "foreign owner file accepted")
-        m.remove_owned_staging_tree(other)
-        must(os.path.isdir(other), "foreign tree deleted")
-        # same pid but other start time (pid reuse): survives
-        open(os.path.join(other, m.OWNER_FILE), "w").write(f"{os.getpid()} 1 {os.geteuid()}\n")
-        must(not m.owns_staging_tree(other), "stale start time accepted")
-        # start time differs between processes and is a plain number (not just self-consistent)
-        ch = subprocess.Popen(["sleep", "5"])
-        try:
-            t = m.proc_starttime(ch.pid)
-            must(t.isdigit() and int(t) > 0, "starttime parse")  # two processes may share a tick
-        finally:
-            ch.kill(); ch.wait()
-        # .owner must be a regular file, not a symlink to a MATCHING one (the record is valid, only the symlink is wrong)
-        m.write_owner(other)
-        must(m.owns_staging_tree(other), "matching regular owner file rejected")
-        os.rename(os.path.join(other, m.OWNER_FILE), os.path.join(other, "real"))
-        os.symlink(os.path.join(other, "real"), os.path.join(other, m.OWNER_FILE))
-        must(not m.owns_staging_tree(other), "symlinked .owner accepted")
-        os.unlink(os.path.join(other, m.OWNER_FILE))
-        os.rename(os.path.join(other, "real"), os.path.join(other, m.OWNER_FILE))
-        # not 0700 / a symlink: survives
-        open(os.path.join(other, m.OWNER_FILE), "w").write(f"{os.getpid()} {m.proc_starttime()} {os.geteuid()}\n")
-        os.chmod(other, 0o755)
-        must(not m.owns_staging_tree(other), "0755 tree accepted")
-        os.chmod(other, 0o700)
-        must(m.owns_staging_tree(other), "valid owner file rejected")
-        link = os.path.join(base.name, "link")
-        os.symlink(other, link)
-        must(not m.owns_staging_tree(link), "symlink accepted")
-        # an explicit directory without an owner file is never deleted
-        plain = os.path.join(base.name, "plain")
-        os.mkdir(plain, 0o700)
-        os.environ["GA10X_PM_TMPDIR"] = plain
-        must(not m.own_staging_tree_after_reexec(), "explicit dir registered for removal")
-        from unittest import mock
-        # a relative GA10X_PM_TMPDIR is refused before anything is copied or run
-        os.environ["GA10X_PM_TMPDIR"] = "relative/dir"
-        try:
-            m.pm_tmp_dir()
-        except RuntimeError as e:
-            must("absolute" in str(e), "relative path message")
-        else:
-            raise AssertionError("relative GA10X_PM_TMPDIR accepted")
-        del os.environ["GA10X_PM_TMPDIR"]
-        # a removal that leaves the tree behind is an error, and the exit hook turns it into exit status 1
-        os.environ.pop("GA10X_PM_TMPDIR", None)
-        stuck = os.path.join(base.name, "stuck")
-        os.mkdir(stuck, 0o700)
-        os.chmod(stuck, 0o700)  # a setgid TMPDIR would add a mode bit
-        m.write_owner(stuck)
-        exits = []
-        with mock.patch.object(m.shutil, "rmtree", lambda *a, **k: None), mock.patch.object(m.os, "_exit", exits.append):
-            try:
-                m.remove_owned_staging_tree(stuck)
-            except OSError:
-                pass
-            else:
-                raise AssertionError("failed removal not reported")
-            m.cleanup_staging_at_exit(stuck)
-        must(exits == [1], "exit hook did not fail the run")
-        m.cleanup_staging_at_exit(stuck)  # real removal succeeds quietly
-        must(not os.path.exists(stuck), "owned tree not removed")
-        # an owner-file write failure removes the just-created directory and fails
-        made = []
-        real_mkdtemp = tempfile.mkdtemp
-        def spy(*a, **k):
-            made.append(real_mkdtemp(*a, **k))
-            return made[-1]
-        with mock.patch.object(m.tempfile, "mkdtemp", spy), mock.patch.object(m, "write_owner", side_effect=OSError("disk full")):
-            try:
-                m.pm_tmp_dir(create=True)
-            except RuntimeError:
-                pass
-            else:
-                raise AssertionError("owner write failure not reported")
-        must(len(made) == 1 and not os.path.exists(made[0]), "half-made staging dir left behind")
-    finally:
-        m.atexit.register = orig
-        for k in ("GA10X_PM_TMPDIR", "GA10X_PM_TMPDIR_OWNED"):
-            os.environ.pop(k, None)
-        base.cleanup()
-        tmp.cleanup()
+    tmp.cleanup()
 
 
-def nvml_hwmon_staging_cases():
+def nvml_cases():
     import tempfile
     MiB = 1 << 20
     # NVML v2 (readings differ on whether used contains reserved: either reading is accepted); stock idle capture
@@ -314,32 +111,6 @@ def nvml_hwmon_staging_cases():
     must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 100 * MiB, 32768 * MiB), "used below reserved, sum too big accepted")
     # CUmemAllocationProp is 32 bytes (allocFlags is 8)
     must(ctypes.sizeof(m.CuMemAllocationProp) == 32 and ctypes.sizeof(m.CuMemAllocFlags) == 8, "alloc prop layout")
-    # a foreign `ready` tree is refused before any suspend/resume, 9p or not
-    with tempfile.TemporaryDirectory() as t:
-        os.chmod(t, 0o700)
-        open(os.path.join(t, "ready"), "w").write("1")
-        old_env = {k: os.environ.get(k) for k in ("GA10X_PM_TMPDIR", "GA10X_RAM_STAGED")}
-        os.environ["GA10X_PM_TMPDIR"] = t
-        os.environ.pop("GA10X_RAM_STAGED", None)
-        old_run = m.subprocess.run
-
-        def no_run(*a, **k):  # a regressed guard must fail the test, never suspend the host
-            raise AssertionError(f"subprocess.run reached: {a}")
-        m.subprocess.run = no_run
-        try:
-            for fn in (lambda: m.pm_cycle("mem", None, {}), lambda: m.post_resume_verify(None, {})):
-                try:
-                    fn()
-                except RuntimeError as e:
-                    must("earlier run" in str(e), e)
-                else:
-                    raise AssertionError("foreign staged tree used")
-            m.write_owner(t)
-            m.refuse_foreign_staged_tree()  # own tree passes
-        finally:
-            m.subprocess.run = old_run
-            for k, v in old_env.items():
-                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
     # ProcView: `mount` missing -> RuntimeError and no leaked directory
     made, o_isfile, o_run, o_mk = [], m.os.path.isfile, m.subprocess.run, m.tempfile.mkdtemp
     m.os.path.isfile = lambda p: False
@@ -359,16 +130,14 @@ def nvml_hwmon_staging_cases():
         m.os.path.isfile, m.subprocess.run, m.tempfile.mkdtemp = o_isfile, o_run, o_mk
     # a requested lane that only skipped is not a pass
     import argparse
-    ns = lambda pm, pw: argparse.Namespace(test_pm_suspend=pm, allow_power_limit_test=pw)
-    skipped = [("pm_devices", "SKIP", False), ("pm_freeze", "SKIP", False), ("nvml_power_limit_roundtrip", "SKIP", False)]
-    must(m.unrun_requested(skipped, ns(False, False)) == [], "unrequested lanes flagged")
-    must(len(m.unrun_requested(skipped, ns(True, True))) == 2, m.unrun_requested(skipped, ns(True, True)))
-    must(m.unrun_requested(skipped[:1] + [("pm_mem", "PASS", False), ("nvml_power_limit_roundtrip", "PASS", False)], ns(True, True)) == [], "ran lanes flagged")
-    must(m.unrun_requested([("pm_devices", "PASS", False), ("pm_freeze", "SKIP", False), ("pm_mem", "SKIP", False)], ns(True, False)),
-         "pm_devices alone accepted as a suspend")
+    ns = lambda pw: argparse.Namespace(allow_power_limit_test=pw)
+    skipped = [("nvml_power_limit_roundtrip", "SKIP", False)]
+    must(m.unrun_requested(skipped, ns(False)) == [], "unrequested lane flagged")
+    must(len(m.unrun_requested(skipped, ns(True))) == 1, "skipped power lane accepted")
+    must(m.unrun_requested([("nvml_power_limit_roundtrip", "PASS", False)], ns(True)) == [], "ran lane flagged")
     os.environ["GA10X_ALLOW_POWER_LIMIT_TEST"] = "1"
     try:
-        must(m.unrun_requested(skipped, ns(False, False)) == ["nvml_power_limit_roundtrip_requested_not_run"], "env opt-in not seen")
+        must(m.unrun_requested(skipped, ns(False)) == ["nvml_power_limit_roundtrip_requested_not_run"], "env opt-in not seen")
     finally:
         os.environ.pop("GA10X_ALLOW_POWER_LIMIT_TEST", None)
     # rows that did not do the check are SKIP, with the reason
@@ -378,8 +147,9 @@ def nvml_hwmon_staging_cases():
         def uint(self, name, *pre, required=True):
             return {"nvmlDeviceGetPowerUsage": 100000, "nvmlDeviceGetPowerManagementLimit": self.lim,
                     "nvmlDeviceGetEnforcedPowerLimit": self.enf}[name]
-        def call(self, name, h, mn, mx):
+        def opt(self, name, h, mn, mx):
             mn._obj.value, mx._obj.value = 100000, 300000
+            return True
     os.environ.pop("GA10X_ALLOW_POWER_LIMIT_TEST", None)
     for nvf in (FakeNv(), FakeNv(lim=200000)):
         try:
@@ -472,65 +242,125 @@ def nvml_hwmon_staging_cases():
             raise AssertionError("stock driver did not skip the nvdriver hwmon check")
     finally:
         m.nvdriver_loaded = orig
-    # staging: a library a staged binary needs (busybox: libresolv.so.2) is copied; one found nowhere is reported
-    with tempfile.TemporaryDirectory() as t:
-        dst, libs = os.path.join(t, "dst"), os.path.join(t, "libs")
-        os.mkdir(dst)
-        os.mkdir(libs)
-        for so in ("libresolv.so.2", "libc.so.6", "libdeep.so.1"):
-            open(os.path.join(libs, so), "w").write(so)
-        deps = {"busybox": ["libresolv.so.2", "libc.so.6", "ld-linux-x86-64.so.2"],
-                os.path.join(dst, "libresolv.so.2"): ["libdeep.so.1"]}
-        miss = m.stage_needed(["busybox"], dst, [libs], needed=lambda p: deps.get(p, []))
-        must(miss == [] and all(os.path.exists(os.path.join(dst, f)) for f in ("libresolv.so.2", "libc.so.6", "libdeep.so.1")),
-             (miss, os.listdir(dst)))
-        os.unlink(os.path.join(libs, "libc.so.6"))
-        os.unlink(os.path.join(dst, "libc.so.6"))
-        miss = m.stage_needed(["busybox"], dst, [libs], needed=lambda p: deps.get(p, []))
-        must(miss == ["libc.so.6"], miss)
-    # a `ready` marker left in an explicit GA10X_PM_TMPDIR by an earlier run is not trusted; the staged run itself trusts it
-    class Stop(Exception):
-        pass
-    with tempfile.TemporaryDirectory() as t:
-        os.chmod(t, 0o700)
-        open(os.path.join(t, "ready"), "w").write("1")
-        old_env = {k: os.environ.get(k) for k in ("GA10X_PM_TMPDIR", "GA10X_RAM_STAGED")}
-        old_copy = m.shutil.copy2
-        os.environ["GA10X_PM_TMPDIR"] = t
-        os.environ.pop("GA10X_RAM_STAGED", None)
 
-        def boom(*a, **k):
-            raise Stop()
-        m.shutil.copy2 = boom
-        try:
-            try:
-                m.stage_pm_tmp()
-            except RuntimeError as e:
-                must("earlier run" in str(e), e)
-            else:
-                raise AssertionError("stale ready tree reused")
-            os.environ["GA10X_RAM_STAGED"] = "1"
-            must(m.stage_pm_tmp() == t and os.path.exists(os.path.join(t, "ready")), "staged run re-staged itself")
-        finally:
-            m.shutil.copy2 = old_copy
-            for k, v in old_env.items():
-                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
-    # readelf is run with LC_ALL=C: a fake readelf that prints the English text only under that locale
+
+def vm_guard_cases():
+    import contextlib, io, subprocess, sys, tempfile
     with tempfile.TemporaryDirectory() as t:
-        fake = os.path.join(t, "readelf")
-        open(fake, "w").write('#!/bin/sh\n[ "$LC_ALL" = C ] && echo " 0x1 (NEEDED)  Shared library: [libx.so.1]"\nexit 0\n')
-        os.chmod(fake, 0o755)
-        old = os.environ.get("PATH", "")
-        os.environ["PATH"] = t + os.pathsep + old
-        os.environ["LC_ALL"] = "de_DE.UTF-8"
+        vm, host, none = (os.path.join(t, n) for n in ("vm", "host", "none"))
+        open(vm, "w").write("processor : 0\nflags\t\t: fpu vme hypervisor lahf_lm\n")
+        open(host, "w").write("processor : 0\nflags\t\t: fpu vme lahf_lm\nmodel name : hypervisor-like name\n")
+        open(none, "w").write("")
+        must(m.in_vm(vm), "guest not detected")
+        must(not m.in_vm(host), "host taken for a guest (flag text elsewhere in the file)")
+        must(not m.in_vm(none) and not m.in_vm(os.path.join(t, "absent")), "unreadable cpuinfo taken for a guest")
+        orig = m.in_vm
         try:
-            must(m.needed_sonames("/bin/sh") == ["libx.so.1"], "readelf not run with LC_ALL=C")
+            m.in_vm = lambda: False
+            try:
+                m.require_vm()
+            except SystemExit as e:
+                must("outside a VM" in str(e.code), e.code)
+            else:
+                raise AssertionError("ran outside a VM")
+            m.in_vm = lambda: True
+            m.require_vm()
         finally:
-            os.environ["PATH"] = old
-            os.environ.pop("LC_ALL", None)
-    # readelf really is the source of the list (this interpreter always needs libc)
-    must(any(n.startswith("libc.so") for n in m.needed_sonames(os.path.realpath(__import__("sys").executable))
-             + m.needed_sonames("/bin/sh")), "readelf -d parse found no libc")
+            m.in_vm = orig
+    # --help works anywhere; a real run on a non-VM host exits non-zero before any CUDA/NVML call
+    script = os.path.join(os.path.dirname(m.__file__))
+    r = subprocess.run([sys.executable, m.__file__, "--help"], capture_output=True, text=True, timeout=60, check=False)
+    must(r.returncode == 0, r)
+    if not m.in_vm():
+        r = subprocess.run([sys.executable, m.__file__], capture_output=True, text=True, timeout=60, check=False)
+        must(r.returncode != 0 and "outside a VM" in r.stderr and "CHECK" not in r.stdout, r)
+    del script
+
+
+def unsupported_rows_cases():
+    class Nv:
+        h = 0
+        def __init__(self, off=()): self.off = set(off)
+        def uint(self, name, *pre, required=True):
+            if name in self.off:
+                if required:
+                    raise AssertionError(name)
+                return None
+            return 50
+        def opt(self, name, *a):
+            if name in self.off:
+                return False
+            o = a[1]._obj if len(a) > 1 and hasattr(a[1], "_obj") else None
+            if name == "nvmlDeviceGetMemoryInfo_v2":
+                o.total, o.free = 100 << 20, 100 << 20
+            elif name == "nvmlDeviceGetBAR1MemoryInfo":
+                o.total = 100 << 20
+            return True
+        def call(self, name, *a): pass
+    # all answered: pcie/thermal rows pass; any NOT_SUPPORTED sub-query turns the row into a SKIP naming it
+    must("gen=50" in m.check_nvml_pcie(Nv(), {}), "pcie")
+    for fn, off, want in ((m.check_nvml_pcie, ("nvmlDeviceGetMaxPcieLinkWidth",), "max_width"),
+                          (m.check_nvml_thermal, ("nvmlDeviceGetTemperatureThreshold",), "shutdown_threshold"),
+                          (m.check_nvml_memory, ("nvmlDeviceGetBAR1MemoryInfo",), "bar1"),
+                          (m.check_nvml_memory, ("nvmlDeviceGetMemoryInfo_v2",), "memory_v2"),
+                          (m.check_nvml_clocks_pstate_util, ("nvmlDeviceGetPerformanceState",), "pstate")):
+        nv = Nv(off)
+        try:
+            if fn is m.check_nvml_memory:
+                nv.call = lambda name, h, p: (setattr(p._obj, "total", 100 << 20), setattr(p._obj, "free", 50 << 20)) if name == "nvmlDeviceGetMemoryInfo" else None
+            fn(nv, {})
+        except m.Skip as e:
+            must(want in str(e) and "NOT_SUPPORTED" in str(e), (fn.__name__, e))
+        except Exception as e:
+            raise AssertionError(f"{fn.__name__}: {type(e).__name__}: {e}") from None
+        else:
+            raise AssertionError(f"{fn.__name__} passed with {off} NOT_SUPPORTED")
+    # power: unsupported usage/constraints is a Skip, not a FAIL
+    for off in ("nvmlDeviceGetPowerUsage", "nvmlDeviceGetPowerManagementLimitConstraints"):
+        try:
+            m.check_nvml_power(Nv((off,)), {})
+        except m.Skip as e:
+            must("NOT_SUPPORTED" in str(e), e)
+        else:
+            raise AssertionError("power row passed without usage/constraints")
+    # power set sits inside the try/finally: a setter that raises still restores; NOT_SUPPORTED does not try to restore
+    class PNv(Nv):
+        def __init__(self, set_rc, raises=False):
+            super().__init__(); self.set_rc, self.raises, self.sets, self.cur = set_rc, raises, [], 200000
+        def uint(self, name, *pre, required=True):
+            return {"nvmlDeviceGetPowerUsage": 1, "nvmlDeviceGetPowerManagementLimit": self.cur,
+                    "nvmlDeviceGetEnforcedPowerLimit": self.cur}[name]
+        def opt(self, name, *a):
+            a[1]._obj.value, a[2]._obj.value = 100000, 300000
+            return True
+        def raw(self, name, h, v):
+            self.sets.append(v.value)
+            if self.raises and len(self.sets) == 1:
+                raise OSError("setter boom")
+            if not self.set_rc:
+                self.cur = v.value
+            return self.set_rc
+    os.environ["GA10X_ALLOW_POWER_LIMIT_TEST"] = "1"
+    om = (m.require_same_gpu, m.cuda_ordinal0_busid, m.CU)
+    m.require_same_gpu, m.cuda_ordinal0_busid, m.CU = (lambda *a: None), (lambda cu: ""), (lambda: None)
+    try:
+        nv = PNv(0, raises=True)
+        try:
+            m.check_nvml_power(nv, {})
+        except OSError:
+            must(len(nv.sets) == 2 and nv.sets[-1] == 200000, nv.sets)
+        else:
+            raise AssertionError("setter exception swallowed")
+        nv = PNv(m.NVML_NOT_SUPPORTED)
+        try:
+            m.check_nvml_power(nv, {})
+        except m.Skip:
+            must(len(nv.sets) == 1, nv.sets)
+        else:
+            raise AssertionError("NOT_SUPPORTED setter passed")
+    finally:
+        m.require_same_gpu, m.cuda_ordinal0_busid, m.CU = om
+        os.environ.pop("GA10X_ALLOW_POWER_LIMIT_TEST", None)
 
 
 def main():
@@ -581,10 +411,11 @@ def main():
     else:
         raise AssertionError("short IPC handle accepted")
 
-    pm_cycle_cases()
     binding_cases()
-    hwmon_and_staging_cases()
-    nvml_hwmon_staging_cases()
+    hwmon_cases()
+    nvml_cases()
+    vm_guard_cases()
+    unsupported_rows_cases()
     print("ga10x_core_parity cleanup: ok")
 
 

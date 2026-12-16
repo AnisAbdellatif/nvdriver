@@ -18,24 +18,18 @@ and checks, against whichever driver owns the GPU:
   hwmon_*     /sys/class/hwmon/hwmon*(name == nvdriver) channels (SKIP when module nvidia_rs is not loaded: stock)
   proc_*      /proc/driver/nvidia/version and gpus/<bdf>/power (fresh proc mount when
               the guest bind-mounts a stub over /proc/driver)
-  pm_*        (--test-pm-suspend) pm_test=devices + freeze/mem via rtcwake, then
-              GPU/CUDA/hwmon re-verification
 
 Prints GA10X_CORE_PARITY_PASS and exits 0 only if no non-optional check FAILs and every explicitly
-requested lane ran: --test-pm-suspend needs a pm_freeze or pm_mem PASS, the power-limit opt-in (flag or
-GA10X_ALLOW_POWER_LIMIT_TEST=1) a power PASS.
-SKIP means a check did not run: the capability is absent (NOT_SUPPORTED, missing symbol, no PM support) or
+requested lane ran: the power-limit opt-in (flag or GA10X_ALLOW_POWER_LIMIT_TEST=1) needs a power PASS.
+Suspend/resume lanes (pm_test, rtcwake, RAM staging) were removed from this suite and live on a separate branch.
+SKIP means a check did not run: the capability is absent (NOT_SUPPORTED, missing symbol) or
 an opt-in is off (the power-limit round trip needs GA10X_ALLOW_POWER_LIMIT_TEST=1). A SKIP is not a PASS.
 """
 import argparse
 import array
-import atexit
 import ctypes
 import glob
 import os
-import re
-import shutil
-import stat
 import struct
 import subprocess
 import sys
@@ -55,101 +49,7 @@ class Skip(Exception):
     pass
 
 
-def proc_starttime(pid="self"):
-    """Field 22 of /proc/<pid>/stat: with the pid it identifies one process incarnation."""
-    st = open(f"/proc/{pid}/stat").read()
-    return st[st.rfind(")") + 2:].split()[19]
-
-
-OWNER_FILE = ".owner"
-
-
-def write_owner(dst):
-    with open(os.path.join(dst, OWNER_FILE), "w") as f:
-        f.write(f"{os.getpid()} {proc_starttime()} {os.geteuid()}\n")
-
-
-def owns_staging_tree(path):
-    """True only for a directory THIS process incarnation created: exec keeps the pid and start time, so the
-    re-exec'd run matches the owner file the first run wrote; an inherited env var alone proves nothing."""
-    try:
-        d = os.lstat(path)
-        if not stat.S_ISDIR(d.st_mode) or d.st_uid != os.geteuid() or stat.S_IMODE(d.st_mode) != 0o700:
-            return False
-        o = os.path.join(path, OWNER_FILE)
-        if not stat.S_ISREG(os.lstat(o).st_mode):
-            return False
-        return open(o).read().split() == [str(os.getpid()), proc_starttime(), str(os.geteuid())]
-    except (OSError, IndexError, ValueError):
-        return False
-
-
-def remove_owned_staging_tree(path):
-    """Remove a tree this incarnation owns; raise if it is still there afterwards (rmtree errors are not hidden)."""
-    if owns_staging_tree(path):
-        shutil.rmtree(path)
-        if os.path.lexists(path):
-            raise OSError(f"{path} still exists after removal")
-
-
-def cleanup_staging_at_exit(path):
-    """atexit hook: a failed removal is reported and turns a normal exit into a failure."""
-    try:
-        remove_owned_staging_tree(path)
-    except OSError as e:
-        print(f"ERROR: cannot remove staging tree {path}: {e}", file=sys.stderr, flush=True)
-        sys.stdout.flush()
-        os._exit(1)
-
-
-def pm_tmp_dir(create=False):
-    env_dir = os.environ.get("GA10X_PM_TMPDIR")
-    if env_dir:
-        if not os.path.isabs(env_dir):  # commands run from /tmp: a relative path would not name the validated tree
-            raise RuntimeError(f"GA10X_PM_TMPDIR {env_dir!r} must be an absolute path")
-        # an inherited path is executed from: it must be ours and not writable by anyone else
-        try:
-            stt = os.lstat(env_dir)
-        except OSError as e:
-            raise RuntimeError(f"GA10X_PM_TMPDIR {env_dir}: {e}") from e
-        if not stat.S_ISDIR(stt.st_mode) or stt.st_uid != os.geteuid() or stt.st_mode & 0o022:
-            raise RuntimeError(f"GA10X_PM_TMPDIR {env_dir} is not a private directory owned by uid {os.geteuid()}")
-        return env_dir
-    if create:
-        dst = tempfile.mkdtemp(prefix="ga10x-pm-", dir="/tmp")
-        try:
-            os.chmod(dst, 0o700)
-            write_owner(dst)
-        except OSError as e:
-            shutil.rmtree(dst, True)  # no owner file means the exit hook could never remove it
-            raise RuntimeError(f"cannot initialise staging tree {dst}: {e}") from e
-        os.environ["GA10X_PM_TMPDIR"] = dst
-        atexit.register(cleanup_staging_at_exit, dst)  # only if this process incarnation still owns it
-        return dst
-    return None
-
-
-def own_staging_tree_after_reexec():
-    """Deletion rights come from the owner file, never from the environment (an explicit GA10X_PM_TMPDIR is never removed)."""
-    dst = os.environ.get("GA10X_PM_TMPDIR")
-    if dst and owns_staging_tree(dst):
-        atexit.register(cleanup_staging_at_exit, dst)
-        return True
-    return False
-
-
-def own_staging_tree_if_top_level(args):
-    """--child workers share the staged tree with the parent and must never remove it."""
-    return False if args.mode else own_staging_tree_after_reexec()
-
-
 def load_lib(name):
-    if os.environ.get("GA10X_RAM_STAGED") == "1":
-        dst = pm_tmp_dir()
-        if dst:
-            staged = os.path.join(dst, name)
-            if os.path.exists(staged):
-                return ctypes.CDLL(staged)
     try:
         return ctypes.CDLL(name)
     except OSError as first:
@@ -818,13 +718,6 @@ def check_vmm(g):
 
 
 def run_child(args, timeout=120):
-    if os.environ.get("GA10X_RAM_STAGED") == "1":
-        dst = pm_tmp_dir()
-        if dst:
-            ld = os.path.join(dst, "ld-linux-x86-64.so.2")
-            prefix = [ld, "--inhibit-cache", "--library-path", dst] if os.path.exists(ld) else []
-            cmd = prefix + [sys.executable, "-S", os.path.abspath(__file__), "--child"] + args
-            return subprocess.run(cmd, cwd="/tmp", capture_output=True, text=True, timeout=timeout)
     return subprocess.run([sys.executable, os.path.abspath(__file__), "--child"] + args,
                           capture_output=True, text=True, timeout=timeout)
 
@@ -862,7 +755,8 @@ def check_ipc(g):
         got = list(struct.unpack(f"<{n}I", g.d2h(d, n * 4)))
         if got != [i * 7 + 3 + IPC_PRE_INCS + 1 for i in range(n)]:
             raise RuntimeError("parent did not observe the child's write through the IPC mapping")
-        return "cuIpcGet/OpenMemHandle + Get/OpenEventHandle across child"
+        return ("cuIpcGet/OpenMemHandle + Get/OpenEventHandle across child; does NOT prove the imported-event wait "
+                "orders the child's read (only that the handles open and the writes are visible)")
     finally:
         errs = []
         if ev is not None and ev.value:
@@ -969,6 +863,13 @@ class Nvml:
         return b.value.decode() if (required or r) else None
 
 
+def skip_if_unsupported(note, missing):
+    """A row whose sub-query answered NOT_SUPPORTED did not run that part: SKIP with the reason, never PASS."""
+    if missing:
+        raise Skip(f"{note} NOT_SUPPORTED: {', '.join(missing)} (not checked)")
+    return note
+
+
 def check_nvml_identity(nv, st):
     name = nv.string("nvmlDeviceGetName")
     uuid = nv.string("nvmlDeviceGetUUID")
@@ -996,14 +897,13 @@ def check_nvml_pcie(nv, st):
     vals = {k: nv.uint(f, required=False) for k, f in (
         ("gen", "nvmlDeviceGetCurrPcieLinkGeneration"), ("width", "nvmlDeviceGetCurrPcieLinkWidth"),
         ("max_gen", "nvmlDeviceGetMaxPcieLinkGeneration"), ("max_width", "nvmlDeviceGetMaxPcieLinkWidth"))}
-    if all(v is None for v in vals.values()):
-        raise Skip("PCIe link queries not supported")
+    missing = [k for k, v in vals.items() if v is None]
     for k, v in vals.items():
         if v is not None and v == 0:
             raise RuntimeError(f"PCIe {k}=0")
     if vals["gen"] and vals["max_gen"] and vals["gen"] > vals["max_gen"]:
         raise RuntimeError(f"current gen {vals['gen']} > max gen {vals['max_gen']}")
-    return " ".join(f"{k}={v}" for k, v in vals.items())
+    return skip_if_unsupported(" ".join(f"{k}={v}" for k, v in vals.items() if v is not None), missing)
 
 
 # nvmlMemory_v2_t: the sources disagree on whether `used` contains `reserved` (stock 580 nvidia-smi capture
@@ -1028,6 +928,7 @@ def check_nvml_memory(nv, st):
     if not (m.total > 0 and m.used + m.free <= m.total + (1 << 20) and m.used <= m.total):
         raise RuntimeError(f"inconsistent memory total={m.total} used={m.used} free={m.free}")
     note = f"fb_total={m.total >> 20}MiB used={m.used >> 20}MiB free={m.free >> 20}MiB"
+    missing = []
     m2 = NvmlMem2()
     m2.version = ctypes.sizeof(NvmlMem2) | (2 << 24)
     if nv.opt("nvmlDeviceGetMemoryInfo_v2", nv.h, ctypes.byref(m2)):
@@ -1035,25 +936,32 @@ def check_nvml_memory(nv, st):
             raise RuntimeError(f"inconsistent memory v2 total={m2.total} reserved={m2.reserved} used={m2.used} free={m2.free}")
         note += f" v2(reserved={m2.reserved >> 20}MiB)"
     else:
-        note += " v2=unsupported"
+        missing.append("memory_v2")
     b = NvmlBar1()
     if nv.opt("nvmlDeviceGetBAR1MemoryInfo", nv.h, ctypes.byref(b)):
         if b.total == 0 or b.used > b.total:
             raise RuntimeError(f"inconsistent BAR1 total={b.total} used={b.used}")
         note += f" bar1_total={b.total >> 20}MiB bar1_used={b.used >> 20}MiB"
-    return note
+    else:
+        missing.append("bar1")
+    return skip_if_unsupported(note, missing)
 
 
 def check_nvml_clocks_pstate_util(nv, st):
-    parts = []
+    parts, missing = [], []
     for nm, t in (("graphics", 0), ("sm", 1), ("mem", 2), ("video", 3)):
         cur = nv.uint("nvmlDeviceGetClockInfo", ctypes.c_int(t), required=nm != "video")
         mx = nv.uint("nvmlDeviceGetMaxClockInfo", ctypes.c_int(t), required=False)
         if cur is not None and mx and cur > mx + 50:
             raise RuntimeError(f"{nm} clock {cur} MHz above max {mx} MHz")
         parts.append(f"{nm}={cur}/{mx}MHz")
+        if mx is None and cur is not None:
+            missing.append(f"max_{nm}_clock")
     ps = ctypes.c_int()
-    parts.append(f"pstate=P{ps.value}" if nv.opt("nvmlDeviceGetPerformanceState", nv.h, ctypes.byref(ps)) else "pstate=unsupported")
+    if nv.opt("nvmlDeviceGetPerformanceState", nv.h, ctypes.byref(ps)):
+        parts.append(f"pstate=P{ps.value}")
+    else:
+        missing.append("pstate")
     u = NvmlUtil()
     nv.call("nvmlDeviceGetUtilizationRates", nv.h, ctypes.byref(u))
     if u.gpu > 100 or u.memory > 100:
@@ -1061,20 +969,23 @@ def check_nvml_clocks_pstate_util(nv, st):
     parts.append(f"util gpu={u.gpu}% mem={u.memory}%")
     fan = nv.uint("nvmlDeviceGetFanSpeed", required=False)
     parts.append(f"fan={fan}%" if fan is not None else "fan=NOT_SUPPORTED(ok)")
-    return " ".join(parts)
+    return skip_if_unsupported(" ".join(parts), missing)
 
 
 def check_nvml_thermal(nv, st):
     t = nv.uint("nvmlDeviceGetTemperature", ctypes.c_int(0))
     if not 0 < t < 120:
         raise RuntimeError(f"GPU temperature {t} C implausible")
-    parts = [f"temp={t}C"]
+    parts, missing = [f"temp={t}C"], []
     for nm, k in (("shutdown", 0), ("slowdown", 1), ("gpu_max", 3)):
         v = nv.uint("nvmlDeviceGetTemperatureThreshold", ctypes.c_int(k), required=False)
-        parts.append(f"{nm}={v}C" if v is not None else f"{nm}=unsupported")
+        if v is None:
+            missing.append(f"{nm}_threshold")
+        else:
+            parts.append(f"{nm}={v}C")
         if v is not None and not 30 < v < 150:
             raise RuntimeError(f"temperature threshold {nm}={v} implausible")
-    return " ".join(parts)
+    return skip_if_unsupported(" ".join(parts), missing)
 
 
 def cuda_ordinal0_busid(cu):
@@ -1095,9 +1006,10 @@ def require_same_gpu(st, cuda_busid):
 
 
 def check_nvml_power(nv, st):
-    use = nv.uint("nvmlDeviceGetPowerUsage")
+    use = nv.uint("nvmlDeviceGetPowerUsage", required=False)
     mn, mx = ctypes.c_uint(), ctypes.c_uint()
-    nv.call("nvmlDeviceGetPowerManagementLimitConstraints", nv.h, ctypes.byref(mn), ctypes.byref(mx))
+    if use is None or not nv.opt("nvmlDeviceGetPowerManagementLimitConstraints", nv.h, ctypes.byref(mn), ctypes.byref(mx)):
+        raise Skip(f"usage={use} NOT_SUPPORTED: power usage or limit constraints (not checked)")
     lim = nv.uint("nvmlDeviceGetPowerManagementLimit", required=False)
     enf = nv.uint("nvmlDeviceGetEnforcedPowerLimit", required=False)
     orig = lim if lim is not None else enf
@@ -1113,24 +1025,26 @@ def check_nvml_power(nv, st):
         reason = "range<=1000mW" if abs(target - orig) <= 1000 else ("no_pm_limit" if lim is None else "read-only")
         raise Skip(note + f" set=skipped({reason}): no set/readback round trip")
     require_same_gpu(st, cuda_ordinal0_busid(CU()))  # never mutate a GPU other than the compute target
-    rc = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(target))
-    if rc == NVML_NOT_SUPPORTED:
-        raise Skip(note + " set=NOT_SUPPORTED: no set/readback round trip")
-    err = None
+    err, changed = None, True  # changed: the setter may have taken effect; the restore must run unless it reported NOT_SUPPORTED
     try:
+        rc = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(target))
+        if rc == NVML_NOT_SUPPORTED:
+            changed = False
+            raise Skip(note + " set=NOT_SUPPORTED: no set/readback round trip")
         if rc:
             raise NvmlError("nvmlDeviceSetPowerManagementLimit", rc, "unexpected")
         now = nv.uint("nvmlDeviceGetPowerManagementLimit")
         if abs(now - target) > 1000 or now == orig:
             raise RuntimeError(f"after set {target} mW the limit reads {now} mW (original {orig} mW)")
         note += f" set {target}mW verified"
-    except Exception as e:
+    except Exception as e:  # Skip included: the finally restores the original limit, then it is re-raised
         err = e
     finally:
-        r2 = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(orig))
-        back = nv.uint("nvmlDeviceGetPowerManagementLimit")
-        if r2 or back != orig:
-            raise RuntimeError(f"FAILED TO RESTORE power limit: want {orig} mW rc={r2} got {back} mW (original error: {err})")
+        if changed:
+            r2 = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(orig))
+            back = nv.uint("nvmlDeviceGetPowerManagementLimit")
+            if r2 or back != orig:
+                raise RuntimeError(f"FAILED TO RESTORE power limit: want {orig} mW rc={r2} got {back} mW (original error: {err})")
     if err:
         raise err
     return note + f", restored {orig}mW"
@@ -1259,300 +1173,6 @@ def check_proc(nv, st):
 
 
 # ----------------------------------------------------------------------------- PM
-def needed_sonames(path):
-    """DT_NEEDED of an ELF file, read with `readelf -d`: nothing is executed."""
-    r = subprocess.run(["readelf", "-d", path], capture_output=True, text=True, timeout=30,
-                       env={**os.environ, "LC_ALL": "C"})  # the regex below matches the English text
-    if r.returncode:
-        raise RuntimeError(f"readelf -d {path} failed rc={r.returncode}: {r.stderr.strip()[:200]}")
-    return re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", r.stdout)
-
-
-def stage_needed(binaries, dst, lib_dirs, needed=needed_sonames):
-    """Copy the shared objects the staged binaries need (transitively) that are not in dst yet.
-    Returns the sonames found nowhere, so the caller fails before /usr is masked."""
-    missing, seen, todo = [], set(), list(binaries)
-    while todo:
-        for soname in needed(todo.pop()):
-            if soname in seen or soname.startswith(("ld-linux", "linux-vdso")):
-                continue
-            seen.add(soname)
-            have = os.path.join(dst, soname)
-            if not os.path.exists(have):
-                src = next((os.path.join(d, soname) for d in lib_dirs if d and os.path.exists(os.path.join(d, soname))), None)
-                if src is None:
-                    missing.append(soname)
-                    continue
-                shutil.copy2(os.path.realpath(src), have)
-            todo.append(have)
-    return missing
-
-
-def stage_pm_tmp():
-    """Stage python3, stdlib, ctypes, and NVIDIA userspace libs into a private tmpfs dir
-    so PM cycles in 9p-mounted QEMU guests never touch frozen /usr or /repo mounts."""
-    dst = pm_tmp_dir(create=True)
-    ready = os.path.join(dst, "ready")
-    if os.path.exists(ready):
-        # reuse only a tree this run made (owner file, also after the re-exec) or the staged run itself; an explicit
-        # GA10X_PM_TMPDIR left by an earlier run holds that run's script and libraries (restaging over it is not
-        # supported: copytree fails on existing symlinks), so refuse it
-        if owns_staging_tree(dst) or os.environ.get("GA10X_RAM_STAGED") == "1":
-            return dst
-        raise RuntimeError(f"GA10X_PM_TMPDIR {dst} holds a staged tree from an earlier run: use an empty directory")
-    py_exe = os.path.realpath(sys.executable)
-    shutil.copy2(py_exe, os.path.join(dst, "python3"))
-    shutil.copy2(os.path.abspath(__file__), os.path.join(dst, "ga10x_core_parity.py"))
-    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    py_dst = os.path.join(dst, "lib", py_ver)
-    for pdir in sys.path:
-        if pdir and os.path.basename(pdir) == py_ver and os.path.isdir(pdir):
-            shutil.copytree(
-                pdir, py_dst, dirs_exist_ok=True, symlinks=True, ignore_dangling_symlinks=True,
-                ignore=shutil.ignore_patterns("__pycache__", "test", "idlelib", "tkinter"),
-            )
-            break
-    # Honor LD_LIBRARY_PATH first so host/stock userspace (e.g. 580 vs 595) wins over DEFAULT_LIB_DIRS.
-    lib_dirs = os.environ.get("LD_LIBRARY_PATH", "").split(":") + list(DEFAULT_LIB_DIRS) + ["/lib/x86_64-linux-gnu"]
-    ld_path = "/lib64/ld-linux-x86-64.so.2"
-    if os.path.exists(ld_path):
-        shutil.copy2(os.path.realpath(ld_path), os.path.join(dst, "ld-linux-x86-64.so.2"))
-    rtcwake = shutil.which("rtcwake")
-    if rtcwake and os.path.exists(rtcwake):
-        shutil.copy2(os.path.realpath(rtcwake), os.path.join(dst, "rtcwake"))
-    need_libs = [
-        "libc.so.6", "libm.so.6", "libz.so.1", "libexpat.so.1", "libpthread.so.0",
-        "libdl.so.2", "librt.so.1", "libgcc_s.so.1", "libstdc++.so.6", "libffi.so.8",
-        "libbz2.so.1.0", "liblzma.so.5", "libzstd.so.1",
-        "libcuda.so.1", "libnvidia-ml.so.1", "libnvidia-ptxjitcompiler.so.1",
-    ]
-    for soname in need_libs:
-        for d in lib_dirs:
-            if not d:
-                continue
-            cand = os.path.join(d, soname)
-            if os.path.exists(cand):
-                shutil.copy2(os.path.realpath(cand), os.path.join(dst, soname))
-                break
-    # every shared object this interpreter actually mapped (libpython, libffi, ...): the host /usr is covered later
-    try:
-        with open("/proc/self/maps") as f:
-            mapped = {l.split(None, 5)[5].strip() for l in f if len(l.split(None, 5)) == 6}
-    except OSError as e:
-        raise RuntimeError(f"cannot read /proc/self/maps to stage interpreter libraries: {e}") from e
-    for so in sorted(mapped):
-        base = os.path.basename(so)
-        if ".so" in base and so.startswith("/") and not so.startswith(py_dst) and "/lib-dynload/" not in so \
-                and not os.path.exists(os.path.join(dst, base)) and os.path.isfile(so) and "ld-linux" not in base:
-            shutil.copy2(os.path.realpath(so), os.path.join(dst, base))
-    # the interpreter, rtcwake and busybox (mount/umount in the guest) must find every library in dst
-    staged = [os.path.join(dst, "python3")] + [os.path.join(dst, "rtcwake")] * os.path.exists(os.path.join(dst, "rtcwake"))
-    bb = shutil.which("busybox")
-    if bb:
-        staged.append(os.path.realpath(bb))
-    missing = stage_needed(staged, dst, lib_dirs)
-    if missing:
-        raise RuntimeError(f"staged binaries need libraries found nowhere: {sorted(set(missing))}")
-    # start check of the staged interpreter (it does not prove completeness: the host /usr is still mounted)
-    ld = os.path.join(dst, "ld-linux-x86-64.so.2")
-    prefix = [ld, "--inhibit-cache", "--library-path", dst] if os.path.exists(ld) else []  # preflight-allow: silent-default-on-missing: no staged loader means host loader; the start check below proves the interpreter runs either way
-    chk = subprocess.run(prefix + [os.path.join(dst, "python3"), "-S", "-c", "import ctypes, subprocess, struct"],
-                         cwd="/tmp", env=ram_staged_env(dst), capture_output=True, text=True, timeout=30)
-    if chk.returncode:
-        raise RuntimeError(f"staged python cannot start from {dst}: {chk.stderr.strip()[:300]}")
-    open(os.path.join(dst, "ready"), "w").write("1")
-    return dst
-
-
-def ram_staged_env(dst):
-    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    py_dst = os.path.join(dst, "lib", py_ver)
-    env = dict(os.environ)
-    env["GA10X_RAM_STAGED"] = "1"
-    env["GA10X_PM_TMPDIR"] = dst
-    env["PYTHONHOME"] = dst
-    env["PYTHONPATH"] = f"{dst}:{py_dst}:{os.path.join(py_dst, 'lib-dynload')}"
-    env["LD_LIBRARY_PATH"] = dst
-    env["CUDA_CACHE_DISABLE"] = "1"
-    env["HOME"] = "/tmp"
-    env["LC_ALL"] = "C"
-    env.pop("TZ", None)
-    return env
-
-
-def isolate_9p_mounts(dst="/tmp/pmtmp"):
-    """Replace 9p-backed /usr and /repo inside a private mount namespace with tmpfs
-    populated from the staging tree (GA10X_PM_TMPDIR) so neither this process nor any dynamic-loader/CUDA probe
-    can touch a frozen 9p mount after s2idle suspend/resume."""
-    libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    CLONE_NEWNS = 0x00020000
-    MS_REC = 0x4000
-    MS_PRIVATE = 0x40000
-    if libc.unshare(CLONE_NEWNS) != 0:
-        return False
-    if libc.mount(b"none", b"/", None, ctypes.c_ulong(MS_REC | MS_PRIVATE), None) != 0:
-        return False
-    if libc.mount(b"tmpfs", b"/usr", b"tmpfs", ctypes.c_ulong(0), None) != 0:
-        return False
-    if libc.mount(b"tmpfs", b"/repo", b"tmpfs", ctypes.c_ulong(0), None) != 0:
-        return False
-    os.makedirs("/usr/lib64", exist_ok=True)
-    os.makedirs("/usr/lib", exist_ok=True)
-    ld_src = os.path.join(dst, "ld-linux-x86-64.so.2")
-    if os.path.exists(ld_src):
-        shutil.copy2(ld_src, "/usr/lib64/ld-linux-x86-64.so.2")
-    os.symlink(dst, "/usr/lib/x86_64-linux-gnu")
-    os.symlink("/bin", "/usr/bin")
-    os.symlink("/bin", "/usr/sbin")
-    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    os.symlink(os.path.join(dst, "lib", py_ver), f"/usr/lib/{py_ver}")
-    return True
-
-
-def reexec_ram_staged():
-    dst = stage_pm_tmp()
-    ld = os.path.join(dst, "ld-linux-x86-64.so.2")
-    py = os.path.join(dst, "python3")
-    script = os.path.join(dst, "ga10x_core_parity.py")
-    env = ram_staged_env(dst)
-    os.chdir("/tmp")
-    if not isolate_9p_mounts(dst):
-        raise RuntimeError("isolate_9p_mounts failed; refusing RAM-staged PM re-exec")
-    if os.path.exists(ld):
-        os.execve(ld, [ld, "--inhibit-cache", "--library-path", dst, py, "-u", "-S", script] + sys.argv[1:], env)
-    os.execve(py, [py, "-u", "-S", script] + sys.argv[1:], env)
-
-
-def post_resume_verify_ram(nv, st):
-    """Run fresh-process CUDA vec_add + hwmon directly from the private staged dir."""
-    dst = pm_tmp_dir()
-    if not dst:
-        raise RuntimeError("GA10X_PM_TMPDIR not set for RAM-staged post-resume check")
-    ld = os.path.join(dst, "ld-linux-x86-64.so.2")
-    py = os.path.join(dst, "python3")
-    script = os.path.join(dst, "ga10x_core_parity.py")
-    env = ram_staged_env(dst)
-    ld_prefix = [ld, "--inhibit-cache", "--library-path", dst] if os.path.exists(ld) else []
-    cmd = ld_prefix + [py, "-S", script, "--child", "vec-add"]
-    cp = subprocess.run(cmd, cwd="/tmp", env=env, capture_output=True, text=True, timeout=60)
-    if cp.returncode != 0 or "VEC_ADD_CHILD_OK" not in cp.stdout:
-        raise RuntimeError(f"CUDA after resume failed rc={cp.returncode}: {tail(cp)}")
-    hwmon_cmd = ld_prefix + [py, "-S", script, "--child", "hwmon"]
-    cp2 = subprocess.run(hwmon_cmd, cwd="/tmp", env=env, capture_output=True, text=True, timeout=30)
-    if cp2.returncode != 0 or "HWMON_CHILD_OK" not in cp2.stdout:
-        raise RuntimeError(f"hwmon after resume failed rc={cp2.returncode}: {tail(cp2)}")
-    nv.uint("nvmlDeviceGetTemperature", ctypes.c_int(0))  # NVML is already loaded from tmpfs
-    return "RAM-staged post-resume CUDA vec_add + NVML + hwmon" + ("" if nvdriver_loaded() else " (hwmon skipped: stock)") + " ok"
-
-
-def post_resume_verify(nv, st):
-    refuse_foreign_staged_tree()
-    dst = pm_tmp_dir()
-    if dst and os.path.exists(os.path.join(dst, "ready")):
-        return post_resume_verify_ram(nv, st)
-    cp = run_child(["vec-add"])
-    if cp.returncode != 0 or "VEC_ADD_CHILD_OK" not in cp.stdout:
-        raise RuntimeError(f"CUDA after resume failed rc={cp.returncode}: {tail(cp)}")
-    nv.uint("nvmlDeviceGetTemperature", ctypes.c_int(0))
-    if nvdriver_loaded():
-        check_hwmon(nv, st)
-    return "fresh-process CUDA vec_add + NVML + hwmon" + ("" if nvdriver_loaded() else " (hwmon skipped: stock)") + " ok"
-
-
-def has_9p_root_or_repo():
-    try:
-        m = open("/proc/mounts").read()
-        return " 9p " in m
-    except OSError:
-        return False
-
-
-def pm_test_selected():
-    cur = open("/sys/power/pm_test").read().split()
-    sel = [t[1:-1] for t in cur if t.startswith("[") and t.endswith("]")]
-    return sel[0] if sel else (cur[0] if cur else "none")
-
-
-def refuse_foreign_staged_tree():
-    """An explicit GA10X_PM_TMPDIR holding `ready` runs that tree's code after resume: only this run's own tree
-    (owner file) or the staged re-exec itself may be used, also on guests without a 9p mount."""
-    dst = pm_tmp_dir()
-    if (dst and os.path.exists(os.path.join(dst, "ready")) and not owns_staging_tree(dst)
-            and os.environ.get("GA10X_RAM_STAGED") != "1"):
-        raise RuntimeError(f"GA10X_PM_TMPDIR {dst} holds a staged tree from an earlier run: use an empty directory")
-
-
-def pm_cycle(name, nv, st):
-    refuse_foreign_staged_tree()
-    if has_9p_root_or_repo():
-        stage_pm_tmp()
-        os.chdir("/tmp")
-    states = open("/sys/power/state").read().split() if os.path.exists("/sys/power/state") else []
-    if name == "devices":
-        if not os.access("/sys/power/pm_test", os.W_OK) or "freeze" not in states:
-            raise Skip("/sys/power/pm_test not writable or freeze unsupported (needs CONFIG_PM_DEBUG)")
-        prev_pm_test = open("/sys/power/pm_test").read().strip()
-        selected = [tok[1:-1] for tok in prev_pm_test.split() if tok.startswith("[") and tok.endswith("]")]
-        prev_pm_test_sel = selected[0] if selected else (prev_pm_test.split()[0] if prev_pm_test else "none")
-        wrote_pm_test = False
-        orig_err = None
-        try:
-            try:
-                with open("/sys/power/pm_test", "w") as f:
-                    f.write("devices")
-            except OSError as e:
-                orig_err = Skip(f"pm_test devices unavailable: {e}")
-                raise orig_err from e
-            wrote_pm_test = True
-            try:
-                # narrow the window: someone else clearing the test mode would turn this into a real suspend
-                if pm_test_selected() != "devices":
-                    raise RuntimeError("pm_test no longer 'devices' right before the suspend request: refusing")
-                with open("/sys/power/state", "w") as f:
-                    f.write("freeze")  # resumes by itself after the test delay
-            except OSError as e:
-                # a driver suspend callback failure lands here: it must FAIL, not SKIP
-                orig_err = RuntimeError(f"pm_test devices suspend failed: {e}")
-                raise orig_err from e
-        finally:
-            if wrote_pm_test:
-                try:
-                    with open("/sys/power/pm_test", "w") as f:
-                        f.write(prev_pm_test_sel)
-                except OSError as restore_err:
-                    ctx = f" (after {orig_err})" if orig_err is not None else ""
-                    raise RuntimeError(f"failed to restore /sys/power/pm_test to {prev_pm_test_sel!r}{ctx}: {restore_err}") from restore_err
-    else:
-        if name not in states:
-            raise Skip(f"'{name}' not in /sys/power/state ({' '.join(states)})")
-        if os.path.exists("/sys/power/pm_test"):
-            pm_test_val = open("/sys/power/pm_test").read().strip()
-            if "[none]" not in pm_test_val.split() and pm_test_val != "none":
-                raise Skip(f"/sys/power/pm_test is not 'none' ({pm_test_val!r}); refusing fake {name} suspend")
-        s2idle = name == "freeze" or (name == "mem" and "[s2idle]" in open("/sys/power/mem_sleep").read()
-                                      if os.path.exists("/sys/power/mem_sleep") else name == "freeze")
-        if s2idle and has_9p_root_or_repo() and os.path.exists("/proc/acpi/wakeup"):
-            wake_lines = [l for l in open("/proc/acpi/wakeup").read().splitlines()[1:] if "*enabled" in l]
-            if not wake_lines:
-                raise Skip("no ACPI wakeup sources enabled for s2idle in QEMU")
-        dst = pm_tmp_dir()
-        staged_rtcwake = os.path.join(dst, "rtcwake") if dst else ""
-        rtcwake = staged_rtcwake if staged_rtcwake and os.path.exists(staged_rtcwake) else shutil.which("rtcwake")
-        if not rtcwake or not os.path.exists(rtcwake):
-            raise Skip("rtcwake not found; no wake source to resume from " + name)
-        ld = os.path.join(dst, "ld-linux-x86-64.so.2") if dst else ""
-        cmd = ([ld, "--inhibit-cache", "--library-path", dst, rtcwake]
-               if dst and rtcwake.startswith(dst + "/") and os.path.exists(ld)
-               else [rtcwake]) + ["-m", name, "-s", "8"]
-        if os.path.exists("/sys/power/pm_test") and pm_test_selected() != "none":
-            raise RuntimeError("pm_test changed away from 'none' right before the suspend request: refusing")
-        r = subprocess.run(cmd, cwd="/tmp", capture_output=True, text=True, timeout=90)
-        if r.returncode:
-            raise RuntimeError(f"rtcwake -m {name} failed rc={r.returncode}: {r.stderr.strip()[:200]}")
-    time.sleep(2)
-    return post_resume_verify(nv, st)
-
-
 # ----------------------------------------------------------------------------- children
 def child_main(args):
     if args.mode == "vec-add":
@@ -1646,25 +1266,36 @@ def unrun_requested(rows, args):
     for n, s, _ in rows:
         st.setdefault(n, []).append(s)
     out = []
-    # pm_devices only runs the device callbacks (pm_test=devices): a real sleep state must have passed too
-    if args.test_pm_suspend and not any("PASS" in st.get(n, []) for n in ("pm_freeze", "pm_mem")):
-        out.append("pm_requested_no_sleep_state_ran")
     if (args.allow_power_limit_test or os.environ.get("GA10X_ALLOW_POWER_LIMIT_TEST") == "1") and "PASS" not in st.get("nvml_power_limit_roundtrip", []):
         out.append("nvml_power_limit_roundtrip_requested_not_run")
     return out
 
 
+def in_vm(cpuinfo="/proc/cpuinfo"):
+    """True when the x86 `hypervisor` CPU flag is set (a guest). Unreadable or flagless means not a VM."""
+    try:
+        with open(cpuinfo) as f:
+            return any(l.startswith("flags") and "hypervisor" in l.split(":", 1)[-1].split() for l in f)
+    except OSError:
+        return False
+
+
+def require_vm():
+    """The suite runs an illegal-address fault and can set the power limit: it must never reach a host GPU by accident."""
+    if not in_vm():
+        sys.exit("ga10x_core_parity: refusing to run outside a VM (no `hypervisor` flag in /proc/cpuinfo): "
+                 "it triggers a GPU illegal-address fault and must only run in the disposable guest")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--test-pm-suspend", action="store_true",
-                    help="also run pm_test=devices and freeze/mem (rtcwake) suspend cycles with post-resume checks")
     ap.add_argument("--allow-power-limit-test", action="store_true",
                     help="allow mutating NVML power limit round-trip test")
     ap.add_argument("--child", dest="mode", choices=("vec-add", "hwmon", "rc-fault", "ipc"), help=argparse.SUPPRESS)
     ap.add_argument("--mem-handle", help=argparse.SUPPRESS)
     ap.add_argument("--evt-handle", help=argparse.SUPPRESS)
     args = ap.parse_args()
-    own_staging_tree_if_top_level(args)
+    require_vm()
     if args.allow_power_limit_test:
         os.environ["GA10X_ALLOW_POWER_LIMIT_TEST"] = "1"
     if args.mode == "ipc" and not (args.mem_handle and args.evt_handle):
@@ -1672,8 +1303,6 @@ def main():
     if args.mode:
         child_main(args)
         return 0
-    if args.test_pm_suspend and has_9p_root_or_repo() and os.environ.get("GA10X_RAM_STAGED") != "1":
-        reexec_ram_staged()
 
     r, st = Runner(), {}
     nv = None
@@ -1715,10 +1344,6 @@ def main():
     else:
         r.rows.append(("proc_driver_nvidia", "FAIL", False))
         print("CHECK proc_driver_nvidia: FAIL needs NVML identity for the PCI address", flush=True)
-
-    if args.test_pm_suspend and nv:
-        for name in ("devices", "freeze", "mem"):
-            r.run(f"pm_{name}", pm_cycle, name, nv, st)
 
     if nv:
         r.run("nvml_shutdown", nv.shutdown)
