@@ -21,6 +21,7 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::uvm::mmu_v3;
@@ -113,6 +114,8 @@ pub(crate) struct Ga10xMem {
     pub regs: Regs,
     /// Hopper and later: MMU format version 3 (`MmuFormat::Ver3`).
     pub v3: bool,
+    /// Per-chip sysmembar flush transport (stock 580.178.04 `kbusSendSysmembarSingle`).
+    pub flush_mode: fw::SysmembarFlush,
     pub info: fw::StaticInfo,
     pub bar1_phys: u64,
     pub bar1_size: u64,
@@ -151,7 +154,7 @@ pub(crate) struct Ga10xMem {
     /// Which `init` of any GPU this allocator is (never 0): a table it handed out goes back only to it.
     pub generation: u32,
     /// A GPU-cached (`VOL = 0`) system-memory PTE was installed since boot: every downgrade
-    /// invalidate then also evicts L2 ([`Self::tlb_invalidate_downgrade`]).
+    /// invalidate then also evicts L2 ([`Ga10xGpu::tlb_invalidate_downgrade`]).
     l2_cached_sysmem: AtomicBool,
     /// The last L2 cache operation failed: the next ones get [`fw::STUCK_RETRY_US`].
     l2_stuck: AtomicBool,
@@ -344,18 +347,9 @@ impl Ga10xMem {
         }
     }
 
-    /// Drains any posted BAR1 WC writes (matching `kbusFlushSingle_GV100` `BUS_FLUSH_VIDEO_MEMORY`)
-    /// or BAR0 PRAMIN writes (`BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW`) and pulses
-    /// `NV_UFLUSH_FB_FLUSH` (`BAR0 + 0x70000`) so GSP-RM, Display FE, and GPU engines observe
-    /// updated instance memory, zeroed VRAM, and page tables before consumption or `tlb_invalidate()`.
-    /// Returns `Err(ETIMEDOUT)` if the flush busy bits remain set after polling.
-    pub fn fb_flush(&self) -> Result<(), i32> {
-        self.fb_flush_within(false)
-    }
-
-    /// [`Self::fb_flush`]; `retry`: after a timeout wait only `STUCK_RETRY_US` until one completes.
-    /// For callers that keep the memory, or refuse the map, on an error.
-    fn fb_flush_within(&self, retry: bool) -> Result<(), i32> {
+    /// Drains posted BAR1 WC writes (`kbusFlushSingle_GV100`, `BUS_FLUSH_VIDEO_MEMORY`) or BAR0 PRAMIN
+    /// writes (`BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW`) with a read back.
+    pub fn drain_bar1_wc(&self) {
         let mut bar1_drained = false;
         if self.pt_wc {
             let mut dummy = 0u64;
@@ -364,39 +358,69 @@ impl Ga10xMem {
         if !bar1_drained {
             let _ = self.regs.rd(PRAMIN);
         }
-        self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
+    }
+
+    /// [`Self::drain_bar1_wc`], then the sysmembar flush of this chip through BAR0: the XAL ticket pair
+    /// `0x10f800`/`0x10f804` ([`fw::SysmembarFlush::XalUflush`]) or `NV_UFLUSH_FB_FLUSH` `0x70000`
+    /// ([`fw::SysmembarFlush::LegacyUflush`]). Chips that need the GSP control `0x2080_0a70`
+    /// ([`fw::SysmembarFlush::GspControl`], GH100/GB100/GB102) must call `Ga10xGpu::fb_flush`; here
+    /// they fail closed with `EOPNOTSUPP`. `retry`: after a timeout wait only `STUCK_RETRY_US` until
+    /// one completes, for callers that keep the memory, or refuse the map, on an error.
+    pub(crate) fn fb_flush_within(&self, retry: bool) -> Result<(), i32> {
+        self.drain_bar1_wc();
         let stuck = retry && self.fb_stuck.load(Ordering::Relaxed);
-        let done = fw::fb_flush_wait(
-            self.v3,
-            fw::retry_limit_us(stuck, fw::FB_FLUSH_TIMEOUT_US),
-            || self.regs.rd(fw::UFLUSH_FB_FLUSH),
-            crate::ga10x_gsp::now_ns,
-            || crate::ga10x_gsp::busy_us(1),
-        );
+        let limit_us = fw::retry_limit_us(stuck, fw::FB_FLUSH_TIMEOUT_US);
+        let done = match self.flush_mode {
+            fw::SysmembarFlush::XalUflush => {
+                let start = self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH);
+                fw::xal_fb_flush_wait(
+                    start,
+                    limit_us,
+                    || self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH_COMPLETED),
+                    crate::ga10x_gsp::now_ns,
+                    || crate::ga10x_gsp::busy_us(1),
+                )
+            }
+            fw::SysmembarFlush::LegacyUflush => {
+                self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
+                fw::fb_flush_wait(
+                    limit_us,
+                    || self.regs.rd(fw::UFLUSH_FB_FLUSH),
+                    crate::ga10x_gsp::now_ns,
+                    || crate::ga10x_gsp::busy_us(1),
+                )
+            }
+            fw::SysmembarFlush::GspControl => return Err(-95), // -EOPNOTSUPP
+        };
         self.fb_stuck.store(!done, Ordering::Relaxed);
-        if done {
-            Ok(())
-        } else {
-            Err(ETIMEDOUT)
+        if done { Ok(()) } else { Err(ETIMEDOUT) }
+    }
+
+    /// Makes CPU writes to video memory visible to the GPU. The read back is all stock does for them
+    /// (`kbusFlushSingle_GV100`, used up to GB20x too); where the sysmembar is a BAR0 access it
+    /// follows, where it is a GSP control it does not.
+    fn flush_vram_writes(&self) -> Result<(), i32> {
+        if self.flush_mode == fw::SysmembarFlush::GspControl {
+            self.drain_bar1_wc();
+            return Ok(());
         }
+        self.fb_flush_within(false)
     }
 
     /// Writes back dirty GPU L2 lines and invalidates clean L2 sysmem lines on Turing/Ampere/Ada
     /// (`kmemsysCacheOp_GM200` + `kmemsysWriteL2SysmemInvalidateReg_TU102`).
     /// On MMU v3 (GH100/GB10x/GB20x) the `NV_UFLUSH_L2_*` registers are not used: this follows
     /// `_nv041574rm` (the v3 `kmemsysCacheOp`, evict sysmem) via `fw::flush_l2_sysmem_gh100`, waiting
-    /// the `0x10f810` clean ticket then the `0xb80f10` sysmem-invalidate ticket after `fb_flush()`
+    /// the `0x10f810` clean ticket then the `0xb80f10` sysmem-invalidate ticket
     /// (evidence: `reports/ga10x-v3-l2-flush-rea/`, static objdump only, no hardware oracle).
-    /// Not derived from 580 (issue #1680): stock's v3 pre-flush is kbus vfunc +0x398, the GSP control
-    /// `0x20800a70` on GH100, GB100 and GB102 and the ticket pair `0x10f800`/`0x10f804` on the other chips.
-    /// `fb_flush()` (BAR0 `0x70000`) is not shown to equal either, so stale L2 data may survive this call there.
+    /// `pre_flush` is the result of the sysmembar stock sends first; an error ends the operation.
     #[inline(never)]
-    pub fn flush_l2_sysmem(&self) -> Result<(), i32> {
+    fn evict_l2_sysmem(&self, pre_flush: Result<(), i32>) -> Result<(), i32> {
         // The FB flush has its own limit: a slow one must not use up the L2 limit, and a failed one
         // says nothing about L2. `end` is 0 until it completed.
         let end = Cell::new(0);
         let fb_flush = || {
-            self.fb_flush_within(true)?;
+            pre_flush?;
             let limit_us = fw::retry_limit_us(
                 self.l2_stuck.load(Ordering::Relaxed),
                 fw::L2_CACHE_OP_TIMEOUT_US,
@@ -432,16 +456,6 @@ impl Ga10xMem {
             self.l2_stuck.store(done == Err(ETIMEDOUT), Ordering::Relaxed);
         }
         done
-    }
-
-    /// Before GPU-cached (`VOL = 0`) system-memory PTEs are installed: evicts L2 (580.178.04
-    /// `kmemsysNeedInvalidateGpuCacheOnMap_GV100`, Turing; a superset on later chips) and makes
-    /// later downgrade invalidates evict it again, as `kmemsysNeedInvalidateGpuCacheOnUnmap_T194`
-    /// asks for from GA100 on. On an error the caller must not install the PTEs.
-    pub fn prepare_cached_sysmem_map(&self) -> Result<(), i32> {
-        self.flush_l2_sysmem()?;
-        self.l2_cached_sysmem.store(true, Ordering::Relaxed);
-        Ok(())
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
@@ -708,7 +722,7 @@ impl Ga10xMem {
             self.int_used += (n as u64) << 12;
             self.int_peak = self.int_peak.max(self.int_used);
             let pa = self.int_floor + ((i as u64) << 12);
-            if self.fill(pa, 0, (n as u64) << 12).is_err() || self.fb_flush().is_err() {
+            if self.fill(pa, 0, (n as u64) << 12).is_err() || self.flush_vram_writes().is_err() {
                 self.free(pa, size);
                 return None;
             }
@@ -778,46 +792,6 @@ impl Ga10xMem {
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
         self.tlb_invalidate_inner(pdb, false, false)
-    }
-
-    /// TLB invalidate of `pdb` (0 = every PDB) for PTE downgrades/unmaps/teardown, setting
-    /// `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` (`kgmmuSetTlbInvalidateMembarWarParameters_TU102`).
-    /// Then evicts L2 when the unmapped pages may be cached there (`dmaFreeMapping_GM107`:
-    /// `bNeedL2InvalidateAtUnmap`), so no dirty line is written back to a page already reused. An
-    /// error from either step: the GPU may still write the unmapped pages, the caller keeps them.
-    // shortcut: one flag per GPU, not per mapping; track it per mapping if unmap cost shows up.
-    #[inline(never)]
-    pub fn tlb_invalidate_downgrade(&self, pdb: u64) -> Result<(), i32> {
-        self.tlb_invalidate_downgrade_within(pdb, false)
-    }
-
-    fn tlb_invalidate_downgrade_within(&self, pdb: u64, retry: bool) -> Result<(), i32> {
-        self.tlb_invalidate_inner(pdb, true, retry)?;
-        if self.l2_cached_sysmem.load(Ordering::Relaxed) {
-            self.flush_l2_sysmem()?;
-        }
-        Ok(())
-    }
-
-    /// FB flush, then [`Self::tlb_invalidate`] or its downgrade form. A failed flush does not skip
-    /// the invalidate: callers that cannot act on the error still need the stale entries gone.
-    #[inline(never)]
-    pub fn flush_and_invalidate(&self, pdb: u64, downgrade: bool) -> Result<(), i32> {
-        let flushed = self.fb_flush();
-        let invalidated = if downgrade {
-            self.tlb_invalidate_downgrade(pdb)
-        } else {
-            self.tlb_invalidate(pdb)
-        };
-        flushed.and(invalidated)
-    }
-
-    /// [`Self::flush_and_invalidate`] in its downgrade form, for a caller that frees many objects in
-    /// a row and keeps the memory of each one it failed for: a stuck GPU costs the full limits once.
-    #[inline(never)]
-    pub fn flush_for_release(&self, pdb: u64) -> Result<(), i32> {
-        let flushed = self.fb_flush_within(true);
-        flushed.and(self.tlb_invalidate_downgrade_within(pdb, true))
     }
 
     fn tlb_invalidate_inner(&self, pdb: u64, downgrade: bool, retry: bool) -> Result<(), i32> {
@@ -970,14 +944,14 @@ impl Ga10xMem {
         }
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
         // Drain the BAR1 WC page-table writes before the root swap makes them walkable.
-        let r = self.fb_flush().map_err(|e| (e, Ok(()))).and_then(|()| {
+        let r = self.flush_vram_writes().map_err(|e| (e, Ok(()))).and_then(|()| {
             kind.replace_bar1_root(self, root, old, entry, self.info.fb_length, || {
                 self.bar1_check(vram)
             })
         });
         if let Err((e, rollback)) = r {
             // without the invalidate the GPU may still walk these tables: then they stay allocated
-            if self.fb_flush().is_ok() && rollback.is_ok() {
+            if self.flush_vram_writes().is_ok() && rollback.is_ok() {
                 self.free(pd0, (n_pd0 as u64) << 12);
                 self.free(pd1, uppers << 12);
                 if let Some(pt) = small {
@@ -1036,7 +1010,7 @@ impl Ga10xMem {
             EINVAL,
             |at, len| unsafe { nv_rs_pci_bar1_zero(self.regs.0, at, len) } == 0,
             |at, len| self.fill(at, 0, len),
-            || self.fb_flush(),
+            || self.flush_vram_writes(),
         )
     }
 
@@ -1109,12 +1083,6 @@ impl Ga10xMem {
         let (dirs, _) = self.dirs(va);
         for i in 0..n - 1 {
             self.wr64(pd[i] + dirs[i], self.pde(pd[i + 1]));
-        }
-        if let Err(e) = self.fb_flush() {
-            for &p in pd[..n].iter() {
-                self.free(p, 0x1000);
-            }
-            return Err(e);
         }
         fw::zero(&mut params[..0xb8]);
         let w = |p: &mut [u8], o: usize, v: u64| fw::wr64(p, o, v).map_err(|_| EINVAL);
@@ -2020,6 +1988,66 @@ impl fw::Bar1RootIo for Ga10xMem {
     }
 }
 
+/// The operations that need a sysmembar flush: a GSP control on GH100, GB100 and GB102 ([`Ga10xGpu::fb_flush`]).
+impl Ga10xGpu {
+    /// Evicts system-memory lines from GPU L2 (`kmemsysCacheOp`), after the sysmembar flush.
+    #[inline(never)]
+    pub(crate) fn flush_l2_sysmem(&mut self) -> Result<(), i32> {
+        let pre_flush = self.fb_flush_within(true);
+        self.mem.evict_l2_sysmem(pre_flush)
+    }
+
+    /// Before GPU-cached (`VOL = 0`) system-memory PTEs are installed: evicts L2 (580.178.04
+    /// `kmemsysNeedInvalidateGpuCacheOnMap_GV100`, Turing; a superset on later chips) and makes
+    /// later downgrade invalidates evict it again, as `kmemsysNeedInvalidateGpuCacheOnUnmap_T194`
+    /// asks for from GA100 on. On an error the caller must not install the PTEs.
+    pub(crate) fn prepare_cached_sysmem_map(&mut self) -> Result<(), i32> {
+        self.flush_l2_sysmem()?;
+        self.mem.l2_cached_sysmem.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// TLB invalidate of `pdb` (0 = every PDB) for PTE downgrades/unmaps/teardown, setting
+    /// `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` (`kgmmuSetTlbInvalidateMembarWarParameters_TU102`).
+    /// Then evicts L2 when the unmapped pages may be cached there (`dmaFreeMapping_GM107`:
+    /// `bNeedL2InvalidateAtUnmap`), so no dirty line is written back to a page already reused. An
+    /// error from either step: the GPU may still write the unmapped pages, the caller keeps them.
+    // shortcut: one flag per GPU, not per mapping; track it per mapping if unmap cost shows up.
+    #[inline(never)]
+    pub(crate) fn tlb_invalidate_downgrade(&mut self, pdb: u64) -> Result<(), i32> {
+        self.tlb_invalidate_downgrade_within(pdb, false)
+    }
+
+    fn tlb_invalidate_downgrade_within(&mut self, pdb: u64, retry: bool) -> Result<(), i32> {
+        self.mem.tlb_invalidate_inner(pdb, true, retry)?;
+        if self.mem.l2_cached_sysmem.load(Ordering::Relaxed) {
+            self.flush_l2_sysmem()?;
+        }
+        Ok(())
+    }
+
+    /// FB flush, then [`Ga10xMem::tlb_invalidate`] or its downgrade form. A failed flush does not skip
+    /// the invalidate: callers that cannot act on the error still need the stale entries gone.
+    #[inline(never)]
+    pub(crate) fn flush_and_invalidate(&mut self, pdb: u64, downgrade: bool) -> Result<(), i32> {
+        let flushed = self.fb_flush();
+        let invalidated = if downgrade {
+            self.tlb_invalidate_downgrade(pdb)
+        } else {
+            self.mem.tlb_invalidate(pdb)
+        };
+        flushed.and(invalidated)
+    }
+
+    /// [`Self::flush_and_invalidate`] in its downgrade form, for a caller that frees many objects in
+    /// a row and keeps the memory of each one it failed for: a stuck GPU costs the full limits once.
+    #[inline(never)]
+    pub(crate) fn flush_for_release(&mut self, pdb: u64) -> Result<(), i32> {
+        let flushed = self.fb_flush_within(true);
+        flushed.and(self.tlb_invalidate_downgrade_within(pdb, true))
+    }
+}
+
 /// The register fixture of `tests/kernel-unit/ffi.c`.
 #[cfg(test)]
 pub(crate) mod test_regs {
@@ -2102,14 +2130,14 @@ mod tests {
     #[test]
     fn a_failed_fb_flush_does_not_skip_the_invalidate() {
         with_regs(|| {
-            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
-            let mem = mem.get();
+            let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            let g = g.get();
             for downgrade in [false, true] {
                 set_stuck(fw::UFLUSH_FB_FLUSH);
-                assert!(mem.flush_and_invalidate(0, downgrade).is_err());
+                assert!(g.flush_and_invalidate(0, downgrade).is_err());
                 assert_eq!(invalidates(), 1);
                 set_stuck(0);
-                assert_eq!(mem.flush_and_invalidate(0, downgrade), Ok(()));
+                assert_eq!(g.flush_and_invalidate(0, downgrade), Ok(()));
                 assert_eq!(invalidates(), 1);
             }
         });
@@ -2118,36 +2146,36 @@ mod tests {
     #[test]
     fn downgrade_evicts_l2_only_after_a_gpu_cached_sysmem_map() {
         with_regs(|| {
-            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
-            let mem = mem.get();
-            assert_eq!(mem.tlb_invalidate_downgrade(0), Ok(()));
+            let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            let g = g.get();
+            assert_eq!(g.tlb_invalidate_downgrade(0), Ok(()));
             assert_eq!(evicts(), 0);
-            assert_eq!(mem.prepare_cached_sysmem_map(), Ok(()));
+            assert_eq!(g.prepare_cached_sysmem_map(), Ok(()));
             assert_eq!(evicts(), 1);
-            assert_eq!(mem.tlb_invalidate(0), Ok(()));
+            assert_eq!(g.mem.tlb_invalidate(0), Ok(()));
             assert_eq!(evicts(), 1);
-            assert_eq!(mem.tlb_invalidate_downgrade(0), Ok(()));
+            assert_eq!(g.tlb_invalidate_downgrade(0), Ok(()));
             assert_eq!(evicts(), 2);
             // an unmap whose evict fails is an unmap that failed
             set_stuck(fw::NV_VF_PRIV_L2_SYSMEM_INVALIDATE);
-            assert_eq!(mem.tlb_invalidate_downgrade(0), Err(ETIMEDOUT));
+            assert_eq!(g.tlb_invalidate_downgrade(0), Err(ETIMEDOUT));
         });
     }
 
     #[test]
     fn a_failed_cached_sysmem_prepare_does_not_count_as_a_map() {
         with_regs(|| {
-            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
-            let mem = mem.get();
+            let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            let g = g.get();
             for mapped in [false, true] {
                 set_stuck(fw::NV_VF_PRIV_L2_SYSMEM_INVALIDATE);
-                assert_eq!(mem.prepare_cached_sysmem_map(), Err(ETIMEDOUT));
+                assert_eq!(g.prepare_cached_sysmem_map(), Err(ETIMEDOUT));
                 set_stuck(0);
                 let before = evicts();
-                assert_eq!(mem.tlb_invalidate_downgrade(0), Ok(()));
+                assert_eq!(g.tlb_invalidate_downgrade(0), Ok(()));
                 assert_eq!(evicts() - before, u32::from(mapped));
                 // an earlier map keeps the evicts on
-                assert_eq!(mem.prepare_cached_sysmem_map(), Ok(()));
+                assert_eq!(g.prepare_cached_sysmem_map(), Ok(()));
             }
         });
     }
@@ -2155,36 +2183,36 @@ mod tests {
     #[test]
     fn stuck_l2_costs_the_full_limit_once() {
         with_regs(|| {
-            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
-            let mem = mem.get();
-            let fail = || assert_eq!(mem.flush_l2_sysmem(), Err(ETIMEDOUT));
+            let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            let g = g.get();
+            let fail = |g: &mut Ga10xGpu| assert_eq!(g.flush_l2_sysmem(), Err(ETIMEDOUT));
             set_stuck(fw::NV_UFLUSH_L2_FLUSH_DIRTY);
-            assert!(elapsed_us(fail) >= fw::L2_CACHE_OP_TIMEOUT_US);
-            assert!(elapsed_us(fail) < fw::L2_CACHE_OP_TIMEOUT_US / 10);
+            assert!(elapsed_us(|| fail(g)) >= fw::L2_CACHE_OP_TIMEOUT_US);
+            assert!(elapsed_us(|| fail(g)) < fw::L2_CACHE_OP_TIMEOUT_US / 10);
             set_stuck(0);
-            assert_eq!(mem.flush_l2_sysmem(), Ok(()));
+            assert_eq!(g.flush_l2_sysmem(), Ok(()));
             set_stuck(fw::NV_UFLUSH_L2_FLUSH_DIRTY);
-            assert!(elapsed_us(fail) >= fw::L2_CACHE_OP_TIMEOUT_US);
+            assert!(elapsed_us(|| fail(g)) >= fw::L2_CACHE_OP_TIMEOUT_US);
         });
     }
 
     #[test]
     fn a_release_on_a_stuck_gpu_costs_the_full_limit_once_until_one_completes() {
         with_regs(|| {
-            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
-            let mem = mem.get();
+            let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            let g = g.get();
             for (reg, full_us) in [
                 (fw::UFLUSH_FB_FLUSH, fw::FB_FLUSH_TIMEOUT_US),
                 (fw::VF_MMU_INVALIDATE, 200_000),
             ] {
-                let run = || assert!(mem.flush_for_release(0).is_err());
+                let run = |g: &mut Ga10xGpu| assert!(g.flush_for_release(0).is_err());
                 for _ in 0..2 {
                     set_stuck(reg);
-                    assert!(elapsed_us(run) > full_us, "{reg:#x}");
-                    let retries = elapsed_us(|| (0..5).for_each(|_| run()));
+                    assert!(elapsed_us(|| run(g)) > full_us, "{reg:#x}");
+                    let retries = elapsed_us(|| (0..5).for_each(|_| run(g)));
                     assert!(retries < full_us, "{reg:#x} {retries}");
                     set_stuck(0);
-                    assert_eq!(mem.flush_for_release(0), Ok(()));
+                    assert_eq!(g.flush_for_release(0), Ok(()));
                 }
             }
         });
@@ -2194,63 +2222,87 @@ mod tests {
     #[test]
     fn a_late_invalidate_is_skipped_only_by_a_release() {
         with_regs(|| {
-            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
-            let mem = mem.get();
+            let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            let g = g.get();
             // the previous invalidate is still busy for longer than the short limit: 1 ms or more per read
             let reads = 3 * (fw::STUCK_RETRY_US / 1000) as u32;
             for (issued, invalidate) in [
-                (0, &(|| mem.flush_for_release(0)) as &dyn Fn() -> Result<(), i32>),
-                (1, &|| mem.flush_and_invalidate(0, true)),
-                (1, &|| mem.tlb_invalidate(0)),
-                (1, &|| mem.tlb_invalidate_downgrade(0)),
+                (0, (|g| g.flush_for_release(0)) as fn(&mut Ga10xGpu) -> Result<(), i32>),
+                (1, |g| g.flush_and_invalidate(0, true)),
+                (1, |g| g.mem.tlb_invalidate(0)),
+                (1, |g| g.tlb_invalidate_downgrade(0)),
             ] {
                 set_stuck(0);
-                mem.tlb_stuck.store(true, Ordering::Relaxed);
+                g.mem.tlb_stuck.store(true, Ordering::Relaxed);
                 set_busy(fw::VF_MMU_INVALIDATE, reads);
-                assert_eq!(invalidate().is_ok(), issued == 1);
+                assert_eq!(invalidate(g).is_ok(), issued == 1);
                 assert_eq!(invalidates(), issued);
             }
         });
     }
 
-    /// A PRI fault word on an FB flush or L2 register fails the wait, except `0x70000` on MMU v3, which stock does not
-    /// use there (issue #1680).
+    /// The sysmembar of the chips with MMU v3 in these tests, and the register its wait polls.
+    fn use_chip(g: &mut Ga10xGpu, v3: bool) -> u32 {
+        g.mem.v3 = v3;
+        if v3 {
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            fw::XAL_UFLUSH_FB_FLUSH_COMPLETED
+        } else {
+            fw::UFLUSH_FB_FLUSH
+        }
+    }
+
     #[test]
-    fn a_fault_word_fails_a_flush_except_the_fb_flush_on_mmu_v3() {
+    fn a_fault_word_fails_a_flush() {
         with_regs(|| {
-            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
-            let mem = mem.get();
+            let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            let g = g.get();
             for v3 in [false, true] {
-                mem.v3 = v3;
-                set_fault(fw::UFLUSH_FB_FLUSH);
-                assert_eq!(mem.fb_flush().is_ok(), v3);
-                assert_eq!(mem.flush_l2_sysmem().is_ok(), v3);
+                set_fault(use_chip(g, v3));
+                assert_eq!(g.fb_flush(), Err(ETIMEDOUT));
+                assert_eq!(g.flush_l2_sysmem(), Err(ETIMEDOUT));
                 set_fault(if v3 { fw::GH100_L2_CLEAN_TICKET.1 } else { fw::NV_UFLUSH_L2_FLUSH_DIRTY });
-                assert_eq!(mem.flush_l2_sysmem(), Err(ETIMEDOUT));
+                assert_eq!(g.flush_l2_sysmem(), Err(ETIMEDOUT));
             }
+        });
+    }
+
+    /// GH100, GB100 and GB102: the sysmembar is a GSP control, which cannot be sent from here. CPU writes to video
+    /// memory only need the read back, everything else fails without it.
+    #[test]
+    fn without_its_gsp_control_only_video_memory_writes_flush() {
+        with_regs(|| {
+            let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            let g = g.get();
+            g.mem.v3 = true;
+            g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+            assert_eq!(g.mem.flush_vram_writes(), Ok(()));
+            assert!(g.mem.fb_flush_within(false).is_err());
+            assert!(g.mem.evict_l2_sysmem(Err(EIO)).is_err());
+            assert_eq!(g.mem.evict_l2_sysmem(Ok(())), Ok(()));
         });
     }
 
     #[test]
     fn the_fb_flush_neither_uses_the_l2_limit_nor_marks_l2_stuck() {
         with_regs(|| {
-            let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
-            let mem = mem.get();
+            let mut g = unsafe { crate::ga10x_gsp::Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            let g = g.get();
             for v3 in [false, true] {
-                mem.v3 = v3;
+                let fb = use_chip(g, v3);
                 // a failed FB flush leaves the next L2 operation its full limit
-                set_stuck(fw::UFLUSH_FB_FLUSH);
-                assert_eq!(mem.flush_l2_sysmem(), Err(ETIMEDOUT));
-                assert!(!mem.l2_stuck.load(Ordering::Relaxed));
+                set_fault(fb);
+                assert_eq!(g.flush_l2_sysmem(), Err(ETIMEDOUT));
+                assert!(!g.mem.l2_stuck.load(Ordering::Relaxed));
                 // after an L2 timeout, an FB flush longer than the short limit still leaves L2 all of it
-                mem.l2_stuck.store(true, Ordering::Relaxed);
-                set_stuck(0);
-                assert_eq!(mem.fb_flush(), Ok(())); // back to its own full limit
-                set_busy(fw::UFLUSH_FB_FLUSH, 1030); // past the 1000 fast reads each one takes 1 ms or more
+                g.mem.l2_stuck.store(true, Ordering::Relaxed);
+                set_fault(0);
+                assert_eq!(g.fb_flush(), Ok(())); // back to its own full limit
+                set_busy(fb, 1030); // past the 1000 fast reads each one takes 1 ms or more
                 set_busy(if v3 { fw::GH100_L2_CLEAN_TICKET.1 } else { fw::NV_UFLUSH_L2_FLUSH_DIRTY }, 1);
-                let took = elapsed_us(|| assert_eq!(mem.flush_l2_sysmem(), Ok(())));
+                let took = elapsed_us(|| assert_eq!(g.flush_l2_sysmem(), Ok(())));
                 assert!(took > fw::STUCK_RETRY_US, "{took}");
-                assert!(!mem.l2_stuck.load(Ordering::Relaxed));
+                assert!(!g.mem.l2_stuck.load(Ordering::Relaxed));
             }
         });
     }

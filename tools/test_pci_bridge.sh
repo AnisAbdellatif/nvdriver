@@ -13,6 +13,7 @@ if grep -nE 'pci_resource_(start|len|flags|end)\([^,()]+, *[13]\)|pci_iomap(_wc|
 fi
 cc -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o "$TASK_OUT/c-fixture"
 "$TASK_OUT/c-fixture"
+python3 tools/test_bar_resources.py
 python3 tests/offline/test_rmapi_workqueues.py
 python3 tests/offline/test_rmapi_attach_registers.py
 python3 tests/offline/test_rmapi_removed_gpu_dma_sync.py

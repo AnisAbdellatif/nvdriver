@@ -116,7 +116,7 @@ Tags: [A] objdump of `nv-kernel.o_binary` 580.178.04, [S] open source of the sam
 - nvdriver before: evicted at map only, in two of the five places that install such PTEs, and the UVM bridge returned
   `bNeedL2InvalidateAtUnmap = 0`. On GA10x the needed half (unmap) was missing.
 - nvdriver now: every place that installs a `VOL = 0` system-memory PTE on a GSP GPU goes through
-  `Ga10xMem::prepare_cached_sysmem_map`; every downgrade invalidate then evicts L2 after the TLB invalidate, and its
+  `Ga10xGpu::prepare_cached_sysmem_map`; every downgrade invalidate then evicts L2 after the TLB invalidate, and its
   failure is a failed unmap (pages kept). The bridge returns the stock flag.
 - Differences from stock: the map-side evict also runs on GA100 and later; the unmap-side evict
   is decided per GPU (any such PTE since boot), not per mapping, and also runs on Turing; after an L2 operation
@@ -125,7 +125,7 @@ Tags: [A] objdump of `nv-kernel.o_binary` 580.178.04, [S] open source of the sam
 - Round 3 added the fourth UVM site: the FECS event buffer, which `mmu_v2::channel_resource_pte` maps `VOL = 0`. Which
   `VOL` stock UVM picks for that buffer was not derived. The `VOL = 0` itself is master's (`channel_resource_pte` is not
   changed by this PR); the evict is what that PTE needs.
-- Round 3, not stock-derived: a failed FB flush no longer skips the TLB invalidate (`Ga10xMem::flush_and_invalidate`).
+- Round 3, not stock-derived: a failed FB flush no longer skips the TLB invalidate (`Ga10xGpu::flush_and_invalidate`).
 - Not covered here: the native (pre-GSP) GV100 RM path does not evict at map, although stock's mask includes GV100.
 - Not run on hardware. Exercised by the kernel-unit register fixture (`ga10x_mem::tests`, `ga10x_objects::tests`).
 
@@ -154,8 +154,7 @@ Every call in `uvm_node.rs` that reaches changed code and can affect a managed r
 - RM frees the buffers. On a GSP GPU it invalidates every space first (`retire_ctx_maps`), also when UVM and not RM mapped them, and
   keeps the buffers when that fails. On master neither side invalidated.
 - The sparse allocation and the media context now report a failed invalidate instead of dropping it. A failed sparse
-  allocation takes its entries back and the object is dropped on both routes (`NV_ESC_RM_ALLOC` and
-  `NV_ESC_RM_VID_HEAP_CONTROL`); before, the second one kept the object and its VA range after an error. The media
+  allocation takes its entries back and drops the object only when that was flushed and invalidated (#1707). The media
   context is reasoned only: no test runs it with a stuck register.
 - A stuck FB flush costs 100 ms and a stuck invalidate 200 ms of busy-waiting under the node lock. Callers that free no
   page when it fails use `flush_for_release`: the release of a channel, a channel group, a space or a kernel channel, the
@@ -165,12 +164,14 @@ Every call in `uvm_node.rs` that reaches changed code and can affect a managed r
   some free their pages whatever the result. The unmap of a UVM external mapping keeps them too: after a failure
   its memory stays pinned and nothing tries the unmap again. The L2 evict is the exception for all of them: after one
   timed out the next waits 10 ms, so an external unmap whose evict then takes longer leaves its memory pinned for good. A
-  full 4 s for each of up to 16384 unmaps on a dead GPU would be worse.
+  full 4 s for each of up to 16384 unmaps would be worse, on a GPU whose L2 alone is stuck while the FB flush and the
+  invalidate still complete. A GPU that answers nothing fails in the invalidate and never reaches the evict.
 - A register that reads as a bus-loss or PRI-fault word does not count as idle in the FB flush and L2 waits: the wait runs
   to its limit and fails, and the memory is kept. Stock only tests the busy bits, so this is stricter than stock.
-  Exception: the FB flush (`0x70000`) on MMU v3 tests only the busy bits, as on master. Stock does not use that register
-  there (issue #1680, `reports/ga10x-v3-l2-flush-rea/`), so it may answer with a fault word, and refusing it could keep
-  such a GPU from starting. On those chips a completed wait therefore does not show that the flush happened.
+  That includes the ticket pair `0x10f800`/`0x10f804` of #1707, whose wait took a fault word for a passed ticket.
+- On GH100, GB100 and GB102 the FB flush is a GSP control (#1707). Its limit is that of every RPC (10 s), the 10 ms retry
+  does not apply to it, and a release or an L2 evict on a GPU whose GSP no longer answers waits for it each time. The
+  flushes before a TLB invalidate did so before this PR; the one before an L2 evict is new.
 - The RM unmap of one mapping (`ga10x_unmap_root` and the pre-unmap of `NV_ESC_RM_UNMAP_MEMORY_DMA`) still pays the full
   limits for each call, as on master. New there is the L2 evict once GPU-cached system memory was mapped.
 - The total for a GPU that never answers is still long. Calculated upper bounds at 20 ms each, not measured: 256 channel

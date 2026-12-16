@@ -251,7 +251,7 @@ fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
     g.mem
         .try_wr32(g.scrub.userd_pa + USERD_GPPUT_OFF, next_put)?;
     let _ = g.mem.try_rd32(g.scrub.userd_pa + USERD_GPPUT_OFF)?;
-    g.mem.fb_flush()?;
+    g.fb_flush()?;
     g.mem.regs.try_wr(VF_DOORBELL, g.scrub.work_token)?;
     g.scrub.gp_put = next_put;
     g.scrub.last_submit = seq;
@@ -405,7 +405,7 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
             true,
         )?;
     }
-    g.mem.fb_flush()?;
+    g.fb_flush()?;
     g.mem.tlb_invalidate(root)?;
 
     // 3. Kernel-privileged CE channel under SCRUB_DEVICE with implicit physical TSG.

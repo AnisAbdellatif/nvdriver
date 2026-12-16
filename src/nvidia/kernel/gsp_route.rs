@@ -3190,6 +3190,13 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
                             && is_gsp_channel_class(p.class)
                     })
             }
+            pi::PidQuery::MpsCompute => {
+                m.class == 0x2080
+                    && node.classes.entries().any(|e| {
+                        e.client == m.client
+                            && e.kind == nv_rs_core::rmapi::gpu::Kind::MpsCompute
+                    })
+            }
             pi::PidQuery::Nothing => false,
         };
         if holds {
@@ -3509,7 +3516,18 @@ pub(crate) fn post(
                 return;
             }
             let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
-            if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
+            if class == 0x50a0 {
+                if let Some((st, safe_to_drop)) =
+                    post_alloc_virtual_sparse(node, client, parent, object)
+                {
+                    if st != 0 {
+                        if safe_to_drop {
+                            node.drop_failed_alloc(os, owner, client, object);
+                        }
+                        wr(top, st_off, st);
+                    }
+                }
+            } else if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
                 if st != 0 {
                     node.drop_failed_alloc(os, owner, client, object);
                     wr(top, st_off, st);
@@ -3598,9 +3616,13 @@ pub(crate) fn post(
             }
             if rd(top, 8) == 2 && rd(top, 0x14) == 0 {
                 let (client, parent, h_mem) = (rd(top, 0), rd(top, 4), rd(top, 0x2c));
-                if let Some(st) = post_alloc_virtual_sparse(node, client, parent, h_mem) {
+                if let Some((st, safe_to_drop)) =
+                    post_alloc_virtual_sparse(node, client, parent, h_mem)
+                {
                     if st != 0 {
-                        node.drop_failed_alloc(os, owner, client, h_mem);
+                        if safe_to_drop {
+                            node.drop_failed_alloc(os, owner, client, h_mem);
+                        }
                         wr(top, 0x14, st);
                     }
                 }
@@ -4053,7 +4075,7 @@ fn map_dma_ga10x(
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
             let kind = gpu_pte_kind(g, kind);
-            if !volatile && g.mem.prepare_cached_sysmem_map().is_err() {
+            if !volatile && g.prepare_cached_sysmem_map().is_err() {
                 // `virt_mem_allocator_gm107.c:2410` + `kmemsysNeedInvalidateGpuCacheOnMap_GV100`
                 // (NVIDIA Bug 3342220): evict stale GPU L2 sysmem lines before installing VOL=0 PTEs.
                 return Err((ST_TIMEOUT, 0, true));
@@ -4118,7 +4140,7 @@ fn map_dma_ga10x(
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
             let kind = gpu_pte_kind(g, kind);
-            if !volatile && g.mem.prepare_cached_sysmem_map().is_err() {
+            if !volatile && g.prepare_cached_sysmem_map().is_err() {
                 // `virt_mem_allocator_gm107.c:2410` + `kmemsysNeedInvalidateGpuCacheOnMap_GV100`
                 // (NVIDIA Bug 3342220): evict stale GPU L2 sysmem lines before installing VOL=0 PTEs.
                 return Err((ST_TIMEOUT, 0, true));
@@ -4555,11 +4577,11 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         effective_sz,
     )?;
     if unmap_dma_ga10x_no_flush(g, &unmap).is_err() {
-        let _ = g.mem.fb_flush();
-        let _ = g.mem.tlb_invalidate_downgrade(unmap.root); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
+        let _ = g.fb_flush();
+        let _ = g.tlb_invalidate_downgrade(unmap.root); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
         return Some(ST_NO_MEMORY);
     }
-    if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate_downgrade(unmap.root).is_err() {
+    if g.fb_flush().is_err() || g.tlb_invalidate_downgrade(unmap.root).is_err() {
         return Some(ST_TIMEOUT);
     }
     record_pre_unmapped_dma(gpu, unmap.root, space_id, va_aligned, effective_sz);
@@ -4660,13 +4682,13 @@ fn post_alloc_mem_mapper(
 }
 
 #[inline(never)]
-fn sync_dma_vas(g: &Ga10xGpu, root: u64) -> Result<(), u32> {
-    g.mem.flush_and_invalidate(root, false).map_err(|_| ST_TIMEOUT)
+fn sync_dma_vas(g: &mut Ga10xGpu, root: u64) -> Result<(), u32> {
+    g.flush_and_invalidate(root, false).map_err(|_| ST_TIMEOUT)
 }
 
 #[inline(never)]
-fn sync_dma_vas_downgrade(g: &Ga10xGpu, root: u64) -> Result<(), u32> {
-    g.mem.flush_and_invalidate(root, true).map_err(|_| ST_TIMEOUT)
+fn sync_dma_vas_downgrade(g: &mut Ga10xGpu, root: u64) -> Result<(), u32> {
+    g.flush_and_invalidate(root, true).map_err(|_| ST_TIMEOUT)
 }
 
 /// Resolves the `NV_SEMAPHORE_SURFACE` backing record and slot count for a `MemMapper`.
@@ -5289,7 +5311,7 @@ fn post_alloc_virtual_sparse(
     client: u32,
     raw_parent: u32,
     handle: u32,
-) -> Option<u32> {
+) -> Option<(u32, bool)> {
     let mem = node.classes.memory.find(client, handle)?;
     let (explicit_space, range) = match mem.backing {
         nv_rs_core::rmapi::memory::Backing::Virtual {
@@ -5313,8 +5335,8 @@ fn post_alloc_virtual_sparse(
             let dev_space_id = node.classes.device_default_space_id(client, device);
             match objs::ensure_device_vas_kernel_side(g, client, device, dev_space_id) {
                 Ok((0, _)) => (device, Some(device)),
-                Ok((st, _)) => return Some(st),
-                Err(e) => return Some(status(Err(e))),
+                Ok((st, _)) => return Some((st, true)),
+                Err(e) => return Some((status(Err(e)), true)),
             }
         } else {
             (explicit_space, None)
@@ -5332,17 +5354,20 @@ fn post_alloc_virtual_sparse(
         );
     }
     let len = range.last.saturating_sub(range.base).saturating_add(1);
-    let st = match g.mem.sparsify_range(root, range.base, len) {
-        Err(_) => ST_NO_MEMORY,
-        Ok(()) if g.mem.flush_and_invalidate(root, false).is_err() => ST_TIMEOUT,
-        Ok(()) => 0,
+    let fail_st = if g.mem.sparsify_range(root, range.base, len).is_err() {
+        Some(ST_NO_MEMORY)
+    } else if g.flush_and_invalidate(root, false).is_err() {
+        Some(ST_INVALID_STATE)
+    } else {
+        None
     };
-    if st != 0 {
-        // the caller drops the object and its range: the next owner must fault on unmapped pages
-        // (preflight-allow: best-effort, a stale sparse entry maps no memory)
-        let _ = g.mem.unsparsify_range(root, range.base, len);
-        let _ = g.mem.flush_and_invalidate(root, true); // preflight-allow: as above
-        return Some(st);
+    if let Some(st) = fail_st {
+        // Only allow the caller to drop the VA reservation when every partial sparse
+        // entry has been cleared, flushed, and TLB-invalidated; otherwise keep the VA
+        // range reserved so it cannot be reused while stale sparse PTEs remain live.
+        let safe_to_drop = g.mem.unsparsify_range(root, range.base, len).is_ok()
+            && g.flush_and_invalidate(root, true).is_ok();
+        return Some((st, safe_to_drop));
     }
     trace(
         b"sparse virtual alloc -> GA10x PT (handle, va_hi, pages, space)\0",
@@ -5351,7 +5376,7 @@ fn post_alloc_virtual_sparse(
         (len >> 12) as u32,
         space,
     );
-    Some(0)
+    Some((0, true))
 }
 
 /// Clears sparse PDE/PTE entries back to `0` (`INVALID`) before freeing a `FLAG_SPARSE`
@@ -5417,8 +5442,8 @@ fn pre_free_virtual_sparse(
     };
     let len = range.last.saturating_sub(range.base).saturating_add(1);
     let res = g.mem.unsparsify_range(root, range.base, len);
-    let flush_ok = g.mem.fb_flush().is_ok();
-    let tlb_ok = g.mem.tlb_invalidate_downgrade(root).is_ok();
+    let flush_ok = g.fb_flush().is_ok();
+    let tlb_ok = g.tlb_invalidate_downgrade(root).is_ok();
     if res.is_err() {
         Some(ST_NO_MEMORY)
     } else {
@@ -5867,7 +5892,7 @@ fn post_alloc(
         }
         // NV50_MEMORY_VIRTUAL (`0x50a0`): host-side in Node; sparsify GA10x page tables
         // immediately when `NVOS32_ALLOC_FLAGS_SPARSE` (`0x0400_0000`) is set.
-        0x50a0 => post_alloc_virtual_sparse(node, client, parent, object),
+        0x50a0 => post_alloc_virtual_sparse(node, client, parent, object).map(|(st, _)| st),
         // NV_MEMORY_MAPPER (`0x00fe`): 100% host-side in 580.196.07 (`memmapperConstruct_IMPL`).
         0x00fe => post_alloc_mem_mapper(node, client, parent, object, params, owner),
         // NV01_CONTEXT_DMA (`0x0002`): 100% host-side in 580.196.07 (`ctxdmaConstruct_IMPL`);
@@ -7284,7 +7309,10 @@ fn disp_instmem_bind_raw(
         (client & 0x3fff) | ((u32::from(inst_32b_idx) << 14) & 0x01ff_c000) | (chn_num << 25);
     let ht_pa = g.disp_instmem_pa + u64::from(slot) * 8;
     g.mem.wr32_words(ht_pa, &[h_ctxdma, word1]);
-    let _ = g.mem.fb_flush();
+    if g.fb_flush().is_err() {
+        g.mem.wr32_words(ht_pa, &[0, 0]);
+        return ST_INVALID_STATE;
+    }
     let iu = usize::from(inst_32b_idx);
     g.disp_inst_used[iu >> 6] |= 1u64 << (iu & 63);
     let hs = slot as usize;
@@ -7359,7 +7387,7 @@ fn disp_instmem_unbind(
         }
     }
     if cleared {
-        let _ = g.mem.fb_flush();
+        let _ = g.fb_flush();
     }
     0
 }
@@ -7380,7 +7408,7 @@ fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
         }
     }
     if cleared {
-        let _ = g.mem.fb_flush();
+        let _ = g.fb_flush();
     }
 }
 
@@ -7400,7 +7428,7 @@ fn disp_instmem_unbind_client(g: &mut Ga10xGpu, client: u32) {
         }
     }
     if cleared {
-        let _ = g.mem.fb_flush();
+        let _ = g.fb_flush();
     }
 }
 
@@ -7450,7 +7478,7 @@ fn disp_instmem_update(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32, params: &[u
             (end >> 40) as u32,
         ],
     );
-    let _ = g.mem.fb_flush();
+    let _ = g.fb_flush();
     0
 }
 
@@ -10457,8 +10485,8 @@ pub(crate) fn ga10x_unmap_root(
             // `pre_free_virtual_sparse` was bypassed): clear any sparse PD1/PD0 directory entries
             // as well as 2 MiB / 64 KiB / 4 KiB leaf PTEs covering `[va, va + size)`.
             if g.mem.unsparsify_range(root, va, size).is_err() {
-                let _ = g.mem.fb_flush();
-                let _ = g.mem.tlb_invalidate_downgrade(root); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
+                let _ = g.fb_flush();
+                let _ = g.tlb_invalidate_downgrade(root); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
                 return Some(nv_rs_core::rmapi::status::NO_MEMORY);
             }
         } else {
@@ -10469,14 +10497,14 @@ pub(crate) fn ga10x_unmap_root(
                 let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
                 let cur_va = va + (done << 12);
                 if g.mem.unmap4k_range_opt(root, cur_va, chunk, true).is_err() {
-                    let _ = g.mem.fb_flush();
-                    let _ = g.mem.tlb_invalidate_downgrade(root); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
+                    let _ = g.fb_flush();
+                    let _ = g.tlb_invalidate_downgrade(root); // preflight-allow: best-effort drain after failed unmap; error already returned, nothing freed
                     return Some(nv_rs_core::rmapi::status::NO_MEMORY);
                 }
                 done += chunk;
             }
         }
-        if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate_downgrade(root).is_err() {
+        if g.fb_flush().is_err() || g.tlb_invalidate_downgrade(root).is_err() {
             return Some(nv_rs_core::rmapi::status::TIMEOUT);
         }
         return Some(nv_rs_core::rmapi::status::OK);
@@ -10620,17 +10648,17 @@ pub(crate) fn scrub_retire(gpu: u32) {
 /// The downgrade form (`SYS_MEMBAR|ACK_GLOBALLY`): the UVM callers unmap, tear down or switch roots, and the
 /// GV100 arm of the same entry point issues `0x800000c3` (`_nv040663rm`); see reports/ga10x-pr1010-review-rea (F2).
 pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
-    ga10x_flush_by(gpu, |mem| mem.flush_and_invalidate(0, true))
+    ga10x_flush_by(gpu, |g| g.flush_and_invalidate(0, true))
 }
 
-/// [`ga10x_flush`] with the limits of `Ga10xMem::flush_for_release`, for a caller that frees no page on it.
+/// [`ga10x_flush`] with the limits of `Ga10xGpu::flush_for_release`, for a caller that frees no page on it.
 pub(crate) fn ga10x_flush_for_release(gpu: u32) -> Option<bool> {
-    ga10x_flush_by(gpu, |mem| mem.flush_for_release(0))
+    ga10x_flush_by(gpu, |g| g.flush_for_release(0))
 }
 
-fn ga10x_flush_by(gpu: u32, flush: impl FnOnce(&crate::ga10x_mem::Ga10xMem) -> Result<(), i32>) -> Option<bool> {
+fn ga10x_flush_by(gpu: u32, flush: impl FnOnce(&mut Ga10xGpu) -> Result<(), i32>) -> Option<bool> {
     let g = ga10x::get(gpu)?;
-    let ok = flush(&g.mem).is_ok();
+    let ok = flush(g).is_ok();
     if !ok {
         crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
     }
@@ -10645,7 +10673,7 @@ pub(crate) fn ga10x_flush_all() -> (bool, bool) {
     let mut completed = true;
     ga10x::each_active(|g| {
         issued = true;
-        if g.mem.flush_and_invalidate(0, true).is_err() {
+        if g.flush_and_invalidate(0, true).is_err() {
             completed = false;
             crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
         }
@@ -12769,7 +12797,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_sparse_vid_heap_alloc_leaves_no_object() {
+    fn a_failed_sparse_vid_heap_alloc_keeps_the_object_only_while_entries_may_be_live() {
         use crate::ga10x_mem::test_regs::{invalidates, set_stuck, with_regs};
         use nv_rs_core::gpu::ga10x_gsp as fw;
         use nv_rs_core::rmapi::{
@@ -12783,11 +12811,11 @@ mod tests {
         const SPACE: u32 = 0x90f1_0022;
         const ROOT: u64 = 0x1000_0000;
         // `issued`: one invalidate for the allocation, one after its entries were taken back
-        for (used, stuck, want, issued) in [
-            (0xff, 0, 0, 1),
-            (0xff, fw::VF_MMU_INVALIDATE, ST_TIMEOUT, 0),
-            (0xff, fw::UFLUSH_FB_FLUSH, ST_NO_MEMORY, 1), // a page table is not handed out unflushed
-            (!0, 0, ST_NO_MEMORY, 1),
+        for (used, stuck, want, issued, kept) in [
+            (0xff, 0, 0, 1, true),
+            (0xff, fw::VF_MMU_INVALIDATE, ST_INVALID_STATE, 0, true),
+            (0xff, fw::UFLUSH_FB_FLUSH, ST_NO_MEMORY, 1, true), // a page table is not handed out unflushed
+            (!0, 0, ST_NO_MEMORY, 1, false),
         ] {
             let mut node = Node::new();
             let caller = Caller { owner: 1, pid: 0, admin: false, gpu_access: 0, pinned: false };
@@ -12837,7 +12865,6 @@ mod tests {
                 })
             });
             assert_eq!(rd(&top, 0x14), want, "{stuck:#x}");
-            let kept = want == 0;
             assert_eq!(node.classes.memory.find(CLIENT, handle).is_some(), kept, "{stuck:#x}");
             assert_eq!(node.server.resource_instance_id(CLIENT, handle).is_some(), kept, "{stuck:#x}");
             assert_eq!(flushes, issued, "{stuck:#x}");

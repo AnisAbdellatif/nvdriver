@@ -657,6 +657,10 @@ pub(crate) fn vas_kernel_side_staged(
         .mem
         .vas_server_pdes(&mut p.get()[..0xb8])
         .map_err(|e| (e, false, 0))?;
+    if let Err(e) = g.fb_flush() {
+        free_space(g, root);
+        return Err((e, false, 0));
+    }
     let st = match g.rm_page_directory_control(client, object, 0x90f1_0106, &mut p.get()[..0xb8]) {
         Ok(st) => st,
         Err((e, false)) => {
@@ -798,7 +802,7 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
     }
     let global = g.objs.unretired_vas_oom || root == 0;
     let inv_root = if global { 0 } else { root };
-    if g.mem.flush_for_release(inv_root).is_err() {
+    if g.flush_for_release(inv_root).is_err() {
         return Some(false);
     }
     let n = g.objs.unretired_vas.len();
@@ -1082,7 +1086,7 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) -> bool {
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
         // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
         // stale PTEs in a reused root page.
-        if g.mem.flush_for_release(root).is_ok() {
+        if g.flush_for_release(root).is_ok() {
             retire_vas(g, root, space_id);
         } else {
             record_unretired_vas(g, root, space_id);
@@ -1127,7 +1131,7 @@ fn retire_ctx_maps(g: &mut Ga10xGpu, root: u64, maps: &[(u64, u64)]) -> bool {
             off += 0x1000;
         }
     }
-    g.mem.flush_for_release(0).is_ok()
+    g.flush_for_release(0).is_ok()
 }
 
 /// Frees the video memory `bufs` `(pa, size)` (0 entries: none) once `retired`; otherwise leaks it
@@ -1920,7 +1924,7 @@ fn golden_run(
             off += 0x1000;
         }
     }
-    g.mem.fb_flush()?;
+    g.fb_flush()?;
     g.mem.tlb_invalidate(0)?;
     // the channel (as NVIDIA's: GPFIFO none, 0x20 entries, flags PAGE_FIXED + ChID, PRIVILEGED; engine GR0)
     {
@@ -2233,7 +2237,7 @@ pub(crate) fn gr_object_alloc(
                 fw::wr8(p, o + 0x1f, u8::from(!mapped)).map_err(e)?; // bNonmapped
                 n += 1;
             }
-            if let Err(err) = g.mem.flush_and_invalidate(root, false) {
+            if let Err(err) = g.flush_and_invalidate(root, false) {
                 let retired = unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
                 free_ctx_bufs(g, retired, &pa, &ctx);
                 return Err(err);
@@ -2395,7 +2399,7 @@ pub(crate) fn media_object_alloc(
                 }
                 off += 0x1000;
             }
-            if let Err(err) = g.mem.flush_and_invalidate(vas_root, false) {
+            if let Err(err) = g.flush_and_invalidate(vas_root, false) {
                 let retired = retire_ctx_maps(g, vas_root, &[(va, sz)]);
                 free_or_leak(g, retired, &[(pa, sz)]);
                 return Err(err);
