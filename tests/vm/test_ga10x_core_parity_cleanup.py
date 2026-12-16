@@ -297,7 +297,7 @@ def hwmon_and_staging_cases():
 def nvml_hwmon_staging_cases():
     import tempfile
     MiB = 1 << 20
-    # NVML v2 (readings differ on whether used contains reserved: only the common bound is checked); stock idle capture
+    # NVML v2 (readings differ on whether used contains reserved: either reading is accepted); stock idle capture
     must(m.memory_v2_consistent(32768 * MiB, 274 * MiB, 0, 32495 * MiB), "stock idle values rejected")
     must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 4096 * MiB, 32495 * MiB), "over-reported used accepted")
     must(not m.memory_v2_consistent(0, 0, 0, 0), "zero total accepted")
@@ -354,6 +354,13 @@ def nvml_hwmon_staging_cases():
         must(len(made) == 1 and not os.path.exists(made[0]), made)
     finally:
         m.os.path.isfile, m.subprocess.run, m.tempfile.mkdtemp = o_isfile, o_run, o_mk
+    # a requested lane that only skipped is not a pass
+    import argparse
+    ns = lambda pm, pw: argparse.Namespace(test_pm_suspend=pm, allow_power_limit_test=pw)
+    skipped = [("pm_devices", "SKIP", False), ("pm_freeze", "SKIP", False), ("nvml_power_limit_roundtrip", "SKIP", False)]
+    must(m.unrun_requested(skipped, ns(False, False)) == [], "unrequested lanes flagged")
+    must(len(m.unrun_requested(skipped, ns(True, True))) == 2, m.unrun_requested(skipped, ns(True, True)))
+    must(m.unrun_requested(skipped[:1] + [("pm_mem", "PASS", False), ("nvml_power_limit_roundtrip", "PASS", False)], ns(True, True)) == [], "ran lanes flagged")
     # rows that did not do the check are SKIP, with the reason
     class FakeNv:
         h = 0

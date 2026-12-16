@@ -3,8 +3,9 @@
 """GA10x+ (AD106M / sm_89 and friends) core parity suite for QEMU/KVM VFIO guests.
 
 Self-contained (Python 3 + ctypes, PTX JIT, no nvcc).  Loads libcuda.so.1 and
-libnvidia-ml.so.1 from the dynamic loader path (LD_LIBRARY_PATH, normally
-/repo/target/stock-580.178.04/userspace in tools/vm/run_vfio_guest.py guests)
+libnvidia-ml.so.1 from the dynamic loader path (LD_LIBRARY_PATH first, then the
+default library directories; the caller must set LD_LIBRARY_PATH to the userspace under test,
+run_vfio_guest.py guests default to the guest's /usr/lib/x86_64-linux-gnu and /usr/local/cuda/lib64)
 and checks, against whichever driver owns the GPU:
 
   nvml_*      NVML identity/PCI/PCIe/memory/clocks/pstate/util/fan/thermal/power
@@ -20,7 +21,8 @@ and checks, against whichever driver owns the GPU:
   pm_*        (--test-pm-suspend) pm_test=devices + freeze/mem via rtcwake, then
               GPU/CUDA/hwmon re-verification
 
-Prints GA10X_CORE_PARITY_PASS and exits 0 only if every non-optional check passes.
+Prints GA10X_CORE_PARITY_PASS and exits 0 only if no non-optional check FAILs and every explicitly
+requested lane ran: --test-pm-suspend needs at least one pm_* PASS, --allow-power-limit-test a power PASS.
 SKIP means a check did not run: the capability is absent (NOT_SUPPORTED, missing symbol, no PM support) or
 an opt-in is off (the power-limit round trip needs GA10X_ALLOW_POWER_LIMIT_TEST=1). A SKIP is not a PASS.
 """
@@ -1004,8 +1006,8 @@ def check_nvml_pcie(nv, st):
 # nvmlMemory_v2_t: the sources disagree on whether `used` contains `reserved` (stock 580 nvidia-smi capture
 # reports/vfio-guest-0000_3d_00_0-stock.log: Total 32768, Reserved 274, Used 0, Free 32495 MiB adds up as
 # reserved + used + free; a CUDA 13 nvml.h reading says used includes reserved). Either reading is accepted:
-# readings is accepted: reserved + used + free ~ total, or used >= reserved and used + free ~ total (and
-# reserved <= total). nvidia-smi prints whole MiB: allow 2 MiB.
+# reserved + used + free ~ total, or used >= reserved and used + free ~ total (and reserved <= total).
+# nvidia-smi prints whole MiB: allow 2 MiB.
 MEM_V2_TOLERANCE = 2 << 20
 
 
@@ -1524,7 +1526,9 @@ def pm_cycle(name, nv, st):
             pm_test_val = open("/sys/power/pm_test").read().strip()
             if "[none]" not in pm_test_val.split() and pm_test_val != "none":
                 raise Skip(f"/sys/power/pm_test is not 'none' ({pm_test_val!r}); refusing fake {name} suspend")
-        if name == "freeze" and has_9p_root_or_repo() and os.path.exists("/proc/acpi/wakeup"):
+        s2idle = name == "freeze" or (name == "mem" and "[s2idle]" in open("/sys/power/mem_sleep").read()
+                                      if os.path.exists("/sys/power/mem_sleep") else name == "freeze")
+        if s2idle and has_9p_root_or_repo() and os.path.exists("/proc/acpi/wakeup"):
             wake_lines = [l for l in open("/proc/acpi/wakeup").read().splitlines()[1:] if "*enabled" in l]
             if not wake_lines:
                 raise Skip("no ACPI wakeup sources enabled for s2idle in QEMU")
@@ -1633,6 +1637,19 @@ class Runner:
         return [n for n, s, opt in self.rows if s == "FAIL" and not opt]
 
 
+def unrun_requested(rows, args):
+    """Lanes the caller asked for that produced no PASS: a run that never suspended or never set the limit is not a pass."""
+    st = {}
+    for n, s, _ in rows:
+        st.setdefault(n, []).append(s)
+    out = []
+    if args.test_pm_suspend and not any("PASS" in v for n, v in st.items() if n.startswith("pm_")):
+        out.append("pm_requested_none_ran")
+    if args.allow_power_limit_test and "PASS" not in st.get("nvml_power_limit_roundtrip", []):
+        out.append("nvml_power_limit_roundtrip_requested_not_run")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--test-pm-suspend", action="store_true",
@@ -1701,7 +1718,7 @@ def main():
 
     if nv:
         r.run("nvml_shutdown", nv.shutdown)
-    bad = r.failed()
+    bad = r.failed() + unrun_requested(r.rows, args)
     counts = {s: sum(1 for _, x, _ in r.rows if x == s) for s in ("PASS", "FAIL", "SKIP")}
     print(f"SUMMARY: {counts}", flush=True)
     if bad:
