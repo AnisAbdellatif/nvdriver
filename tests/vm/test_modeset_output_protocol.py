@@ -70,7 +70,8 @@ int main(void) {
     assert(setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_calls == 1);
     /* A failed query reports stock's fallback: DITHER_TYPE_OFF, DITHER_ALGO_UNKNOWN. */
     assert(last_dither_type == 3 && last_dither_algo == 0xffffffffU);
-    assert(setup_link(NV_RS_KMS_CONN_HDMI, 600000001) && last_dither_type == 3);
+    frl_calls = 0;
+    assert(setup_link(NV_RS_KMS_CONN_HDMI, 600000001) && frl_calls == 1 && last_dither_type == 3);
 }
 '''
 
