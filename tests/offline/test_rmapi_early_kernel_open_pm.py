@@ -46,6 +46,7 @@ FIXTURE = r"""
 #define mutex_lock(l) ((void)(l))
 #define mutex_unlock(l) test_unlock(l)
 static void test_unlock(void *lock);
+#define nv_rs_rmapi_lock_acquire() ((void)0)
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 #define atomic_read(a) (*(a))

@@ -55,7 +55,7 @@ struct crtc { int base; };
 struct nv_rs_drm_device {
     struct list_head link; u32 gpu_id, num_heads, num_connectors; struct nv_rs_kms_device *kms_dev;
     struct caps caps; struct pci_dev *pdev; struct platform_device *plat_dev; struct drm_device *dev;
-    bool mode_config_inited, removing; struct crtc crtcs[1];
+    bool mode_config_inited, removing, is_placeholder; struct crtc crtcs[1];
 };
 static struct nv_rs_drm_device *listed;
 static int nv_rs_drm_reg_lock, nv_rs_drm_list_lock, nv_rs_drm_devices;
@@ -66,7 +66,7 @@ static struct nv_rs_kms_device kms;
 static struct minor primary;
 static struct drm_device drm;
 static int open_rc, alloc_rc, kms_opens, registered;
-static bool gpu_present = true;
+static bool gpu_present = true, gpu_bound = true;
 
 static int open_dev(u32 id, struct nv_rs_kms_device **out)
 {
@@ -81,7 +81,7 @@ static void close_dev(struct nv_rs_kms_device *d) { if (d) kms_opens--; }
 static int get_caps(struct nv_rs_kms_device *d, struct caps *c)
 {
     assert(d);
-    c->os_device_ptr = &gpu.dev;
+    c->os_device_ptr = gpu_bound ? &gpu.dev : NULL;
     return 0;
 }
 static struct {
@@ -174,6 +174,7 @@ static int nv_rs_drm_validate_gem_export_dmabuf(u8 m, u32 p, u32 t, u64 a, u64 s
     return 0;
 }
 static void nv_rs_drm_setup_fbdev(struct drm_device *d) { (void)d; }
+static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *d);
 @FUNCTION@
 static void drop(struct nv_rs_drm_device *d) { listed = NULL; free(d); }
 
@@ -271,6 +272,20 @@ int main(void)
         assert(d->kms_dev == &kms && d->pdev == &gpu && gpu.refs == m + 1);
         drop(d);
     }
+    /* A placeholder whose GPU binds later, but does not open: it makes way for the node without KMS. */
+    modeset = false;
+    gpu_bound = false;
+    gpu.refs = kms_opens = registered = sgt_frees = 0;
+    assert(nv_rs_drm_register_gpu(GPU_ID, &gpu) == 0 && registered == 1 && kms_opens == 1);
+    d = drm.dev_private;
+    assert(d->is_placeholder && d->kms_dev == &kms && gpu.refs == 1);
+    gpu_bound = true;
+    open_rc = -EIO;
+    assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0 && registered == 2 && kms_opens == 0 && gpu.refs == 1);
+    d = drm.dev_private;
+    assert(listed == d && !d->is_placeholder && !d->kms_dev);
+    assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0 && registered == 2); /* a second probe changes nothing */
+    use_without_kms(GPU_ID);
     return 0;
 }
 """
@@ -302,6 +317,7 @@ class RenderNodeWithoutKms(unittest.TestCase):
         dmabuf = free_object.index("} else if (nv_gem->kind == NV_RS_GEM_DMABUF)")
         create = function(source, "nv_rs_gem_create_nvkms")
         functions = [
+            function(source, "nv_rs_drm_unplug_locked"),
             function(source, "nv_rs_drm_register_gpu"),
             function(source, "nv_rs_drm_issuer_id"),
             function(source, "nv_rs_drm_open"),

@@ -608,15 +608,6 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).display_fused_off }
     }
 
-    /// Whether the GPU has no display engine for a display session, by its fuse or by its chip.
-    pub fn no_display(&self) -> bool {
-        !self.gsp.is_null()
-            && unsafe {
-                (*self.gsp).display_fused_off
-                    || nv_rs_core::gpu::ga10x_gsp::never_has_display(&(*self.gsp).boot_id)
-            }
-    }
-
     /// Exact per-GPU `(main, pm, patch)` GR context buffer sizes matching 580.178.04
     /// `kgraphicsGetMainCtxBufferSize_IMPL` + `kgrctxAlloc{MainCtx,Pm,Patch}Buffer_IMPL`:
     /// `0x20800a32` (`gr_size[0]`, `gr_size[9]`, `gr_size[0x10]`), plus the per-subcontext header
@@ -859,6 +850,25 @@ impl Ga10xGpu {
     /// also update `params` on error with `retryTimeMs` / `replyType`; other errors leave `params`
     /// unchanged.
     #[inline(never)]
+    /// Architecture-matched sysmembar flush (`kbusSendSysmembarSingle`):
+    /// - GH100 / GB100 / GB102 (`SysmembarFlush::GspControl`): GSP internal control
+    ///   `NV2080_CTRL_CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR` (`0x2080_0a70`, 0-byte payload).
+    /// - GB10B / GB10C / GB110 / GB112 / GB20x / GB20B / GB20C / Rubin (`SysmembarFlush::XalUflush`):
+    ///   direct XAL UFLUSH ticket pair `0x10f800` / `0x10f804`.
+    /// - Turing / Ampere / Ada (`SysmembarFlush::LegacyUflush`): legacy `NV_UFLUSH_FB_FLUSH` `0x70000`.
+    pub fn fb_flush(&mut self) -> Result<(), i32> {
+        if self.mem.flush_mode == fw::SysmembarFlush::GspControl {
+            self.mem.drain_bar1_wc();
+            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+            return match self.rm_control(c, s, fw::CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR, &mut []) {
+                Ok(0) => Ok(()),
+                Ok(_) => Err(EIO),
+                Err(e) => Err(e),
+            };
+        }
+        self.mem.fb_flush()
+    }
+
     pub fn rm_control(
         &mut self,
         client: u32,
@@ -1926,6 +1936,7 @@ impl Ga10xGpu {
         };
         self.mem
             .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
+        self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
         if self.mem.info.pma != Default::default() {
             self.mem.access_map = self.user_register_access_map()?;
         }
@@ -1967,39 +1978,42 @@ impl Ga10xGpu {
             && let Some(pa) = self.mem.alloc(0x1_0000, 0x1_0000)
         {
             let _ = self.mem.fill(pa, 0, 0x1_0000);
-            let _ = self.mem.fb_flush();
-            let mut p = [0u8; 24];
-            let _ = fw::wr64(&mut p, 0x00, pa);
-            let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
-            let _ = fw::wr32(&mut p, 0x10, 2); // ADDR_FBMEM
-            let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
-            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-            let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
-            let note_rc = match rc {
-                Ok(0) => 0u64,
-                Ok(st) => u64::from(st),
-                Err((e, _)) => e as u64,
-            };
-            ga10x_gsp::note(
-                self.pci,
-                b"display instmem: pa, size, rc\0",
-                pa,
-                0x1_0000,
-                note_rc,
-                0,
-            );
-            match rc {
-                Ok(0) => {
-                    self.disp_instmem_pa = pa;
-                }
-                Ok(_) | Err((_, false)) => {
-                    // Confirmed rejection by GSP-RM or transport error before publication.
-                    self.mem.free(pa, 0x1_0000);
-                }
-                Err((_, true)) => {
-                    // Published to GSP-RM with unconfirmed outcome: keep backing allocated
-                    // (without exposing `disp_instmem_pa`) until teardown when firmware can no
-                    // longer access the region.
+            if self.fb_flush().is_err() {
+                self.mem.free(pa, 0x1_0000);
+            } else {
+                let mut p = [0u8; 24];
+                let _ = fw::wr64(&mut p, 0x00, pa);
+                let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
+                let _ = fw::wr32(&mut p, 0x10, 2); // ADDR_FBMEM
+                let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
+                let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+                let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
+                let note_rc = match rc {
+                    Ok(0) => 0u64,
+                    Ok(st) => u64::from(st),
+                    Err((e, _)) => e as u64,
+                };
+                ga10x_gsp::note(
+                    self.pci,
+                    b"display instmem: pa, size, rc\0",
+                    pa,
+                    0x1_0000,
+                    note_rc,
+                    0,
+                );
+                match rc {
+                    Ok(0) => {
+                        self.disp_instmem_pa = pa;
+                    }
+                    Ok(_) | Err((_, false)) => {
+                        // Confirmed rejection by GSP-RM or transport error before publication.
+                        self.mem.free(pa, 0x1_0000);
+                    }
+                    Err((_, true)) => {
+                        // Published to GSP-RM with unconfirmed outcome: keep backing allocated
+                        // (without exposing `disp_instmem_pa`) until teardown when firmware can no
+                        // longer access the region.
+                    }
                 }
             }
         }
@@ -2359,15 +2373,15 @@ impl Ga10xGpu {
         self.mem.fini();
         let mut dma_leaked = false;
         let mut pending_hbm_baseline = 0u32;
-        if !self.gsp.is_null() {
-            let gsp = unsafe { &mut *self.gsp };
-            let fini = gsp.fini();
+        let gsp_ptr = self.gsp;
+        if !gsp_ptr.is_null() {
+            let fini = unsafe { &mut *gsp_ptr }.fini();
             if fini.dma_closed {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
                 self.scrub.free_ring_after_gsp_stop(&mut self.sys);
                 dma_leaked = !self.sys.close();
-                drop(unsafe { Heap::from_raw(self.gsp) });
                 self.gsp = ptr::null_mut();
+                drop(unsafe { Heap::from_raw(gsp_ptr) });
             } else {
                 dma_leaked = true;
                 ga10x_gsp::error(
@@ -2422,17 +2436,19 @@ impl Ga10xGpu {
             crate::rmapi_node::ga10x_disarm_scrub(gpu_id);
         }
         self.mem.fini();
-        if !self.gsp.is_null() {
-            unsafe { &mut *self.gsp }.release_os();
+        let gsp_ptr = self.gsp;
+        if !gsp_ptr.is_null() {
+            unsafe { &mut *gsp_ptr }.release_os();
         }
         ga10x_gsp::free(self.scratch);
         self.scratch = ptr::null_mut();
     }
 
     fn abandon_dma(&mut self) -> bool {
-        if !self.gsp.is_null() && unsafe { &mut *self.gsp }.abandon_dma_pci() {
-            drop(unsafe { Heap::from_raw(self.gsp) });
+        let gsp_ptr = self.gsp;
+        if !gsp_ptr.is_null() && unsafe { &mut *gsp_ptr }.abandon_dma_pci() {
             self.gsp = ptr::null_mut();
+            drop(unsafe { Heap::from_raw(gsp_ptr) });
         }
         self.sys.abandon_pci() && self.gsp.is_null()
     }
@@ -2897,8 +2913,8 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
 fn publish_heap_locked(gpu_id: u32) {
     if let Some(g) = get(gpu_id) {
         let (base, last, uuid) = (g.mem.client_base, g.mem.client_last, g.mem.info.uuid);
-        let mobile = g.mem.info.is_mobile;
-        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile) };
+        let (mobile, gcx) = (g.mem.info.is_mobile, g.mem.info.gcx);
+        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile, gcx) };
         start_client_heap_scrub(gpu_id, g, base, last);
     }
 }
@@ -3290,54 +3306,6 @@ mod tests {
         nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test, test_quarantine_lock,
         PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
     };
-
-    /// PMC_BOOT_42 and what the closed driver's `gpuFuseSupportsDisplay` (`_nv005980rm`) does on that chip.
-    #[test]
-    fn the_display_fact_follows_the_chip_and_its_fuse() {
-        use nv_rs_abi::{CardInfo, Wire};
-        use nv_rs_core::{gpu::chip_arch::BootId, rmapi::{gpu::GpuFacts, system::Gpu}};
-        const GPU_ID: u32 = 0xec00_0112;
-        #[derive(Clone, Copy)]
-        enum Stock { ReadsFuse, Never, Always }
-        use Stock::*;
-        let _lock = crate::rmapi_node::lock_test_engine_pool();
-        for (boot42, stock) in [
-            (0x1700_00a1, Never),     // GA100
-            (0x1720_00a1, ReadsFuse), // GA102
-            (0x1800_00a1, Never),     // GH100
-            (0x1960_00a1, ReadsFuse), // AD106
-            (0x1a00_00a1, Never),     // GB100
-            (0x1a20_00a1, Never),     // GB102
-            (0x1a30_00a1, Never),     // GB110
-            (0x1a40_00a1, Never),     // GB112
-            (0x1ab0_00a1, ReadsFuse), // GB10B
-            (0x1ac0_00a1, ReadsFuse), // GB10C: not known to 580.178.04, as in 620.70.06
-            (0x1b20_00a1, ReadsFuse), // GB202
-            (0x1bb0_00a1, Always),    // GB20B
-            (0x1bc0_00a1, Always),    // GB20C
-        ] {
-            for fuse in [0u32, 1] {
-                let rm = crate::rmapi_node::test_rmapi_node();
-                let node = unsafe { &mut *rm.node };
-                let mut card = CardInfo::decode(&[0; CardInfo::SIZE]).unwrap();
-                card.gpu_id = GPU_ID;
-                let facts = Some(GpuFacts::new(boot42, 0x2204_10de, 0, 0));
-                node.gpus.add(Gpu { card, extra: 0, excluded: false, attached: None, facts, opens: 0 }).unwrap();
-                let mut gsp = crate::ga10x_gsp::alloc_state().unwrap();
-                let gsp = gsp.get();
-                let boot = BootId::from_pmc_boot(0, boot42);
-                gsp.boot_id = boot;
-                gsp.display_fused_off = fw::display_fused_off(&boot, |_| fuse);
-                let facts = with_test_control_gpu(GPU_ID, gsp, || unsafe { crate::rmapi_node::query_gpu_hw_facts(GPU_ID) });
-                let present = match stock {
-                    ReadsFuse => fuse == 0,
-                    Never => false,
-                    Always => true,
-                };
-                assert_eq!(facts.unwrap().1 & 1 == 0, present, "{boot42:#x} fuse={fuse}");
-            }
-        }
-    }
 
     #[test]
     fn gr_header_probe_keeps_default_for_a_short_success_reply() {

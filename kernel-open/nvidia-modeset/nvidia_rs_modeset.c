@@ -903,6 +903,7 @@ struct nv_rs_kms_device {
 	 * to a replacement GPU now (nv_rs_kms_lock). */
 	bool gpu_left;
 	bool rm_open;
+	bool is_placeholder;
 	bool rm_disp_ready;
 	bool hw_channels_ready;
 	/* The core channel object exists, whether or not its initialization
@@ -2304,11 +2305,19 @@ static void kms_teardown_device(struct nv_rs_kms_device *dev);
 static int kms_open_device_as(u32 gpu_id, bool unbound, struct nv_rs_kms_device **out_dev)
 {
 	struct nv_rs_kms_device *dev, *existing;
+	struct nv_rs_kms_gpu_caps probe_caps;
+	bool gpu_bound;
 	bool settled;
 	int i, rc;
 
 	if (!out_dev)
 		return -EINVAL;
+
+	/* Probe outside nv_rs_kms_lock (queries nvidia_rs under nv_rs_rmapi_lock)
+	 * so a GPU bound after a placeholder was opened never reuses the placeholder
+	 * (#1674). */
+	gpu_bound = (gpu_id != 0 &&
+		     nv_rs_modeset_query_gpu_caps(gpu_id, &probe_caps) == 0);
 
 	/* Fast path for an already-live device runs without nv_rs_kms_open_lock
 	 * so opens on an active GPU never block behind another GPU's RM init or
@@ -2318,7 +2327,8 @@ static int kms_open_device_as(u32 gpu_id, bool unbound, struct nv_rs_kms_device 
 	for (;;) {
 		mutex_lock(&nv_rs_kms_lock);
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
-			if (existing->gpu_id == gpu_id && existing->refcount > 0) {
+			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
+			    !(gpu_bound && existing->is_placeholder)) {
 				if (existing->gpu_gone) {
 					u32 opens = existing->refcount;
 
@@ -2348,7 +2358,8 @@ static int kms_open_device_as(u32 gpu_id, bool unbound, struct nv_rs_kms_device 
 		settled = kms_release_stopped_retained_sessions(gpu_id);
 		mutex_lock(&nv_rs_kms_lock);
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
-			if (existing->gpu_id == gpu_id && existing->refcount > 0) {
+			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
+			    !(gpu_bound && existing->is_placeholder)) {
 				if (existing->gpu_gone) {
 					u32 opens = existing->refcount;
 
@@ -2492,6 +2503,7 @@ static int kms_open_device_as(u32 gpu_id, bool unbound, struct nv_rs_kms_device 
 			goto err_free;
 		} else {
 			/* Fallback defaults for non-registered / synthetic PCI device. */
+			dev->is_placeholder = true;
 			dev->caps.gpu_id = gpu_id;
 			dev->caps.display_present = 1;
 			dev->caps.max_heads = 2;
@@ -7821,6 +7833,7 @@ struct nv_rs_kms_device_slot {
 	bool conns_valid;
 	u32 handle;
 	u32 table_index;                 /* of kms_dev; NV_RS_KMS_MAX_GPUS, which no table has, without one */
+	u32 gpu_id;
 	u32 mig_device;
 	u32 num_disps;
 	u32 num_heads;
@@ -7876,7 +7889,7 @@ static void nv_rs_modeset_broadcast_hotplug_event(u32 gpu_id, u32 dpy_mask)
 		for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
 			struct nv_rs_kms_device_slot *slot = &f->devices[i];
 
-			if (!slot->in_use || slot->table_index != gpu_id)
+			if (!slot->in_use || slot->gpu_id == 0U || slot->gpu_id != gpu_id)
 				continue;
 			if (!want_dpy_changed &&
 			    (slot->dynamic_dpy_interest_mask & dpy_mask) == 0)
@@ -7994,6 +8007,7 @@ static int nv_rs_modeset_release(struct inode *inode, struct file *file)
 				f->devices[i].kms_dev = NULL;
 			}
 			f->devices[i].in_use = false;
+			f->devices[i].gpu_id = 0;
 		}
 		nv_rs_modeset_release_owner_locked(f, 0, true);
 		mutex_unlock(&f->lock);
@@ -8135,6 +8149,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		slot->conns_valid = conns_valid;
 		slot->handle = handle;
 		slot->table_index = kms_dev ? kms_dev->table_index : NV_RS_KMS_MAX_GPUS;
+		slot->gpu_id = kms_dev ? kms_dev->gpu_id : 0U;
 		slot->mig_device = req.mig_device;
 		slot->num_disps = num_disps;
 		slot->num_heads = num_heads;
@@ -8166,13 +8181,19 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		mutex_lock(&nv_rs_modeset_owner_lock);
 		mutex_lock(&f->lock);
 		if (slot->in_use && slot->handle == handle) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
 			drop_dev = slot->kms_dev;
 			slot->kms_dev = NULL;
-			nv_rs_modeset_release_owner_locked(f, handle, false);
 			slot->in_use = false;
 			slot->has_ownership = false;
 			slot->conns_valid = false;
 			slot->handle = 0;
+			slot->table_index = 0;
+			slot->gpu_id = 0;
+			spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
+			nv_rs_modeset_release_owner_locked(f, handle, false);
 		}
 		mutex_unlock(&f->lock);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
@@ -8189,13 +8210,19 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		mutex_lock(&nv_rs_modeset_owner_lock);
 		mutex_lock(&f->lock);
 		if (slot->in_use && slot->handle == handle) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
 			drop_dev = slot->kms_dev;
 			slot->kms_dev = NULL;
-			nv_rs_modeset_release_owner_locked(f, handle, false);
 			slot->in_use = false;
 			slot->has_ownership = false;
 			slot->conns_valid = false;
 			slot->handle = 0;
+			slot->table_index = 0;
+			slot->gpu_id = 0;
+			spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
+			nv_rs_modeset_release_owner_locked(f, handle, false);
 		}
 		mutex_unlock(&f->lock);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
@@ -8237,10 +8264,12 @@ static long nv_rs_modeset_free_device(struct nv_rs_modeset_file *f,
 			drop_dev = f->devices[i].kms_dev;
 			f->devices[i].kms_dev = NULL;
 			f->devices[i].in_use = false;
+			f->devices[i].gpu_id = 0;
 			f->devices[i].has_ownership = false;
 			f->devices[i].conns_valid = false;
 			f->devices[i].handle = 0;
 			f->devices[i].table_index = 0;
+			f->devices[i].gpu_id = 0;
 			f->devices[i].mig_device = 0;
 			f->devices[i].num_disps = 0;
 			f->devices[i].num_heads = 0;
