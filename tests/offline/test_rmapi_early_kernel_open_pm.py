@@ -96,9 +96,11 @@ static void nv_rs_rmapi_read_attach_registers(struct nv_rs_rmapi_gpu_node *n, u3
 
 struct inode { int unused; };
 struct file { void *private_data; };
+struct list_head { int unused; };
+struct nv_rs_rmapi_event_node { struct list_head list; };
 struct nv_rs_rmapi_file {
     u64 owner; int gpu; unsigned generation; struct file *control, *userd_control; struct device *pm_dev;
-    int userd_link, rcu;
+    int userd_link, rcu, event_lock; struct list_head event_queue; u32 event_queue_len;
 };
 struct nv_rs_file_map_record { void *alloc_ptr; bool is_io; };
 static int nv_rs_rmapi_userd_revoke_lock, nv_rs_rmapi_userd_lock, nv_rs_rmapi_alloc_lock;
@@ -108,6 +110,11 @@ static int nv_rs_rmapi_userd_revoke_lock, nv_rs_rmapi_userd_lock, nv_rs_rmapi_al
 #define kvfree(p) free(p)
 #define fput(f) ((void)(f))
 #define list_del_init(l) ((void)(l))
+/* no events are queued here */
+#define LIST_HEAD(n) struct list_head n = { 0 }
+#define list_splice_init(from, to) ((void)(from), (void)(to))
+#define list_for_each_entry_safe(e, t, h, m) for ((e) = (t) = NULL; (e); (e) = (t))
+#define list_del(l) ((void)(l))
 #define nonseekable_open(i, f) ((void)(i), (void)(f), 0)
 static bool nv_rs_rmapi_driver_version_supported(void) { return true; }
 static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *f, int gpu)
