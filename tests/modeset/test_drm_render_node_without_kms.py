@@ -239,6 +239,7 @@ static void use_without_kms(u32 gpu_id)
 #define GPU_ID 0x00014102U
 int main(void)
 {
+    static const int errors[] = { -ETIMEDOUT, -ENOENT, -EOPNOTSUPP, -ENOMEM, -ENOSPC, -EBUSY };
     struct nv_rs_drm_device *d;
 
     /* A failed session or Core (-EIO): no render node only where the display is wanted. */
@@ -255,14 +256,23 @@ int main(void)
     alloc_rc = -ENOMEM;
     assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == -ENOMEM && gpu.refs == 0 && registered == 0);
     alloc_rc = 0;
-    /* No such PCI device, a removed GPU, or one whose old device is still open: refused. */
+    /* No such PCI device, or a removed GPU: refused. */
     gpu_present = false;
     assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == -EIO && registered == 0);
     gpu_present = true;
     open_rc = -ENODEV;
     assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == -ENODEV && registered == 0 && gpu.refs == 0);
-    open_rc = -EBUSY;
-    assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == -EBUSY && registered == 0 && gpu.refs == 0);
+    /* Every other error (boot timeout, no firmware file, old device still open) is like -EIO. */
+    for (unsigned i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+        open_rc = errors[i];
+        modeset = true;
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == open_rc && registered == 0 && gpu.refs == 0);
+        modeset = false;
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0 && registered == 1 && gpu.refs == 1);
+        sgt_frees = 0;
+        use_without_kms(GPU_ID);
+        registered = 0;
+    }
     /* An open that works is used in both modes. */
     open_rc = 0;
     for (int m = 0; m < 2; m++) {
