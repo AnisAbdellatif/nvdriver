@@ -1052,7 +1052,8 @@ pub const fn mmu_invalidate_reg_val(all_pdb: bool, downgrade: bool) -> u32 {
 /// 2. `NV_UFLUSH_L2_FLUSH_DIRTY` (`0x70010`) = `1`, poll `PENDING|OUTSTANDING` (`& 3 == 0`),
 /// 3. `NV_VIRTUAL_FUNCTION_PRIV_L2_SYSMEM_INVALIDATE` (`0xb80f00`) = `1`, poll `& 3 == 0`.
 ///
-/// `expired` is checked after each busy read; the caller builds it from one deadline of
+/// `expired` is checked after each busy read and acted on after one more, as `_nv041587rm` does: an
+/// operation that completed while the thread was off the CPU is not a timeout. The caller builds it from one deadline of
 /// [`L2_CACHE_OP_TIMEOUT_US`] for the whole operation, as stock does with one `GPU_TIMEOUT_DEFAULT`.
 pub fn flush_l2_sysmem_tu102<E>(
     mut expired: impl FnMut() -> bool,
@@ -1064,10 +1065,12 @@ pub fn flush_l2_sysmem_tu102<E>(
     fb_flush()?;
     for reg in [NV_UFLUSH_L2_FLUSH_DIRTY, NV_VF_PRIV_L2_SYSMEM_INVALIDATE] {
         wr32(reg, 1);
+        let mut late = false;
         while !maintenance_idle(rd32(reg), 3) {
-            if expired() {
+            if late {
                 return Err(etimedout);
             }
+            late = expired();
         }
     }
     Ok(())
@@ -1102,7 +1105,7 @@ pub const GH100_L2_SYSMEM_INV_TICKET: (u32, u32) = (0xb8_0000 + 0xf10, 0xb8_0000
 
 /// One `_nv041587rm` ticket wait: read `issue` (no write; the read returns the ticket), then poll
 /// `status` until bit 31 is clear or the 31-bit distance `first - status` exceeds `0x8c`, checking
-/// `expired` after each pending read.
+/// `expired` after each pending read and acting on it after one more.
 fn gh100_wait_ticket(
     expired: &mut impl FnMut() -> bool,
     (issue, status): (u32, u32),
@@ -1114,6 +1117,7 @@ fn gh100_wait_ticket(
         .filter(|&v| !is_pri_fault_word(v))
         .ok_or(Gh100TicketError::Read)?
         & 0x7fff_ffff;
+    let mut late = false;
     loop {
         let st = rd32(status).ok_or(Gh100TicketError::Read)?;
         // A fault word has bit 31 set, as a pending ticket with the same value: poll on.
@@ -1121,9 +1125,10 @@ fn gh100_wait_ticket(
         if st & 0x8000_0000 == 0 || (passed && !is_pri_fault_word(st)) {
             return Ok(());
         }
-        if expired() {
+        if late {
             return Err(Gh100TicketError::Timeout);
         }
+        late = expired();
     }
 }
 
@@ -8508,7 +8513,23 @@ mod tests {
             },
         );
         assert_eq!(r, Err(-110));
-        assert_eq!(polls, 3);
+        assert_eq!(polls, 4);
+        // complete at the read after the deadline passed: done, not timed out
+        for t in [GH100_L2_CLEAN_TICKET, GH100_L2_SYSMEM_INV_TICKET] {
+            let mut busy = 1;
+            let r = flush_l2_sysmem_gh100(
+                || true,
+                -110i32,
+                -5i32,
+                || Ok(()),
+                |reg| {
+                    let pending = reg == t.1 && busy > 0;
+                    busy -= i32::from(pending);
+                    Some(if pending { 0x8000_0000 } else { 0 })
+                },
+            );
+            assert_eq!((r, busy), (Ok(()), 0), "{t:#x?}");
+        }
         // pre-flush failure stops before any ticket read
         let mut reads = 0;
         let r = flush_l2_sysmem_gh100(
@@ -8564,7 +8585,7 @@ mod tests {
     #[test]
     fn flush_l2_sysmem_never_takes_a_fault_word_for_completion() {
         for word in FAULT_WORDS {
-            // Only `bad` faults. A stuck wait ends after 4 polls.
+            // Only `bad` faults. A stuck wait ends after 5 polls.
             let deadline = || {
                 let mut left = 4;
                 move || {
@@ -8641,7 +8662,7 @@ mod tests {
             ]
         );
 
-        // a busy flush fails only once the deadline passes, after one read per check
+        // a busy flush fails only once the deadline passed and one more read is busy too
         let (mut checks, mut reads) = (0, 0);
         let timed_out = flush_l2_sysmem_tu102(
             || {
@@ -8657,7 +8678,23 @@ mod tests {
             },
         );
         assert_eq!(timed_out, Err(-110));
-        assert_eq!((checks, reads), (3, 3));
+        assert_eq!((checks, reads), (3, 4));
+        // complete at the read after the deadline passed: done, not timed out
+        for reg in [NV_UFLUSH_L2_FLUSH_DIRTY, NV_VF_PRIV_L2_SYSMEM_INVALIDATE] {
+            let mut busy = 1;
+            let r = flush_l2_sysmem_tu102(
+                || true,
+                -110i32,
+                || Ok(()),
+                |_, _| {},
+                |rd| {
+                    let pending = rd == reg && busy > 0;
+                    busy -= u32::from(pending);
+                    u32::from(pending)
+                },
+            );
+            assert_eq!((r, busy), (Ok(()), 0), "{reg:#x}");
+        }
     }
 
     #[test]

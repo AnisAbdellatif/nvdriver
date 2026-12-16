@@ -763,12 +763,17 @@ mod tests {
             (
                 "pub(crate) fn flush_and_invalidate(",
                 "fb_flush()",
-                "tlb_invalidate_downgrade(pdb)",
+                "downgrade_after(flushed, pdb, false)",
             ),
             (
                 "pub(crate) fn flush_for_release(",
                 "fb_flush_within(true)",
-                "tlb_invalidate_downgrade_within(pdb, true)",
+                "downgrade_after(flushed, pdb, true)",
+            ),
+            (
+                "fn downgrade_after(",
+                "tlb_invalidate_inner(pdb, true, retry)",
+                "tlb_invalidate_downgrade_within(pdb, retry)",
             ),
         ] {
             let flush = body(mem, f);
