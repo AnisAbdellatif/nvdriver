@@ -9088,7 +9088,8 @@ static bool kms_head_base_idle(struct nv_rs_kms_device *dev, u32 head)
  * in nvExceedsTimeoutUSec; not applicable to real GPUs).
  * [D] Stock does not stop the busy channels: IdleBaseChannelAll() only reports them, whatever its comment says.
  * [D] Stock decides "busy" per hw head from RM NVC370 GET_CHANNEL_INFO (state != IDLE) on the main layer
- * channel, and an RM failure counts as idle. Here the window channel's PUT (+0x000) != GET (+0x004) is used,
+ * channel, and an RM failure counts as idle; a head with a headSurface channel (this driver has none) is
+ * judged by its flip queue alone. Here the window channel's PUT (+0x000) != GET (+0x004) is used,
  * the offsets of NVC37E/NVC57E/NVC67E_PUT/GET and of this file's own nvdisp_pb_wait_idle(); a failed
  * (all-ones) read counts as busy instead. */
 static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,

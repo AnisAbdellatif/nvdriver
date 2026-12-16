@@ -27,7 +27,7 @@ replacement driver (guest VM, and a physical GPU in a VFIO guest); they are not 
 - No `pDispEvo` (`pDevEvo[0x5c] == NULL`): TRUE with the reply zeroed [D]; here a device slot without a KMS device answers the same way.
 
 ## "Busy" definition [S][D]
-- `nvIdleMainLayerChannelCheckIdleOneApiHead` (`nvkms-flip.c:1023`): for each hw head of the api head, `IsChannelMethodPending` on the main-layer channel; an RM failure counts as not pending.
+- `nvIdleMainLayerChannelCheckIdleOneApiHead` (`nvkms-flip.c:1023`): for each hw head of the api head, `IsChannelMethodPending` on the main-layer channel; an RM failure counts as not pending. Only for a head without a headSurface channel: where `pDispEvo+0x29e0+8*apiHead` is set, `_nv003044kms` (the flip queue) alone decides and RM is not asked (`.text+0x1d80`) [D]. This driver has no headSurface channel, so that branch has no counterpart here.
 - `nvEvoIsChannelMethodPendingC3` (`nvkms-evo3.c:7028`) = `!nvEvoIsChannelIdleC3`, whose state comes from RM `NVC370_CTRL_CMD_GET_CHANNEL_INFO` on `NVC372_DISPLAY_SW`.
 - Deviation here: no RM display control object is allocated yet, so the window channel's `PUT` (+0x000) vs `GET` (+0x004) is compared instead. Offsets: `NVC37E_PUT 0x0`/`NVC37E_GET 0x4` (`clc37e.h:50,52`), `NVC57E` and `NVC67E` identically (`clc57e.h:49,51`, `clc67e.h:49,51`) [S], and this module's own `nvdisp_pb_wait_idle()` polls GET at +4. `PUT == GET` means every submitted method was consumed, which is not the same as the RM `IDLE` state; an all-ones read (device gone) is treated as busy here while stock treats an RM failure as idle.
 - The window base `0x10000 + head*0x1000` is the one `kms_hw_commit_head` already uses for the same channels; it is not re-derived here.
@@ -38,8 +38,8 @@ replacement driver (guest VM, and a physical GPU in a VFIO guest); they are not 
 ## Guest VM capture (emulated device, no host GPU)
 `NV_RS_VMLINUZ=target/vm/vmlinuz python3 tools/vm/run_desktop_drm_guest.py` (QEMU/KVM guest, project modules built from this
 tree, `nvidia_rs_modeset.ko` after the owner-gate commit) passed all checks including `modeset_ioctl` (stage 41), clean unload, no
-oops. Stage 41 now requires cmd 14 to return 0, each reply word at +20 to be 0 or 1 over a 0xaa sentinel, and all-zero on the
-virtual device. This exercises the wire layout, the owner passing the gate and the no-hardware path in a real kernel. It does
+oops. For that run stage 41 required cmd 14 to return 0, each reply word at +20 to be 0 or 1 over a 0xaa sentinel, and all-zero on the
+virtual device; it now requires all-zero on every device, since nothing is queued there (same rule for this guest). This exercises the wire layout, the owner passing the gate and the no-hardware path in a real kernel. It does
 not exercise the refusal of a non-owner (host test only) or a busy channel, and it cannot compare RM `GET_CHANNEL_INFO` with `PUT`/`GET` (the emulated device has no display RM).
 
 ## Physical-GPU capture (RTX 4070 Laptop, VFIO guest, this replacement driver)

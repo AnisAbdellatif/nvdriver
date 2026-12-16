@@ -52,7 +52,8 @@ static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h, v
 	*out = f->dev;
 	return true;
 }
-static int nv_rs_nvkms_validate_idle_base_channel(u64 a, u32 size, u32 h) { (void)a; (void)h; return size == 36 ? 0 : -EINVAL; }
+static int valid_rc;
+static int nv_rs_nvkms_validate_idle_base_channel(u64 a, u32 size, u32 h) { (void)a; (void)h; (void)size; return valid_rc; }
 '''
 CASES = r'''
 static u32 *ctrl(struct nv_rs_kms_device *d, u32 head) { return (u32 *)((u8 *)d->disp_bar0 + 0x10000U + head * 0x1000U); }
@@ -112,6 +113,9 @@ int main(void) {
         dev.heads[h].active = false; ctrl(&dev, h)[1] = 0;
     }
     /* errors */
+    p.size = 32; RUN(1, 1, 0); assert(rc == -EINVAL && args[5] == 0xaa); p.size = sizeof(args);
+    p.address = 0; RUN(1, 1, 0); assert(rc == -EINVAL); p.address = (uintptr_t)args;
+    valid_rc = -22; RUN(1, 1, 0); assert(rc == -22 && args[5] == 0xaa); valid_rc = 0;
     freed = true; closes = 0; RUN(1, 1, 0); assert(rc == -EPERM && closes == 0); freed = false;
     RUN(2, 1, 0); assert(rc == -EPERM); /* stock: unknown device handle returns FALSE -> -EPERM */
     RUN(0, 1, 0); assert(rc == -EPERM); /* stock: handle 0 is never found -> FALSE -> -EPERM */
