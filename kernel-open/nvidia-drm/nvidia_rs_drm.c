@@ -438,6 +438,7 @@ struct nv_rs_drm_device {
 	u32 num_heads;
 	u32 num_connectors;
 	bool mode_config_inited;
+	bool is_placeholder;
 	bool removing;
 	/* GPU suspended (BAR0 may be in D3hot): deferred flips wait for resume.  Written under
 	 * every CRTC's pending_lock, so the retry work reads it under its own. */
@@ -4685,9 +4686,29 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 #endif
 }
 
+static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
+				    struct drm_device *dev)
+{
+	/* Keep nv_dev on nv_rs_drm_devices while unplug/shutdown run so
+	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
+	if (dev) {
+		drm_dev_unplug(dev);
+		if (modeset)
+			drm_atomic_helper_shutdown(dev);
+	}
+
+	mutex_lock(&nv_rs_drm_list_lock);
+	list_del_init(&found->link);
+	mutex_unlock(&nv_rs_drm_list_lock);
+}
+
+static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev);
+static void nv_rs_drm_drop_unplugged(struct nv_rs_drm_device *found, struct drm_device *dev);
+
 static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 {
-	struct nv_rs_drm_device *nv_dev;
+	struct nv_rs_drm_device *nv_dev, *placeholder = NULL;
+	struct drm_device *placeholder_dev = NULL;
 	struct device *parent_dev = NULL;
 	int ret;
 
@@ -4700,12 +4721,29 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
 		if (nv_dev->gpu_id == gpu_id) {
+			/* If nvidia_rs binds a real GPU after nvidia_rs_drm created a
+			 * placeholder for it, unplug the placeholder and register the
+			 * live display device in its place (#1674). */
+			if (!fallback_pdev && nv_dev->is_placeholder && !nv_dev->removing) {
+				nv_dev->removing = true;
+				placeholder = nv_dev;
+				if (nv_dev->dev) {
+					drm_dev_get(nv_dev->dev);
+					placeholder_dev = nv_dev->dev;
+				}
+				break;
+			}
 			mutex_unlock(&nv_rs_drm_list_lock);
 			mutex_unlock(&nv_rs_drm_reg_lock);
 			return 0;
 		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
+
+	if (placeholder) {
+		nv_rs_drm_unplug_locked(placeholder, placeholder_dev);
+		nv_rs_drm_drop_unplugged(placeholder, placeholder_dev);
+	}
 
 	nv_dev = kzalloc(sizeof(*nv_dev), GFP_KERNEL);
 	if (!nv_dev) {
@@ -4721,6 +4759,7 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);
 	if (ret)
 		goto err_close_kms;
+	nv_dev->is_placeholder = (nv_dev->caps.os_device_ptr == 0);
 
 	if (nv_dev->caps.os_device_ptr) {
 		parent_dev = (struct device *)nv_dev->caps.os_device_ptr;
@@ -4987,6 +5026,32 @@ static void nv_rs_drm_cb_gpu_probe(u32 gpu_id)
 			gpu_id, ret);
 }
 
+/* Drops a device nv_rs_drm_unplug_locked() took off the list, with the caller's temporary ref. */
+static void nv_rs_drm_drop_unplugged(struct nv_rs_drm_device *found, struct drm_device *dev)
+{
+	bool done;
+
+	if (!dev) {
+		nv_rs_drm_destroy_device(found);
+		return;
+	}
+	/* Release active-FB refs only after the hardware confirms detach;
+	 * otherwise the list-ownership ref and the pins are leaked below. */
+	done = nv_rs_drm_quiesce_crtcs(found);
+	nv_rs_drm_retire_leaked_revokers(found);
+	drm_dev_put(dev); /* temporary ref */
+	if (done) {
+		drm_dev_put(dev); /* list ownership ref -> nv_rs_drm_release() */
+	} else {
+		/* PCI access is retired right after the removal callback returns, so a
+		 * deferred retry would touch a dead BAR. Keep the list-ownership
+		 * reference (and the framebuffer pins) instead: a leak is safe, a
+		 * free under possibly-live scanout is not. */
+		pr_err("nvidia_rs_drm: leaking drm device for gpu_id=0x%x: scanout not quiesced before GPU removal\n",
+		       found->gpu_id);
+	}
+}
+
 static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 {
 	struct nv_rs_drm_device *nv_dev, *found = NULL;
@@ -5014,39 +5079,10 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 		return;
 	}
 
-	/* Keep nv_dev on nv_rs_drm_devices while unplug/shutdown run so
-	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
-	if (dev) {
-		drm_dev_unplug(dev);
-		if (modeset)
-			drm_atomic_helper_shutdown(dev);
-	}
-
-	mutex_lock(&nv_rs_drm_list_lock);
-	list_del_init(&found->link);
-	mutex_unlock(&nv_rs_drm_list_lock);
+	nv_rs_drm_unplug_locked(found, dev);
 	mutex_unlock(&nv_rs_drm_reg_lock);
 
-	if (dev) {
-		/* Release active-FB refs only after the hardware confirms detach;
-		 * otherwise the list-ownership ref and the pins are leaked below. */
-		bool done = nv_rs_drm_quiesce_crtcs(found);
-
-		nv_rs_drm_retire_leaked_revokers(found);
-		drm_dev_put(dev); /* temporary ref */
-		if (done) {
-			drm_dev_put(dev); /* list ownership ref -> nv_rs_drm_release() */
-		} else {
-			/* PCI access is retired right after this callback returns, so a
-			 * deferred retry would touch a dead BAR. Keep the list-ownership
-			 * reference (and the framebuffer pins) instead: a leak is safe, a
-			 * free under possibly-live scanout is not. */
-			pr_err("nvidia_rs_drm: leaking drm device for gpu_id=0x%x: scanout not quiesced before GPU removal\n",
-			       found->gpu_id);
-		}
-		return;
-	}
-	nv_rs_drm_destroy_device(found);
+	nv_rs_drm_drop_unplugged(found, dev);
 }
 
 /* Marks the device (un)suspended for the deferred-flip work.  Suspend also waits for a

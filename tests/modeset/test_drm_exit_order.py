@@ -77,7 +77,7 @@ class DrmTeardownRetention(unittest.TestCase):
         # PCI access is retired as soon as the remove callback returns, so a failed
         # quiesce must keep the device and its fb pins (leak) rather than queue a
         # retry worker that would touch display MMIO on a dead BAR.
-        m = re.search(r"\nstatic void nv_rs_drm_cb_gpu_remove\(.*?\n\}", self.src, re.S)
+        m = re.search(r"\nstatic void nv_rs_drm_drop_unplugged\([^;{]*\{.*?\n\}", self.src, re.S)
         self.assertIsNotNone(m)
         body = m.group(0)
         self.assertNotIn("nv_rs_drm_quiesce_or_defer", body)
@@ -123,7 +123,7 @@ class DrmTeardownRetention(unittest.TestCase):
         for gone in ("nv_rs_drm_teardown_work", "nv_rs_drm_teardown_run",
                      "nv_rs_drm_quiesce_or_defer", "teardown_link"):
             self.assertNotIn(gone, self.src)
-        body = re.search(r"\nstatic void nv_rs_drm_destroy_device\(.*?\n\}", self.src, re.S).group(0)
+        body = re.search(r"\nstatic void nv_rs_drm_destroy_device\([^;{]*\{.*?\n\}", self.src, re.S).group(0)
         self.assertRegex(body, r"if \(quiesced\) \{\s*drm_dev_put\(nv_dev->dev\);\s*\} else")
         self.assertIn("leaking drm device", body)
 
@@ -223,7 +223,7 @@ class KmsQuiesceScanout(unittest.TestCase):
             subprocess.run([str(exe)], check=True)
 
 def func(src, name):
-    m = re.search(rf"\nstatic (?:int|void|bool|u64) {name}\(.*?\n\}}", src, re.S)
+    m = re.search(rf"\nstatic (?:int|void|bool|u64) {name}\([^;{{]*\{{.*?\n\}}", src, re.S)
     assert m, name
     return m.group(0)
 
@@ -622,7 +622,7 @@ class GpuRemovalLeak(unittest.TestCase):
         order = [retire.index(x) for x in ("mem->bar1_revoked = true;", "g->bar1_revoker.revoke(&g->bar1_revoker);",
                                            "list_del_init(&g->bar1_revoker.link);")]
         self.assertEqual(order, sorted(order))
-        for name in ("nv_rs_drm_destroy_device", "nv_rs_drm_cb_gpu_remove"):
+        for name in ("nv_rs_drm_destroy_device", "nv_rs_drm_drop_unplugged"):
             body = func(self.drm, name)
             self.assertLess(body.index("nv_rs_drm_retire_leaked_revokers("), body.index("leaking drm device"), name)
 
@@ -1833,6 +1833,35 @@ int main(int argc, char **argv)
 """
 
 
+DROP_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+struct drm_device { int refs; };
+struct nv_rs_drm_device { unsigned gpu_id; struct drm_device *dev; };
+static bool quiesced;
+static int step, retired, destroyed, leaks;
+static bool nv_rs_drm_quiesce_crtcs(struct nv_rs_drm_device *d) { assert(step++ == 0 && d->dev->refs == 2); return quiesced; }
+static void nv_rs_drm_retire_leaked_revokers(struct nv_rs_drm_device *d) { assert(step++ == 1 && d->dev->refs == 2); retired++; }
+static void drm_dev_put(struct drm_device *d) { assert(step >= 2); d->refs--; }
+static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *d) { (void)d; destroyed++; }
+#define pr_err(...) (leaks++)
+%s
+int main(void) {
+    struct drm_device dev;
+    struct nv_rs_drm_device nv = { 1, &dev };
+    for (int ok = 0; ok < 2; ok++) {
+        dev.refs = 2; step = 0; leaks = 0; quiesced = ok;
+        nv_rs_drm_drop_unplugged(&nv, &dev);
+        assert(dev.refs == !ok && leaks == !ok && retired == ok + 1 && !destroyed);
+    }
+    nv_rs_drm_drop_unplugged(&nv, NULL);
+    assert(destroyed == 1 && retired == 2);
+    return 0;
+}
+"""
+
+
 class DrmTeardownBlocksLateCommits(unittest.TestCase):
     """No commit may attach a framebuffer after the leaked-device revoker walk (CodeRabbit EJ8Hr)."""
 
@@ -1852,9 +1881,18 @@ class DrmTeardownBlocksLateCommits(unittest.TestCase):
         drm = SRC.read_text()
         self.assertIn(".atomic_commit = nv_rs_atomic_commit,", drm)
         self.assertNotIn(".atomic_commit = drm_atomic_helper_commit", drm)
-        for name in ("nv_rs_drm_destroy_device", "nv_rs_drm_cb_gpu_remove"):
+        destroy = func(drm, "nv_rs_drm_destroy_device")
+        self.assertLess(destroy.index("drm_dev_unplug("), destroy.index("nv_rs_drm_retire_leaked_revokers("))
+        # GPU removal and the placeholder replacement unplug first, then share one drop path.
+        self.assertIn("drm_dev_unplug(dev);", func(drm, "nv_rs_drm_unplug_locked"))
+        for name, dev in (("nv_rs_drm_cb_gpu_remove", "found, dev"),
+                          ("nv_rs_drm_register_gpu", "placeholder, placeholder_dev")):
             body = func(drm, name)
-            self.assertLess(body.index("drm_dev_unplug("), body.index("nv_rs_drm_retire_leaked_revokers("), name)
+            self.assertLess(body.index(f"nv_rs_drm_unplug_locked({dev});"),
+                            body.index(f"nv_rs_drm_drop_unplugged({dev});"), name)
+            self.assertNotIn("drm_dev_put(placeholder_dev)", body)
+        for name in ("nv_rs_drm_destroy_device", "nv_rs_drm_drop_unplugged"):
+            body = func(drm, name)
             # Both quiesce outcomes: a failed shutdown can leave an fb in plane state only.
             self.assertEqual(body.count("nv_rs_drm_retire_leaked_revokers("), 1, name)
             self.assertRegex(body, r"= nv_rs_drm_quiesce_crtcs\(\w+\);\s*nv_rs_drm_retire_leaked_revokers\(\w+\);",
@@ -1863,6 +1901,9 @@ class DrmTeardownBlocksLateCommits(unittest.TestCase):
         self.assertRegex(walk, r"drm_for_each_plane\(plane, nv_dev->dev\) \{\s*\(void\)drm_modeset_lock\("
                                r"&plane->mutex, NULL\);\s*if \(plane->state\)")
         self.assertNotIn("drm_modeset_lock_all", walk)
+
+    def test_unplugged_device_keeps_its_list_reference_until_quiesced(self):
+        self._run(DROP_HARNESS, func(SRC.read_text(), "nv_rs_drm_drop_unplugged"))
 
     def test_cancelled_event_sent_now_not_armed(self):
         # CodeRabbit EKBi8: a cancelled flip must not wait for a vblank that may never come.
