@@ -30,6 +30,7 @@ import array
 import ctypes
 import glob
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -981,7 +982,9 @@ def check_nvml_clocks_pstate_util(nv, st):
         raise RuntimeError(f"utilization out of range gpu={u.gpu} mem={u.memory}")
     parts.append(f"util gpu={u.gpu}% mem={u.memory}%")
     fan = nv.uint("nvmlDeviceGetFanSpeed", required=False)
-    parts.append(f"fan={fan}%" if fan is not None else "fan=NOT_SUPPORTED(ok)")
+    if fan is not None and fan > 100:
+        raise RuntimeError(f"fan speed {fan}% out of range")
+    parts.append(f"fan={fan}%" if fan is not None else "fan=NOT_SUPPORTED(informational, not a SKIP)")
     return skip_if_unsupported(" ".join(parts), missing)
 
 
@@ -1020,6 +1023,8 @@ def require_same_gpu(st, cuda_busid):
 
 def check_nvml_power(nv, st):
     use = nv.uint("nvmlDeviceGetPowerUsage", required=False)
+    if use is not None and use > 2_000_000:  # mW: 2 kW is beyond any board
+        raise RuntimeError(f"power usage {use} mW implausible")
     mn, mx = ctypes.c_uint(), ctypes.c_uint()
     if use is None or not nv.opt("nvmlDeviceGetPowerManagementLimitConstraints", nv.h, ctypes.byref(mn), ctypes.byref(mx)):
         raise Skip(f"usage={use} NOT_SUPPORTED: power usage or limit constraints (not checked)")
@@ -1032,17 +1037,20 @@ def check_nvml_power(nv, st):
     if not (0 < mn.value <= orig <= mx.value):
         raise RuntimeError(f"power {src_name} {orig} mW outside constraints [{mn.value}, {mx.value}]")
     note = f"usage={use}mW {src_name}={orig}mW constraints=[{mn.value},{mx.value}]"
-    target = max(mn.value, orig - 2000) if orig > mn.value else min(mx.value, orig + 2000)
+    target = max(mn.value, orig - 2000)
+    if abs(target - orig) <= 1000:  # too close to the minimum for a distinguishable step: try upward
+        target = min(mx.value, orig + 2000)
     if abs(target - orig) <= 1000 or lim is None or os.environ.get("GA10X_ALLOW_POWER_LIMIT_TEST") != "1":
         # the readback tolerance is 1000 mW: a smaller step cannot be told apart from a no-op setter
         reason = "range<=1000mW" if abs(target - orig) <= 1000 else ("no_pm_limit" if lim is None else "read-only")
         raise Skip(note + f" set=skipped({reason}): no set/readback round trip")
     require_same_gpu(st, cuda_ordinal0_busid(CU()))  # never mutate a GPU other than the compute target
-    err, changed = None, True  # changed: the setter may have taken effect; the restore runs unless it reported NOT_SUPPORTED
+    err, changed = None, True  # changed: the setter took effect (or its status is unknown); a refused setter changed nothing
     try:
         rc = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(target))
+        if rc:
+            changed = False  # refused: the limit never moved, nothing to restore
         if rc == NVML_NOT_SUPPORTED:
-            changed = False
             raise Skip(note + " set=NOT_SUPPORTED: no set/readback round trip")
         if rc:
             raise NvmlError("nvmlDeviceSetPowerManagementLimit", rc, "unexpected")
@@ -1059,7 +1067,7 @@ def check_nvml_power(nv, st):
                 back = nv.uint("nvmlDeviceGetPowerManagementLimit")
             except Exception as e:  # keep the restore status and the first error in the report
                 raise RuntimeError(f"cannot read back the power limit after restore (want {orig} mW, restore rc={r2}): {e} (original error: {err})") from e
-            if back != orig:
+            if r2 or back != orig:
                 raise RuntimeError(f"FAILED TO RESTORE power limit: want {orig} mW restore rc={r2} got {back} mW (original error: {err})")
     if err:
         raise err
@@ -1100,6 +1108,8 @@ def check_hwmon_if_nvdriver(nv, st):
 def check_hwmon(nv, st):
     bdf = st.get("busid", "")
     d = find_hwmon(bdf)
+    if not d and not os.path.isdir("/sys/class/hwmon"):
+        raise Skip("kernel has no hwmon class (CONFIG_HWMON off): nvidia_rs compiles its hwmon node out")
     if not d:
         raise RuntimeError("no /sys/class/hwmon/hwmon* with name == nvdriver" + (f" bound to {bdf}" if bdf else ""))
 
@@ -1112,8 +1122,11 @@ def check_hwmon(nv, st):
     ints = {f: int(rd(f)) for f in ("temp1_input", "temp1_max", "temp1_crit", "power1_average", "power1_cap",
                                     "in0_input", "gpc_clock_mhz", "mem_clock_mhz", "gpu_util_pct", "mem_util_pct")}
     pstate = rd("pstate")
-    if not pstate:
-        raise RuntimeError("pstate is empty")
+    if not re.fullmatch(r"P(?:\d|1[0-5])", pstate):
+        raise RuntimeError(f"pstate {pstate!r} is not P0..P15")
+    for f in ("power1_average", "in0_input", "gpc_clock_mhz", "mem_clock_mhz"):
+        if ints[f] < 0:
+            raise RuntimeError(f"{f}={ints[f]} negative")
     if not 0 < ints["temp1_input"] < 120000:
         raise RuntimeError(f"temp1_input={ints['temp1_input']} mC implausible")
     for f in ("temp1_max", "temp1_crit", "power1_cap"):

@@ -404,6 +404,9 @@ def unsupported_rows_cases():
                 return 0
             if self.mode == "refuse_restore" and len(self.sets) == 2:
                 return 4
+            if self.mode == "rc_restore" and len(self.sets) == 2:  # status says failed although the value reads back
+                self.cur = v.value
+                return 999
             self.cur = v.value
             return 0
     os.environ["GA10X_ALLOW_POWER_LIMIT_TEST"] = "1"
@@ -419,7 +422,7 @@ def unsupported_rows_cases():
             raise AssertionError("setter exception swallowed")
         nv = RNv("ok")
         must("verified" in m.check_nvml_power(nv, {}) and nv.sets == [198000, 200000] and nv.cur == 200000, nv.sets)
-        for mode, text in (("noop", "the limit reads"), ("refuse_restore", "FAILED TO RESTORE")):
+        for mode, text in (("noop", "the limit reads"), ("refuse_restore", "FAILED TO RESTORE"), ("rc_restore", "FAILED TO RESTORE")):
             nv = RNv(mode)
             try:
                 m.check_nvml_power(nv, {})
@@ -427,6 +430,28 @@ def unsupported_rows_cases():
                 must(text in str(e), (mode, e))
             else:
                 raise AssertionError(f"power {mode} passed")
+        # limit 100500 with minimum 100000: the downward step is too small, the upward one is used
+        nv = RNv("ok"); nv.cur = 100500
+        m.check_nvml_power(nv, {})
+        must(nv.sets == [102500, 100500], nv.sets)
+        # a refused setter changed nothing: no restore call, no false "FAILED TO RESTORE"
+        nv = PNv(4)
+        try:
+            m.check_nvml_power(nv, {})
+        except Exception as e:
+            must("FAILED TO RESTORE" not in str(e) and len(nv.sets) == 1, (e, nv.sets))
+        else:
+            raise AssertionError("refused setter passed")
+        # a different GPU is never mutated
+        m.require_same_gpu = om[0]
+        nv = RNv("ok")
+        try:
+            m.check_nvml_power(nv, {"busid": "0000:01:00.0"})
+        except RuntimeError:
+            must(nv.sets == [], nv.sets)
+        else:
+            raise AssertionError("mutated a GPU that is not the compute target")
+        m.require_same_gpu = lambda *a: None
         nv = PNv(m.NVML_NOT_SUPPORTED)
         try:
             m.check_nvml_power(nv, {})
@@ -439,18 +464,85 @@ def unsupported_rows_cases():
         os.environ.pop("GA10X_ALLOW_POWER_LIMIT_TEST", None)
 
 
+def child_result_cases():
+    import subprocess
+    class FG:
+        cu = None
+    def cp(rc, out):
+        return subprocess.CompletedProcess([], rc, out, "")
+    orig = m.run_child
+    try:
+        m.run_child = lambda a, timeout=120: cp(1, "RC_FAULT_700")
+        try:
+            m.check_rc_fault_and_recovery(FG())
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("fault child rc ignored")
+        m.run_child = lambda a, timeout=120: cp(0, "nothing")
+        try:
+            m.check_rc_fault_and_recovery(FG())
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("fault marker ignored")
+        cu = FakeCU()
+        g = FakeG(cu)
+        for res in (cp(1, "IPC_CHILD_OK"), cp(0, "no marker")):
+            m.run_child = lambda a, timeout=120, r=res: r
+            try:
+                m.check_ipc(g)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("ipc child result ignored")
+    finally:
+        m.run_child = orig
+
+
 def verdict_cases():
     import io, contextlib, sys
+    # a FAIL row from a check, and a requested lane that only skipped, each fail the run
+    class FNv:
+        def shutdown(self): pass
+    def fail_check(nv, st):
+        raise RuntimeError("stub fail")
+    def skip_check(nv, st):
+        raise m.Skip("stub skip")
+    def noop(*a, **k): return "ok"
+    def mainrun(checks, argv):
+        saved = (m.Nvml, m.Gpu, m.require_vm, sys.argv, m.check_nvml_identity, m.check_nvml_pcie, m.check_nvml_memory,
+                 m.check_nvml_clocks_pstate_util, m.check_nvml_thermal, m.check_nvml_power, m.nvdriver_loaded, m.check_proc)
+        m.Nvml, m.Gpu, m.require_vm, sys.argv = FNv, (lambda: (_ for _ in ()).throw(RuntimeError("no gpu"))), (lambda: None), argv
+        (m.check_nvml_identity, m.check_nvml_pcie, m.check_nvml_memory, m.check_nvml_clocks_pstate_util,
+         m.check_nvml_thermal, m.check_nvml_power) = checks
+        m.nvdriver_loaded, m.check_proc = (lambda *a: False), noop
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                rc = m.main()
+        finally:
+            (m.Nvml, m.Gpu, m.require_vm, sys.argv, m.check_nvml_identity, m.check_nvml_pcie, m.check_nvml_memory,
+             m.check_nvml_clocks_pstate_util, m.check_nvml_thermal, m.check_nvml_power, m.nvdriver_loaded, m.check_proc) = saved
+        return rc, out.getvalue()
+    rc, o = mainrun((noop, noop, noop, noop, noop, skip_check), ["ga10x", "--allow-power-limit-test"])
+    must(rc == 1 and "nvml_power_limit_roundtrip_requested_not_run" in o, (rc, o))
+    os.environ.pop("GA10X_ALLOW_POWER_LIMIT_TEST", None)
+    rc, o = mainrun((fail_check, noop, noop, noop, noop, skip_check), ["ga10x"])
+    must(rc == 1 and "nvml_identity_pci" in o.split("GA10X_CORE_PARITY_FAIL")[-1], (rc, o))
+    must("cuda_context_ptx_jit" in o, o)
     def boom(*a, **k):
         raise RuntimeError("stub")
     saved = (m.Nvml, m.Gpu, m.require_vm, sys.argv)
     m.Nvml, m.Gpu, m.require_vm, sys.argv = boom, boom, lambda: None, ["ga10x"]
+    old_loaded, m.nvdriver_loaded = m.nvdriver_loaded, (lambda *a: False)  # never read a live hwmon node from the host
     out = io.StringIO()
     try:
         with contextlib.redirect_stdout(out):
             rc = m.main()
     finally:
         m.Nvml, m.Gpu, m.require_vm, sys.argv = saved
+        m.nvdriver_loaded = old_loaded
     must(rc == 1 and "GA10X_CORE_PARITY_FAIL" in out.getvalue() and "GA10X_CORE_PARITY_PASS" not in out.getvalue(), (rc, out.getvalue()))
 
 
@@ -507,6 +599,7 @@ def main():
     nvml_cases()
     vm_guard_cases()
     unsupported_rows_cases()
+    child_result_cases()
     verdict_cases()
     print("ga10x_core_parity cleanup: ok")
 
