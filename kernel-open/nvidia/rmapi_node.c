@@ -1362,8 +1362,11 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
     const char *reg_dwords = NULL;
     const char *reg_dwords_per_dev = NULL;
     u32 enable_msi = nv_rs_registry_msi_options(&reg_dwords, &reg_dwords_per_dev);
+    u32 rtd3_mode = 3, rtd3_threshold = 200;
 #ifndef NV_RS_PCI_TEST_EDU
     u32 enable_gpu_fw = nv_rs_ga10x_gsp_enabled() ? 1u : 0u;
+
+    nv_rs_rtd3_params(&rtd3_mode, &rtd3_threshold);
 #else
     u32 enable_gpu_fw = 1u;
 #endif
@@ -1386,8 +1389,8 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
                "PreserveVideoMemoryAllocations: 0\n"
                "EnableS0ixPowerManagement: 0\n"
                "S0ixPowerManagementVideoMemoryThreshold: 256\n"
-               "DynamicPowerManagement: 3\n"
-               "DynamicPowerManagementVideoMemoryThreshold: 200\n"
+               "DynamicPowerManagement: %u\n"
+               "DynamicPowerManagementVideoMemoryThreshold: %u\n"
                "RegisterPCIDriver: 1\n"
                "EnableResizableBar: 1\n"
                "EnableGpuFirmware: %u\n"
@@ -1403,6 +1406,7 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
                "ExcludedGpus: \"\"\n",
                enable_msi,
                nv_rs_unpriv_profiling() ? 0u : 1u,
+               rtd3_mode, rtd3_threshold,
                enable_gpu_fw,
                reg_dwords ? reg_dwords : "",
                reg_dwords_per_dev ? reg_dwords_per_dev : "");

@@ -81,6 +81,12 @@ module_param_named(NVreg_DynamicPowerManagementVideoMemoryThreshold,
 MODULE_PARM_DESC(NVreg_DynamicPowerManagementVideoMemoryThreshold,
                  "RTD3 video memory threshold in MiB (max 1024): client VRAM use above it keeps the GPU in D0; below it too, as this driver cannot save VRAM");
 
+void nv_rs_rtd3_params(u32 *mode, u32 *vram_threshold_mib)
+{
+    *mode = dynamic_power_management;
+    *vram_threshold_mib = dynamic_power_management_vram_threshold;
+}
+
 /* Runtime-PM steps probe took (nv_rs_gpu_owner rtd3_flags); remove undoes exactly these. */
 #define NV_RS_RTD3_PUT        (1u << 0) /* probe's usage reference dropped, autosuspend on */
 #define NV_RS_RTD3_ALLOWED    (1u << 1) /* pm_runtime_allow (nv_allow_runtime_suspend) */
