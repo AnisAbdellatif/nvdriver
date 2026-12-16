@@ -9517,7 +9517,7 @@ static bool nv_rs_modeset_file_is_owner(struct nv_rs_modeset_file *f, u32 device
 	mutex_lock(&f->lock);
 	dev = nv_rs_modeset_find_device_locked(f, device_handle);
 	owner = dev && (nv_rs_modeset_is_owner_locked(f, dev) ||
-			nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 3u /* SUB_OWNER */));
+			nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->table_index, 3u /* SUB_OWNER */));
 	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	return owner;

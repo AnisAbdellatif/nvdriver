@@ -221,26 +221,25 @@ class ProcfsPowerTest(unittest.TestCase):
         accessor = re.search(r"(?ms)^void nv_rs_rtd3_params\(.*?^}\n", pci).group()
         show = re.search(r"(?ms)^static int nv_rs_proc_params_show\(.*?^}\n", SOURCE.read_text()).group()
         fixture = """
-#include <stdint.h>
-#include <stdio.h>
-typedef uint32_t u32;
-struct seq_file { int unused; };
-#define seq_printf(m, ...) ((void)(m), printf(__VA_ARGS__))
+#define NV_RS_PROCFS_PARAMS_FIXTURE
+#include "procfs_params.h"
+#define seq_file _IO_FILE
 static unsigned int dynamic_power_management = 1, dynamic_power_management_vram_threshold = 77;
-static int nv_rs_ga10x_gsp_enabled(void) { return 0; }
-static int nv_rs_unpriv_profiling(void) { return 0; }
+static bool nv_rs_unpriv_profiling(void) { return false; }
+static bool nv_rs_nvlink_enabled(void) { return true; }
+static bool nv_rs_pci_resizable_bar_enabled(void) { return true; }
 static u32 nv_rs_registry_msi_options(const char **a, const char **b) { (void)a; (void)b; return 1; }
-""" + accessor + show + "int main(void) { struct seq_file m; return nv_rs_proc_params_show(&m, 0); }\n"
+""" + accessor + show + "int main(void) { return nv_rs_proc_params_show(stdout, 0); }\n"
         with tempfile.TemporaryDirectory() as tmp:
             src, binary = Path(tmp) / "params.c", Path(tmp) / "params"
             src.write_text(fixture)
-            subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", src, "-o", binary],
-                           check=True, timeout=60)
+            subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", f"-I{SOURCE.parent}", src,
+                            "-o", binary], check=True, timeout=60)
             lines = subprocess.run([binary], check=True, timeout=5, capture_output=True, text=True).stdout.splitlines()
         self.assertIn("DynamicPowerManagement: 1", lines)
         self.assertIn("DynamicPowerManagementVideoMemoryThreshold: 77", lines)
         # the values around the two are still in order
-        self.assertIn("EnableGpuFirmware: 0", lines)
+        self.assertIn("EnableResizableBar: 1", lines)
         self.assertIn("RmProfilingAdminOnly: 1", lines)
 
 
