@@ -3165,6 +3165,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			list_del_init(&entry->link);
 	}
 	mutex_unlock(&nv_rs_kms_lock);
+	/* With h_client gone kms_free_memory_entry() cannot confirm the frees of a DMA-mapped
+	 * entry and queues it here; the confirmed root FREE is that confirmation. */
+	if (client_freed)
+		kms_release_retained_mem_list(&dev->retained_mem_list);
 	if (dev->rm_open) {
 		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
 		dev->rm_open = false;

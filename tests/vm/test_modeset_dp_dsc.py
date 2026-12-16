@@ -2479,8 +2479,9 @@ static inline void list_del_init(struct list_head *e) {{
 static inline void list_splice_init(struct list_head *l, struct list_head *h) {{
     while (l->next && l->next != l) {{ struct list_head *e = l->next; list_del_init(e); list_add_tail(e, h); }}
 }}
+static u32 released_mem;
 static inline void kms_release_retained_mem_list(struct list_head *l) {{ /* frees in the driver */
-    while (l->next && l->next != l) list_del_init(l->next);
+    while (l->next && l->next != l) {{ list_del_init(l->next); released_mem++; }}
 }}
 static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
@@ -2608,7 +2609,8 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h
     (void)d; (void)f; (void)h; (void)a;
 }}
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
-    (void)d; (void)e;
+    if (d->h_client == 0U) /* as the driver: a DMA-mapped entry whose RM free is unconfirmed */
+        list_add_tail(&e->link, &d->retained_mem_list);
 }}
 static void iounmap(void __iomem *p) {{ (void)p; log_ev_push(EV_IOUNMAP, 0U); }}
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{
@@ -2692,6 +2694,7 @@ static struct nv_rs_kms_device *make_dev(u32 *bar0, u32 *pb) {{
     INIT_LIST_HEAD(&d->link);
     INIT_LIST_HEAD(&d->closing_link);
     INIT_LIST_HEAD(&d->mem_list);
+    INIT_LIST_HEAD(&d->retained_mem_list);
     d->session_retention = calloc(1, sizeof(*d->session_retention));
     assert(d->session_retention != NULL);
     d->refcount = 1U;
@@ -2723,7 +2726,10 @@ int main(void) {{
     d1->heads[0].hw_active = true;
     d1->heads[0].hw_dsc_enabled = true;
     d1->heads[0].hw_dpy_id = 0x2000U;
+    static struct nv_rs_kms_mem_entry left;
+    list_add_tail(&left.link, &d1->mem_list);
     kms_close_device(d1);
+    assert(released_mem == 1U && list_empty(&left.link)); /* not lost on the freed device's list */
     assert(ev_n == 5U);
     assert(ev_log[0] == EV_CORE_DETACH && ev_arg[0] == 1U);
     assert(ev_log[1] == EV_IOUNMAP);
