@@ -302,7 +302,6 @@ pub fn ad10x_db_580(implementation: u32) -> Option<&'static [(u32, Eng)]> {
 pub fn ad10x_580_has_sec2(implementation: u32) -> bool {
     ad10x_db_580(implementation).is_some_and(|db| db.iter().any(|&(_, e)| matches!(e, Eng::Sec2)))
 }
-
 #[cfg(test)]
 #[path = "class_list_gmc_tests.rs"]
 mod tests;
