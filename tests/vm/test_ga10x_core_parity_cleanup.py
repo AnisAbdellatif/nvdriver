@@ -368,7 +368,7 @@ def nvml_hwmon_staging_cases():
     try:
         m.check_graph(g)
     except m.Skip:
-        raise AssertionError("cleanup failure hidden by Skip")
+        raise AssertionError("cleanup failure hidden by Skip") from None
     except RuntimeError as e:
         must("cleanup failed" in str(e), e)
     # hwmon applies to the nvdriver arm only: stock is a SKIP, not a FAIL
