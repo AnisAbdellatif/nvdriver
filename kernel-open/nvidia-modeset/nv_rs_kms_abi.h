@@ -308,6 +308,7 @@ struct nv_rs_kms_ops {
 	void (*release_issuer_permissions)(u64 issuer_id);
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
+	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
 
 	/* Appended last so every older slot keeps its offset. Retries the Core head
 	 * detach of every head still scanning; 0 only when all are confirmed. Frees nothing. */
