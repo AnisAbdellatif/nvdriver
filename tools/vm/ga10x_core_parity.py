@@ -1045,14 +1045,17 @@ def check_nvml_power(nv, st):
         reason = "range<=1000mW" if abs(target - orig) <= 1000 else ("no_pm_limit" if lim is None else "read-only")
         raise Skip(note + f" set=skipped({reason}): no set/readback round trip")
     require_same_gpu(st, cuda_ordinal0_busid(CU()))  # never mutate a GPU other than the compute target
-    err, changed = None, True  # changed: the setter took effect (or its status is unknown); a refused setter changed nothing
+    err, changed = None, True  # changed: the setter took effect (or its status is unknown); a failing setter that left the original limit needs no restore
     try:
         rc = nv.raw("nvmlDeviceSetPowerManagementLimit", nv.h, ctypes.c_uint(target))
-        if rc:
-            changed = False  # refused: the limit never moved, nothing to restore
         if rc == NVML_NOT_SUPPORTED:
+            changed = False
             raise Skip(note + " set=NOT_SUPPORTED: no set/readback round trip")
         if rc:
+            try:  # a failing status does not prove the limit stayed: nothing to restore only if it reads back as the original
+                changed = nv.uint("nvmlDeviceGetPowerManagementLimit") != orig
+            except Exception:
+                changed = True
             raise NvmlError("nvmlDeviceSetPowerManagementLimit", rc, "unexpected")
         now = nv.uint("nvmlDeviceGetPowerManagementLimit")
         if abs(now - target) > 1000 or now == orig:

@@ -269,9 +269,23 @@ def vm_guard_cases():
     # --help works anywhere; a real run on a non-VM host exits non-zero before any CUDA/NVML call
     r = subprocess.run([sys.executable, m.__file__, "--help"], capture_output=True, text=True, timeout=60, check=False)
     must(r.returncode == 0, r)
-    if not m.in_vm():
-        r = subprocess.run([sys.executable, m.__file__], capture_output=True, text=True, timeout=60, check=False)
-        must(r.returncode != 0 and "outside a VM" in r.stderr and "CHECK" not in r.stdout, r)
+    # in-process (never the real tool on this host): with in_vm false main() and the child modes exit before any
+    # NVML/CUDA/child entry point is reached
+    def reached(*a, **k):
+        raise AssertionError("a GPU entry point was reached outside a VM")
+    saved = (m.in_vm, m.Nvml, m.Gpu, m.child_main, sys.argv)
+    m.in_vm, m.Nvml, m.Gpu, m.child_main = (lambda: False), reached, reached, reached
+    try:
+        for argv in (["ga10x"], ["ga10x", "--child", "rc-fault"], ["ga10x", "--allow-power-limit-test"]):
+            sys.argv = argv
+            try:
+                m.main()
+            except SystemExit as e:
+                must(isinstance(e.code, str) and "outside a VM" in e.code, e.code)
+            else:
+                raise AssertionError(f"{argv} ran outside a VM")
+    finally:
+        m.in_vm, m.Nvml, m.Gpu, m.child_main, sys.argv = saved
 
 
 def unsupported_rows_cases():
@@ -405,6 +419,9 @@ def unsupported_rows_cases():
                 return 0
             if self.mode == "refuse_restore" and len(self.sets) == 2:
                 return 4
+            if self.mode == "rc_set" and len(self.sets) == 1:  # the setter applied the value but reports a failure
+                self.cur = v.value
+                return 999
             if self.mode == "rc_restore" and len(self.sets) == 2:  # status says failed although the value reads back
                 self.cur = v.value
                 return 999
@@ -435,6 +452,13 @@ def unsupported_rows_cases():
         nv = RNv("ok"); nv.cur = 100500
         m.check_nvml_power(nv, {})
         must(nv.sets == [102500, 100500], nv.sets)
+        nv = RNv("rc_set")
+        try:
+            m.check_nvml_power(nv, {})
+        except Exception as e:
+            must("nvmlReturn=999" in str(e) and nv.sets == [198000, 200000] and nv.cur == 200000, (e, nv.sets, nv.cur))
+        else:
+            raise AssertionError("failing setter passed")
         # a refused setter changed nothing: no restore call, no false "FAILED TO RESTORE"
         nv = PNv(4)
         try:
@@ -467,38 +491,104 @@ def unsupported_rows_cases():
 
 def child_result_cases():
     import subprocess
-    class FG:
-        cu = None
     def cp(rc, out):
         return subprocess.CompletedProcess([], rc, out, "")
+    FAULT_OK, VEC_OK = cp(0, "RC_FAULT_700"), cp(0, "VEC_ADD_CHILD_OK")
+    cu = FakeCU()
+    g = FakeG(cu)
+    g.d2h = lambda p, n: b"".join((i * 7 + 3 + m.IPC_PRE_INCS + 1).to_bytes(4, "little") for i in range(n // 4))
     orig = m.run_child
+    def seq(*res):
+        it = iter(res)
+        return lambda a, timeout=120: next(it)
+    def want(fn, text):
+        try:
+            fn(g)
+        except RuntimeError as e:
+            must(text in str(e), (text, str(e)))
+        else:
+            raise AssertionError(f"expected failure containing {text!r}")
     try:
-        m.run_child = lambda a, timeout=120: cp(1, "RC_FAULT_700")
-        try:
-            m.check_rc_fault_and_recovery(FG())
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("fault child rc ignored")
-        m.run_child = lambda a, timeout=120: cp(0, "nothing")
-        try:
-            m.check_rc_fault_and_recovery(FG())
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("fault marker ignored")
-        cu = FakeCU()
-        g = FakeG(cu)
+        # each child result is judged on its own: the other one is good
+        m.run_child = seq(cp(1, "RC_FAULT_700"), VEC_OK)
+        want(m.check_rc_fault_and_recovery, "fault child did not get")
+        m.run_child = seq(cp(0, "nothing"), VEC_OK)
+        want(m.check_rc_fault_and_recovery, "fault child did not get")
+        m.run_child = seq(FAULT_OK, cp(1, "VEC_ADD_CHILD_OK"))
+        want(m.check_rc_fault_and_recovery, "fresh process vec_add")
+        m.run_child = seq(FAULT_OK, cp(0, "nothing"))
+        want(m.check_rc_fault_and_recovery, "fresh process vec_add")
         for res in (cp(1, "IPC_CHILD_OK"), cp(0, "no marker")):
-            m.run_child = lambda a, timeout=120, r=res: r
-            try:
-                m.check_ipc(g)
-            except RuntimeError:
-                pass
-            else:
-                raise AssertionError("ipc child result ignored")
+            m.run_child = seq(res)
+            want(m.check_ipc, "IPC child failed")
+        m.run_child = seq(cp(0, "IPC_CHILD_OK"))
+        must("cuIpcGet" in m.check_ipc(g), "good ipc child rejected")
     finally:
         m.run_child = orig
+
+
+def hwmon_value_cases():
+    import tempfile
+    base = {"temp1_input": 40000, "temp1_max": 90000, "temp1_crit": 95000, "power1_average": 1, "power1_cap": 2,
+            "in0_input": 1, "gpc_clock_mhz": 1, "mem_clock_mhz": 1, "gpu_util_pct": 1, "mem_util_pct": 1, "pstate": "P8"}
+    orig_find = m.find_hwmon
+    with tempfile.TemporaryDirectory() as t:
+        m.find_hwmon = lambda bdf="": t
+        try:
+            def run(**over):
+                for k, v in {**base, **over}.items():
+                    open(os.path.join(t, k), "w").write(f"{v}\n")
+                return m.check_hwmon(None, {})
+            must("pstate=P8" in run(), "valid node rejected")
+            for over, text in (({"pstate": "P32"}, "pstate"), ({"pstate": ""}, "pstate"), ({"gpc_clock_mhz": -1}, "negative"),
+                               ({"in0_input": -5}, "negative"), ({"gpu_util_pct": 101}, "out of range")):
+                try:
+                    run(**over)
+                except RuntimeError as e:
+                    must(text in str(e), (over, e))
+                else:
+                    raise AssertionError(f"hwmon {over} accepted")
+            # no hwmon class at all (CONFIG_HWMON off): Skip; a missing node on a kernel that has the class is a FAIL
+            m.find_hwmon = lambda bdf="": None
+            orig_isdir = m.os.path.isdir
+            m.os.path.isdir = lambda p: False if p == "/sys/class/hwmon" else orig_isdir(p)
+            try:
+                try:
+                    m.check_hwmon(None, {})
+                except m.Skip:
+                    pass
+                else:
+                    raise AssertionError("no hwmon class not skipped")
+                m.os.path.isdir = lambda p: True if p == "/sys/class/hwmon" else orig_isdir(p)
+                try:
+                    m.check_hwmon(None, {})
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError("missing node on a hwmon kernel passed")
+            finally:
+                m.os.path.isdir = orig_isdir
+        finally:
+            m.find_hwmon = orig_find
+    # NVML telemetry range checks
+    class T:
+        h = 0
+        def uint(self, name, *pre, required=True):
+            return {"nvmlDeviceGetFanSpeed": 4294967295, "nvmlDeviceGetPowerUsage": 4294967295}.get(name, 1)
+        def opt(self, name, *a):
+            if name == "nvmlDeviceGetPerformanceState":
+                a[1]._obj.value = 0
+            if name == "nvmlDeviceGetPowerManagementLimitConstraints":
+                a[2]._obj.value, a[3]._obj.value = 100000, 300000
+            return True
+        def call(self, name, *a): pass
+    for fn in (m.check_nvml_clocks_pstate_util, m.check_nvml_power):
+        try:
+            fn(T(), {})
+        except RuntimeError as e:
+            must("out of range" in str(e) or "implausible" in str(e), (fn.__name__, e))
+        else:
+            raise AssertionError(f"{fn.__name__} accepted an impossible value")
 
 
 def verdict_cases():
@@ -511,10 +601,12 @@ def verdict_cases():
     def skip_check(nv, st):
         raise m.Skip("stub skip")
     def noop(*a, **k): return "ok"
-    def mainrun(checks, argv):
+    def fail_check_g(g):
+        raise RuntimeError("stub cuda fail")
+    def mainrun(checks, argv, gpu=None):
         saved = (m.Nvml, m.Gpu, m.require_vm, sys.argv, m.check_nvml_identity, m.check_nvml_pcie, m.check_nvml_memory,
                  m.check_nvml_clocks_pstate_util, m.check_nvml_thermal, m.check_nvml_power, m.nvdriver_loaded, m.check_proc)
-        m.Nvml, m.Gpu, m.require_vm, sys.argv = FNv, (lambda: (_ for _ in ()).throw(RuntimeError("no gpu"))), (lambda: None), argv
+        m.Nvml, m.Gpu, m.require_vm, sys.argv = FNv, gpu or (lambda: (_ for _ in ()).throw(RuntimeError("no gpu"))), (lambda: None), argv
         (m.check_nvml_identity, m.check_nvml_pcie, m.check_nvml_memory, m.check_nvml_clocks_pstate_util,
          m.check_nvml_thermal, m.check_nvml_power) = checks
         m.nvdriver_loaded, m.check_proc = (lambda *a: False), noop
@@ -526,6 +618,35 @@ def verdict_cases():
             (m.Nvml, m.Gpu, m.require_vm, sys.argv, m.check_nvml_identity, m.check_nvml_pcie, m.check_nvml_memory,
              m.check_nvml_clocks_pstate_util, m.check_nvml_thermal, m.check_nvml_power, m.nvdriver_loaded, m.check_proc) = saved
         return rc, out.getvalue()
+    # all checks pass: exit 0 and the PASS banner (a wrong rc on the PASS path is caught)
+    class OkGpu:
+        name, sm, cu = "n", (8, 9), None
+        def close(self): pass
+    def ident(nv, st):
+        st.update(busid="0000:01:00.0", nvml_name="n")
+        return "ok"
+    names = ("check_vec_add", "check_fp64_int32_shfl", "check_streams_pinned", "check_async_alloc", "check_managed",
+             "check_graph", "check_vmm", "check_ipc", "check_rc_fault_and_recovery", "check_hwmon_if_nvdriver")
+    sv = {n: getattr(m, n) for n in names + ("require_same_gpu", "cuda_ordinal0_busid")}
+    try:
+        for n in names:
+            setattr(m, n, noop)
+        m.require_same_gpu, m.cuda_ordinal0_busid = (lambda *a: None), (lambda cu: "")
+        def run_ok(checks, argv):
+            old = m.Gpu
+            try:
+                r = mainrun(checks, argv, gpu=OkGpu)
+            finally:
+                m.Gpu = old
+            return r
+        rc, o = run_ok((ident, noop, noop, noop, noop, skip_check), ["ga10x"])
+        must(rc == 0 and "GA10X_CORE_PARITY_PASS" in o and "cuda_ctx_teardown" in o and "cuda_nvml_same_gpu" in o, (rc, o))
+        m.check_vmm = fail_check_g
+        rc, o = run_ok((ident, noop, noop, noop, noop, skip_check), ["ga10x"])
+        must(rc == 1 and "GA10X_CORE_PARITY_PASS" not in o, (rc, o))
+    finally:
+        for n, v in sv.items():
+            setattr(m, n, v)
     rc, o = mainrun((noop, noop, noop, noop, noop, skip_check), ["ga10x", "--allow-power-limit-test"])
     must(rc == 1 and "nvml_power_limit_roundtrip_requested_not_run" in o, (rc, o))
     os.environ.pop("GA10X_ALLOW_POWER_LIMIT_TEST", None)
@@ -601,6 +722,7 @@ def main():
     vm_guard_cases()
     unsupported_rows_cases()
     child_result_cases()
+    hwmon_value_cases()
     verdict_cases()
     print("ga10x_core_parity cleanup: ok")
 
