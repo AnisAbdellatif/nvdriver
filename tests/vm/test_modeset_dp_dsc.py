@@ -75,6 +75,7 @@ struct nv_rs_kms_device {
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
+    u32 dsc_pending_power_off_mask;
     u64 dsc_teardown_gen;
 };
 
@@ -1903,6 +1904,56 @@ def extract_function(source: str, signature: str) -> str:
     return source[start:source.index("\n}", start) + 2]
 
 
+# Fails a harness on a recursive lock or one taken against the order open -> owner -> f->lock ->
+# commit_lock -> nv_rs_kms_lock. Other locks (close_lock, conn_probe_lock) have no rank here.
+LOCK_ORDER = r"""
+static __thread const char *lo_held[8];
+static __thread int lo_n;
+static int lo_rank(const char *name) {
+    static const char *const order[] = {"kms_open_lock", "owner_lock", "f->lock", "commit_lock", "nv_rs_kms_lock"};
+    for (int i = 0; i < 5; i++)
+        if (strstr(name, order[i]))
+            return i;
+    return -1;
+}
+static inline void lo_lock(const char *name) {
+    for (int i = 0; i < lo_n; i++) {
+        assert(strcmp(lo_held[i], name) != 0);
+        assert(lo_rank(name) < 0 || lo_rank(lo_held[i]) < lo_rank(name));
+    }
+    assert(lo_n < 8);
+    lo_held[lo_n++] = name;
+}
+static inline void lo_unlock(const char *name) {
+    int i = lo_n;
+
+    while (i > 0 && strcmp(lo_held[i - 1], name) != 0)
+        i--;
+    assert(i > 0);
+    for (; i < lo_n; i++)
+        lo_held[i - 1] = lo_held[i];
+    lo_n--;
+}
+"""
+LOCK_STUBS = LOCK_ORDER + r"""
+static int nv_rs_kms_lock __attribute__((unused));
+#define mutex_lock(m) ((void)(m), lo_lock(#m))
+#define mutex_unlock(m) ((void)(m), lo_unlock(#m))
+"""
+
+
+def dp_mask_helpers(source):
+    """The helpers that access the DSC/power-off masks, each taking nv_rs_kms_lock itself."""
+    return "\n".join("static inline" + extract_function(source, sig + ")\n{")[len("static"):] for sig in (
+        "static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *dev",
+        "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev",
+        "static bool kms_dp_is_disconnected(const struct nv_rs_kms_device *dev, u32 dpy_id",
+        "static void kms_dp_clear_disconnected(struct nv_rs_kms_device *dev, u32 dpy_id",
+        "static bool kms_dp_has_pending_power_off(const struct nv_rs_kms_device *dev, u32 dpy_id",
+        "static void kms_dp_set_pending_power_off(struct nv_rs_kms_device *dev, u32 dpy_id,\n\t\t\t\t\t bool bump_gen",
+        "static void kms_dp_clear_pending_power_off(struct nv_rs_kms_device *dev, u32 dpy_id"))
+
+
 def detach_head_window(source):
     signature = "static bool kms_hw_detach_head_window(struct nv_rs_kms_device *dev, u32 head)\n{"
     defines = "\n".join(f"#ifndef {n}\n#define {n} {v}\n#endif" for n, v in (
@@ -1999,7 +2050,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static u64 kms_dp14_uncomp_cap_mbps("),
             extract_function(source, "static u64 kms_dp14_uncomp_cap_bps_margin("),
             extract_function(source, "static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *dev, u32 sink_bits,\n\t\t\t\t    u32 fec_bits, u32 fec_ready_bits)\n{"),
-            extract_function(source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"),
+            dp_mask_helpers(source),
             extract_function(source, "static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)\n{"),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
             extract_function(source, "static bool kms_train_dp_link_gsp("),
@@ -2032,7 +2083,7 @@ fn main() {{
     std::process::exit(unsafe {{ c_test_main() }});
 }}
 """
-        program = "\n\n".join([MOCK_HEADER, defines, structs, MOCK_PLANNER, *funcs, TEST_MAIN])
+        program = "\n\n".join([MOCK_HEADER, LOCK_STUBS, defines, structs, MOCK_PLANNER, *funcs, TEST_MAIN])
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             (tmp_path / "le.rs").symlink_to(LE_SOURCE)
@@ -2099,9 +2150,7 @@ fn main() {{
         mark_fn = extract_function(
             source, "static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *dev, u32 sink_bits,\n\t\t\t\t    u32 fec_bits, u32 fec_ready_bits)\n{"
         )
-        pending_fn = extract_function(
-            source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"
-        )
+        pending_fn = dp_mask_helpers(source)
         needs_quiesce_fn = extract_function(
             source, "static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)\n{"
         )
@@ -2118,6 +2167,7 @@ fn main() {{
         )
         harness = f"""
 {DISABLE_ORDER_HEADER}
+{LOCK_STUBS}
 {mark_fn}
 {pending_fn}
 {needs_quiesce_fn}
@@ -2352,9 +2402,7 @@ int main(void) {{
         mark_fn = extract_function(
             source, "static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *dev, u32 sink_bits,\n\t\t\t\t    u32 fec_bits, u32 fec_ready_bits)\n{"
         )
-        pending_fn = extract_function(
-            source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"
-        )
+        pending_fn = dp_mask_helpers(source)
         needs_quiesce_fn = extract_function(
             source, "static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)\n{"
         )
@@ -2368,7 +2416,9 @@ int main(void) {{
         close_fn = extract_function(source, "static void kms_close_device(")
         adopt_fn = extract_function(source, "static void kms_dp_adopt_retained_cleanups_locked(")
         log_dropped_fn = extract_function(source, "static void kms_dp_log_dropped_cleanup(u32 gpu_id, u32 sink, u32 fec, u32 fec_ready, u32 power_off)\n{")
-        settle_fn = extract_function(source, "static void kms_dp_settle_removed_gpu_locked(u32 gpu_id)\n{")
+        settle_fn = "\n".join(extract_function(source, sig) for sig in (
+            "static void kms_settle_removed_dev(struct nv_rs_kms_device *dev)\n{",
+            "static void kms_drop_retained_removed_locked(u32 gpu_id)\n{"))
         harness = f"""
 #include <assert.h>
 #include <stdbool.h>
@@ -2479,6 +2529,7 @@ struct nv_rs_kms_head_state {{
 }};
 struct nv_rs_kms_device {{
     bool gpu_removed;
+    int commit_lock;
     struct list_head link;
     struct list_head closing_link;
     u32 refcount;
@@ -2536,7 +2587,7 @@ static void log_ev_push(enum close_ev e, u32 arg) {{
 }}
 
 static int nv_rs_kms_open_lock;
-static int nv_rs_kms_lock;
+{LOCK_STUBS}
 static int nv_rs_kms_closing_lock;
 static LIST_HEAD(nv_rs_kms_devices);
 static LIST_HEAD(nv_rs_kms_closing_devices);
@@ -2545,8 +2596,6 @@ static LIST_HEAD(nv_rs_kms_retiring_sessions);
 static int nv_rs_kms_close_wq;
 static u64 nv_rs_retire_seq_gen = 0ULL;
 static u64 atomic64_inc_return(u64 *v) {{ return ++(*v); }}
-static void mutex_lock(int *m) {{ (void)m; }}
-static void mutex_unlock(int *m) {{ (void)m; }}
 static void mutex_destroy(int *m) {{ (void)m; }}
 static void ida_destroy(int *i) {{ (void)i; }}
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
@@ -2624,6 +2673,18 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {adopt_fn}
 {log_dropped_fn}
 {settle_fn}
+
+/* What nv_rs_ms_cb_remove does with them. */
+static void settle_gpu(u32 gpu_id) {{
+    struct nv_rs_kms_device *d;
+
+    list_for_each_entry(d, &nv_rs_kms_devices, link)
+        if (d->gpu_id == gpu_id && !d->gpu_removed) {{
+            kms_settle_removed_dev(d);
+            assert(d->gpu_removed);
+        }}
+    kms_drop_retained_removed_locked(gpu_id);
+}}
 
 static struct nv_rs_kms_device *make_dev(u32 *bar0, u32 *pb) {{
     struct nv_rs_kms_device *d = calloc(1, sizeof(*d));
@@ -2828,6 +2889,8 @@ int main(void) {{
         d7->heads[2].hw_dpy_id = 0x8000U;
         d7->heads[3].hw_detach_pending = true; /* Core detach not confirmed */
         d7->heads[3].hw_dpy_id = 0x0200U;
+        d7->heads[0].hw_dsc_enabled = true; /* dark since kms_quiesce_scanout: its link is torn down */
+        d7->heads[0].hw_dpy_id = 0x0100U;
         other->gpu_id = 0x20U;
         other->dsc_teardown_sink_mask = 0x0800U;
         gone->gpu_removed = true; /* an older instance with this gpu_id: never programmed */
@@ -2851,24 +2914,23 @@ int main(void) {{
 
         /* d7, then rs.  What a head may still scan is always left; the rest only when RM fails. */
         const u32 left[2][2][5] = {{
-            {{ {{ 0x10U, 0x2800U, 0x2400U, 0x2000U, 0xbe00U }}, {{ 0x10U, 0x4000U, 0U, 0U, 0x4000U }} }},
+            {{ {{ 0x10U, 0x2900U, 0x2500U, 0x2100U, 0xbe00U }}, {{ 0x10U, 0x4000U, 0U, 0U, 0x4000U }} }},
             {{ {{ 0x10U, 0x2000U, 0x2000U, 0x2000U, 0xa200U }}, {{ 0x10U, 0x4000U, 0U, 0U, 0x4000U }} }} }};
         u32 w = warns;
         drop_n = 0U;
-        kms_dp_settle_removed_gpu_locked(0x10U);
+        settle_gpu(0x10U);
         assert(warns == w + 2U && drop_n == 2U && memcmp(dropped, left[ok], sizeof(left[ok])) == 0);
         for (u32 ei = 0U; ei < ev_n; ei++)
             assert((ev_log[ei] == EV_DSC_TEARDOWN || ev_log[ei] == EV_PWR_OFF) &&
                    (ev_arg[ei] & (0x2000U | 0x8000U | 0x4000U | 0x0200U)) == 0U);
-        assert(ev_n == (ok ? 6U : 3U)); /* 0x0400, 0x0800 and 0x1000; power-off only after the teardown */
+        assert(ev_n == (ok ? 7U : 4U)); /* 0x0100, 0x0400, 0x0800 and 0x1000; power-off only after the teardown */
         assert(kms_dp_pending_dsc_mask(d7) == 0U && d7->dsc_pending_power_off_mask == 0U);
         assert(other->dsc_teardown_sink_mask == 0x0800U && gone->dsc_pending_power_off_mask == 0x4000U);
         assert(!nv_rs_retained_dsc_cleanups[0].active && nv_rs_retained_dsc_cleanups[1].sink_mask == 0x0400U);
         assert(rs->unquiesced_sink_mask == 0x4000U); /* still gates a reopen */
 
-        d7->gpu_removed = true;
         ev_n = 0U;
-        kms_dp_settle_removed_gpu_locked(0x10U); /* nothing is tried or logged twice */
+        settle_gpu(0x10U); /* nothing is tried or logged twice */
         assert(ev_n == 0U && drop_n == 2U);
         kms_close_device(d7);
         assert(ev_n == 1U && ev_log[0] == EV_IOUNMAP && !nv_rs_retained_dsc_cleanups[0].active);
@@ -2889,7 +2951,7 @@ int main(void) {{
         nv_rs_retained_dsc_cleanups[0].power_off_mask = 0x0400U;
         next->gpu_removed = true;
         w = warns; ev_n = 0U;
-        kms_dp_settle_removed_gpu_locked(0x10U);
+        settle_gpu(0x10U);
         assert(warns == w + 1U && ev_n == 0U && !nv_rs_retained_dsc_cleanups[0].active);
         INIT_LIST_HEAD(&nv_rs_kms_devices);
     }}
@@ -2918,9 +2980,7 @@ int main(void) {{
         mark_fn = extract_function(
             source, "static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *dev, u32 sink_bits,\n\t\t\t\t    u32 fec_bits, u32 fec_ready_bits)\n{"
         )
-        pending_fn = extract_function(
-            source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"
-        )
+        pending_fn = dp_mask_helpers(source)
         query_fn = extract_function(source, "static int kms_query_connectors(")
         harness = f"""
 #include <assert.h>
@@ -3264,8 +3324,9 @@ static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
 typedef pthread_mutex_t mutex_t;
 typedef pthread_mutex_t spinlock_t;
 typedef struct {{ pthread_mutex_t m; pthread_cond_t c; }} wq_t;
-#define mutex_lock(m) pthread_mutex_lock(m)
-#define mutex_unlock(m) pthread_mutex_unlock(m)
+{LOCK_ORDER}
+#define mutex_lock(m) (lo_lock(#m), pthread_mutex_lock(m))
+#define mutex_unlock(m) (lo_unlock(#m), pthread_mutex_unlock(m))
 #define mutex_init(m) pthread_mutex_init(m, NULL)
 #define mutex_destroy(m) pthread_mutex_destroy(m)
 #define ida_init(i) ((void)(i))
@@ -3329,6 +3390,7 @@ struct nv_rs_kms_head_state {{
 }};
 struct nv_rs_kms_device {{
     bool gpu_removed;
+    mutex_t commit_lock;
     struct list_head link;
     struct list_head closing_link;
     u32 refcount, gpu_id, h_client, num_heads;
@@ -3410,7 +3472,8 @@ static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_
 static bool nv_rs_modeset_is_owner_locked(struct nv_rs_modeset_file *f, struct nv_rs_kms_device_slot *s) {{ (void)f;(void)s; return true; }}
 static bool nv_rs_nvkms_perm_has(u64 f, u32 r, u32 p) {{ (void)f;(void)r;(void)p; return false; }}
 static int nv_rs_nvkms_dpy_attr_set(u32 r, u32 dpy, u32 attr, s64 val) {{ (void)r;(void)dpy;(void)attr;(void)val; return 0; }}
-static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ return d->dsc_teardown_sink_mask; }}
+static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *d) {{ return d->dsc_teardown_sink_mask; }}
+static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ return kms_dp_pending_dsc_mask_locked(d); }}
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 s, u32 f, u32 r) {{ d->dsc_teardown_sink_mask |= s | f | r; }}
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *h) {{ return h->hw_dsc_enabled || h->hw_detach_pending; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
@@ -3719,9 +3782,7 @@ int main(void) {{
         mark_fn = extract_function(
             source, "static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *dev, u32 sink_bits,\n\t\t\t\t    u32 fec_bits, u32 fec_ready_bits)\n{"
         )
-        pending_fn = extract_function(
-            source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"
-        )
+        pending_fn = dp_mask_helpers(source)
         cancel_pwr_fn = extract_function(source, "static void kms_dp_cancel_pending_power_off_locked(")
         needs_quiesce_fn = extract_function(
             source, "static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)\n{"
@@ -3963,6 +4024,7 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 
     return true;
 }}
 
+{LOCK_STUBS}
 {mark_fn}
 {pending_fn}
 {cancel_pwr_fn}
@@ -3973,7 +4035,11 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 
 {rollback_fn}
 {quiesce_enable_fn}
 {extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
+{extract_function(source, "static bool kms_win_wait_drained(void __iomem *win_ctrl, u32 put)")}
 {commit_fn}
+static void *late_win;
+static u32 late_put;
+#define kms_hw_commit_head(d, c) kms_hw_commit_head(d, c, &late_win, &late_put)
 
 int main(void) {{
     struct nv_rs_kms_device dev;

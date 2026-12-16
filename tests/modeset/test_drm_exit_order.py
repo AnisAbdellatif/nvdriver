@@ -138,11 +138,11 @@ QUIESCE_HARNESS = r"""
 typedef uint32_t u32;
 #define NV_RS_KMS_MAX_HEADS 4U
 static int locked;
-static void *nv_rs_kms_lock;
-#define mutex_lock(l) ((void)(l), locked++)
-#define mutex_unlock(l) ((void)(l), locked--)
+/* The push buffers and hw_* state belong to dev->commit_lock. */
+#define mutex_lock(l) (assert((l) == &dev->commit_lock), locked++)
+#define mutex_unlock(l) (assert((l) == &dev->commit_lock), locked--)
 struct nv_rs_kms_head_state { bool hw_active, hw_detach_pending, hw_scanout_live, hw_dsc_enabled; };
-struct nv_rs_kms_device { u32 h_client; bool gpu_removed; struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS]; };
+struct nv_rs_kms_device { u32 h_client; bool gpu_removed; int commit_lock; struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS]; };
 static u32 detach_ok_mask, detach_calls, win_ok_mask = ~0U, win_calls;
 static bool kms_hw_detach_head_window(struct nv_rs_kms_device *d, u32 h) {
     (void)d; assert(locked == 1); win_calls |= 1U << h; return (win_ok_mask >> h) & 1U;
@@ -240,9 +240,9 @@ typedef struct { int v; } atomic_t;
 #define up_read(x) (assert((x) == &nv_rs_drm_lifecycle_rwsem), lifecycle--)
 #define mutex_lock(x) (lock_log[lock_n++] = (x), locked++)
 #define mutex_unlock(x) (locked--)
-/* Sessions are marked holding nv_rs_kms_open_lock (outer, spans a close) and nv_rs_kms_lock. */
+/* The session list is walked holding at least nv_rs_kms_open_lock (outer, spans a close). */
 #define list_for_each_entry(pos, head, member) \
-    for (u32 _i = 0; _i < 3U && ((pos) = &devs[_i], assert(locked == 2), 1); _i++)
+    for (u32 _i = 0; _i < 3U && ((pos) = &devs[_i], assert(locked >= 1), 1); _i++)
 struct nv_rs_kms_head { atomic_t vblank_enabled; int vblank_irq_slot; };
 struct nv_rs_kms_device { u32 gpu_id; bool gpu_removed; struct nv_rs_kms_head heads[NV_RS_KMS_MAX_HEADS];
                           int hotplug_irq_slot; };
@@ -250,7 +250,7 @@ static struct nv_rs_kms_device devs[3] = {
     {1, false, {{{1}, 3}, {{1}, -1}}, 7}, {2, false, {{{1}, 4}, {{0}, -1}}, 8}, {1, false, {{{0}, -1}, {{1}, 5}}, -1}};
 static int lifecycle, locked, lock_n, nv_rs_kms_lock, nv_rs_kms_open_lock, nv_rs_kms_devices, nv_rs_drm_lifecycle_rwsem, drm_removed;
 static int *lock_log[16];
-static u32 unreg[8], unreg_n, settled, revoked;
+static u32 unreg[8], unreg_n, settled, dropped, revoked;
 /* Unregistering waits for in-flight callbacks: only the outer open_lock may be held. */
 static void nv_rs_modeset_unregister_irq_callback(u32 slot) { assert(locked == 1); unreg[unreg_n++] = slot; }
 static struct { void (*gpu_remove)(u32); } nv_rs_drm_cbs;
@@ -260,8 +260,10 @@ static void drm_remove(u32 id) {
     drm_removed++;
 }
 /* Pending display cleanup ends while the session may still reach RM: after DRM, before the mark. */
-static void kms_dp_settle_removed_gpu_locked(u32 id)
-{ assert(id == 1 && locked == 2 && drm_removed == 1 && !devs[0].gpu_removed && !devs[2].gpu_removed); settled++; }
+static void kms_settle_removed_dev(struct nv_rs_kms_device *d)
+{ assert(d->gpu_id == 1 && locked == 1 && drm_removed == 1 && !d->gpu_removed); d->gpu_removed = true; settled++; }
+static void kms_drop_retained_removed_locked(u32 id)
+{ assert(id == 1 && locked == 2 && devs[0].gpu_removed && devs[2].gpu_removed); dropped++; }
 /* BAR1 mappings go last: no new one can start once the mark is set, and the revoke may close a session. */
 static void kms_revoke_bar1(u32 id, bool include_static)
 { assert(id == 1 && include_static && locked == 0 && devs[0].gpu_removed && devs[2].gpu_removed); revoked++; }
@@ -269,7 +271,7 @@ static void kms_revoke_bar1(u32 id, bool include_static)
 int main(void) {
     nv_rs_drm_cbs.gpu_remove = drm_remove;
     nv_rs_ms_cb_remove(1);
-    assert(drm_removed == 1 && settled == 1 && revoked == 1 && locked == 0 && lifecycle == 0);
+    assert(drm_removed == 1 && settled == 2 && dropped == 1 && revoked == 1 && locked == 0 && lifecycle == 0);
     assert(lock_log[0] == &nv_rs_kms_open_lock && lock_log[1] == &nv_rs_kms_lock);
     for (int i = 2; i < lock_n; i++)
         assert(lock_log[i] == &nv_rs_kms_lock);
@@ -282,6 +284,142 @@ int main(void) {
             assert(devs[d].heads[h].vblank_irq_slot == -1 && devs[d].heads[h].vblank_enabled.v == 0);
     }
     assert(devs[1].heads[0].vblank_irq_slot == 4 && devs[1].hotplug_irq_slot == 8 && devs[1].heads[0].vblank_enabled.v == 1);
+    return 0;
+}
+"""
+
+
+REMOVE_RACE_HARNESS = r"""
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+typedef uint32_t u32;
+#define __iomem
+#define NV_RS_KMS_MAX_HEADS 2
+typedef struct { int v; } atomic_t;
+#define atomic_set(a, x) ((a)->v = (x))
+#define down_read(x) ((void)(x))
+#define up_read(x) ((void)(x))
+/* Error-checking mutexes: a recursive lock fails instead of hanging. */
+#define mutex_lock(m) assert(pthread_mutex_lock(m) == 0)
+#define mutex_unlock(m) assert(pthread_mutex_unlock(m) == 0)
+#define MUTEX PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP
+#define list_for_each_entry(pos, head, member) for (u32 _i = 0; _i < 2U && ((pos) = &devs[_i], 1); _i++)
+struct nv_rs_kms_head_state { atomic_t vblank_enabled; int vblank_irq_slot;
+    bool hw_dsc_enabled, hw_active, hw_scanout_live, hw_detach_pending, active; u32 hw_dpy_id, dpy_id, mode, flip_seq; };
+struct nv_rs_kms_device { u32 gpu_id, h_client, num_heads; bool gpu_removed; pthread_mutex_t commit_lock;
+    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_pending_power_off_mask;
+    int hotplug_irq_slot; struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS]; };
+struct nv_rs_kms_head_commit { u32 head, enable, dpy_id, mode; };
+static struct nv_rs_kms_device devs[2] = {
+    { .gpu_id = 1, .h_client = 1, .num_heads = 1, .commit_lock = MUTEX, .hotplug_irq_slot = -1,
+      .dsc_pending_power_off_mask = 2, .heads = {{ .vblank_irq_slot = -1 }, { .vblank_irq_slot = -1 }} },
+    { .gpu_id = 2, .h_client = 1, .num_heads = 1, .commit_lock = MUTEX, .hotplug_irq_slot = -1 } };
+static pthread_mutex_t nv_rs_kms_lock = MUTEX, nv_rs_kms_open_lock = MUTEX;
+static int nv_rs_drm_lifecycle_rwsem, commits, revoked, power_offs;
+static struct { void (*gpu_remove)(u32); } nv_rs_drm_cbs;
+static bool nv_rs_drm_cbs_set;
+static sem_t entered, leave;
+static void nv_rs_modeset_unregister_irq_callback(u32 slot) { (void)slot; }
+static void kms_revoke_bar1(u32 id, bool all) { (void)id; (void)all; revoked++; }
+static void kms_drop_retained_removed_locked(u32 id) { (void)id; }
+static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) { (void)d; }
+static void kms_dp_log_dropped_cleanup(u32 a, u32 b, u32 c, u32 d, u32 e) { (void)a; (void)b; (void)c; (void)d; (void)e; }
+/* The real helpers take nv_rs_kms_lock themselves. */
+static void touch_kms(void) { mutex_lock(&nv_rs_kms_lock); mutex_unlock(&nv_rs_kms_lock); }
+static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c) { (void)d; (void)a; (void)b; (void)c; touch_kms(); }
+static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) { (void)d; touch_kms(); return 0; }
+static bool kms_dp_has_pending_power_off(const struct nv_rs_kms_device *d, u32 b) { touch_kms(); return d->dsc_pending_power_off_mask & b; }
+static void kms_dp_clear_pending_power_off(struct nv_rs_kms_device *d, u32 b) { touch_kms(); d->dsc_pending_power_off_mask &= ~b; }
+static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 b) { (void)d; (void)b; touch_kms(); return true; }
+static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 b, bool on) { assert(!d->gpu_removed && b == 2 && !on); power_offs++; return 0; }
+static bool kms_win_wait_drained(void *c, u32 p) { (void)c; (void)p; return true; }
+static int kms_hw_commit_head(struct nv_rs_kms_device *d, const struct nv_rs_kms_head_commit *c, void **w, u32 *p)
+{
+    (void)c; (void)w; (void)p;
+    __atomic_add_fetch(&commits, 1, __ATOMIC_SEQ_CST);
+    if (d->gpu_id == 1) {
+        sem_post(&entered);
+        sem_wait(&leave);
+        assert(!__atomic_load_n(&d->gpu_removed, __ATOMIC_SEQ_CST)); /* not marked while it programs */
+    }
+    touch_kms();
+    return 0;
+}
+%s
+static struct nv_rs_kms_head_commit c = { .head = 0, .enable = 1 };
+static void *commit_fn(void *a) { (void)a; assert(kms_commit_head(&devs[0], &c) == 0); return NULL; }
+static void *remove_fn(void *a) { (void)a; nv_rs_ms_cb_remove(1); return NULL; }
+int main(void) {
+    pthread_t t, r;
+
+    alarm(20);
+    sem_init(&entered, 0, 0);
+    sem_init(&leave, 0, 0);
+    pthread_create(&t, NULL, commit_fn, NULL);
+    sem_wait(&entered);
+    pthread_create(&r, NULL, remove_fn, NULL);
+    usleep(100000);
+    assert(!__atomic_load_n(&devs[0].gpu_removed, __ATOMIC_SEQ_CST) && !revoked);
+    assert(kms_commit_head(&devs[1], &c) == 0 && commits == 2); /* the other GPU is not held up */
+    sem_post(&leave);
+    pthread_join(t, NULL);
+    pthread_join(r, NULL);
+    assert(devs[0].gpu_removed && !devs[1].gpu_removed && revoked == 1 && power_offs == 1);
+    assert(kms_commit_head(&devs[0], &c) == -ENODEV && commits == 2);
+    return 0;
+}
+"""
+
+
+DEAD_GPU_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define __iomem
+#define pr_info_ratelimited(...) ((void)0)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define NV_KMS_H_NVDISPLAY 1U
+#define NVDISP_PB_PUT_LIMIT 4000U
+#define NVDISP_PB_RING_BYTES 4096
+#define NVDISP_PB_JUMP_0 0x20000000U
+static u64 waited_us;
+static u32 rm_calls;
+#define udelay(us) (waited_us += (us))
+#define usleep_range(lo, hi) (waited_us += (hi))
+static u32 readl(const void *p) { (void)p; return 0xffffffffU; } /* the GPU is gone */
+static void nvdisp_pb_kickoff(void *c, u32 p) { (void)c; (void)p; assert(0); }
+struct nv_rs_modeset_dma_buf { void *cpu_va; };
+struct nv_rs_kms_device { u32 h_client; struct { u32 core_channel_class; } caps; };
+static u32 kms_rm_control(u32 c, u32 o, u32 cmd, void *p, u32 n)
+{ (void)c; (void)o; (void)cmd; (void)p; (void)n; rm_calls++; return 0x65U; /* NV_ERR_TIMEOUT */ }
+%s
+int main(void) {
+    static u32 ring[1024];
+    struct nv_rs_modeset_dma_buf pb = { ring };
+    struct nv_rs_kms_device dev = { 1U, { 0xc77dU } };
+    u32 put = 64U;
+
+    assert(!nvdisp_pb_make_room(ring, &pb, &put, 64U) && put == 64U);
+    put = 3990U; /* the wrap path */
+    assert(!nvdisp_pb_make_room(ring, &pb, &put, 64U) && put == 3990U);
+    assert(waited_us <= 2U * 20000U);
+    waited_us = 0;
+    assert(!nvdisp_pb_wait_idle(ring, 64U) && waited_us <= 100000U);
+    waited_us = 0;
+    assert(!kms_win_wait_drained(ring, 64U) && waited_us <= 306000U);
+    assert(!kms_wait_core_idle_gsp(&dev) && rm_calls == 1U); /* the first RM failure ends it */
     return 0;
 }
 """
@@ -392,10 +530,12 @@ struct nv_rs_kms_head_state { int vblank_work_lock, vblank_work; atomic_t hw_vbl
 static int queued, nv_rs_kms_wq_obj, *nv_rs_kms_wq = &nv_rs_kms_wq_obj;
 #define queue_delayed_work(wq, w, d) ((void)(wq), (void)(w), (void)(d), queued++)
 #define kms_vblank_delay_jiffies(hs) ((void)(hs), 1)
-struct nv_rs_kms_device { u32 gpu_id, h_client, num_heads; bool gpu_removed; int fb_slot_ida, retained_mem_lock, retained_mem_list; struct nv_rs_kms_head_state heads[1]; };
-static int locked, nv_rs_kms_lock;
-#define mutex_lock(m) ((void)(m), locked++)
-#define mutex_unlock(m) ((void)(m), locked--)
+struct nv_rs_kms_device { u32 gpu_id, h_client, num_heads; bool gpu_removed; int commit_lock, fb_slot_ida, retained_mem_lock, retained_mem_list; struct nv_rs_kms_head_state heads[1]; };
+static int locked;
+/* `accepted` belongs to dev->commit_lock. */
+#define LOCK_WEIGHT(m) (strcmp(#m, "&dev->commit_lock") == 0 ? 1 : 100)
+#define mutex_lock(m) ((void)(m), locked += LOCK_WEIGHT(m))
+#define mutex_unlock(m) ((void)(m), locked -= LOCK_WEIGHT(m))
 static int rm_frees, vram_frees, unmaps, zaps, iounmaps, vunmaps, puts, pin_releases, syncs, validated, validate_rc;
 static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { (void)m; zaps++; }
 static void iounmap(void *p) { (void)p; iounmaps++; }
@@ -540,15 +680,53 @@ class GpuRemovalLeak(unittest.TestCase):
                            input=REMOVE_HARNESS.replace("%s", body), text=True, check=True)
             subprocess.run([str(exe)], check=True)
 
+    def _run_c(self, harness, body, *flags):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "probe"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", *flags, "-x", "c", "-", "-o", str(exe)],
+                           input=harness.replace("%s", body), text=True, check=True)
+            subprocess.run([str(exe)], check=True, timeout=60)
+
+    def test_remove_waits_for_a_running_commit(self):
+        self._run_c(REMOVE_RACE_HARNESS, "\n".join(
+            func(self.src, fn) for fn in ("kms_settle_removed_dev", "kms_commit_head", "nv_rs_ms_cb_remove")), "-pthread")
+
+    def test_waits_under_commit_lock_end_on_a_dead_gpu(self):
+        start = self.src.index("struct nvc370_get_channel_info_params {")
+        params = self.src[start:self.src.index("};", start) + 2]
+        self._run_c(DEAD_GPU_HARNESS, "\n".join(
+            ["#define NVC370_CMD_GET_CHANNEL_INFO 1U", "#define NVC370_CHANNEL_STATE_IDLE 1U", params] +
+            [func(self.src, fn) for fn in ("nvdisp_pb_make_room", "kms_wait_core_idle_gsp", "nvdisp_pb_wait_idle",
+                                           "kms_win_wait_drained")]))
+
+    def test_every_unplug_path_unplugs_before_the_session_is_marked(self):
+        # The mark follows the DRM callback (REMOVE_HARNESS). In it, and where a real GPU replaces a
+        # placeholder, nothing quiesces or drops the device before drm_dev_unplug() returned.
+        for fn, dev in (("nv_rs_drm_cb_gpu_remove", "found, dev"),
+                        ("nv_rs_drm_register_gpu", "placeholder, placeholder_dev")):
+            body = func(self.drm, fn)
+            self.assertLess(body.index(f"nv_rs_drm_unplug_locked({dev});"),
+                            body.index(f"nv_rs_drm_drop_unplugged({dev});"), fn)
+        unplug = func(self.drm, "nv_rs_drm_unplug_locked")
+        self.assertLess(unplug.index("drm_dev_unplug(dev);"), unplug.index("list_del_init(&found->link);"))
+        destroy = func(self.drm, "nv_rs_drm_destroy_device")
+        self.assertLess(destroy.index("drm_dev_unplug(nv_dev->dev);"), destroy.index("nv_rs_drm_quiesce_crtcs(nv_dev)"))
+        # No DRM device for the GPU: nothing to unplug, and the session is still marked.
+        self.assertIn("if (!found) {\n\t\tmutex_unlock(&nv_rs_drm_reg_lock);\n\t\treturn;",
+                      func(self.drm, "nv_rs_drm_cb_gpu_remove"))
+
     def test_removed_session_is_not_reused_or_programmed(self):
         opened = func(self.src, "kms_open_device")
         self.assertEqual(opened.count("existing->refcount > 0 &&\n\t\t\t    !existing->gpu_removed"), 2)
         self.assertRegex(func(self.src, "kms_commit_head"),
-                         r"if \(dev->gpu_removed\) \{\s*mutex_unlock\(&nv_rs_kms_lock\);\s*return -ENODEV;")
+                         r"if \(dev->gpu_removed\) \{\s*mutex_unlock\(&dev->commit_lock\);\s*return -ENODEV;")
         self.assertIn("!live->gpu_removed", self.src)
 
     def test_nvkms_ioctls_on_a_removed_session_touch_no_hardware(self):
-        # Every NVKMS ioctl that reaches display BAR0 checks the flag under nv_rs_kms_lock first.
+        # Every NVKMS ioctl that reaches display BAR0 checks the flag under commit_lock or nv_rs_kms_lock first.
         self.assertEqual(self.src.count("if (kms_dev->gpu_removed || !kms_dev->disp_bar0 || "
                                         "!kms_dev->hw_channels_ready"), 7)
         self.assertNotIn("if (!kms_dev->disp_bar0 ||", self.src)
@@ -812,7 +990,7 @@ class KmsCommitScanoutContract(unittest.TestCase):
         c = self.commit
         flip = c[c.index("NVDISP_WIN_SET_CONTROL"):]
         self.assertLess(flip.index("nvdisp_pb_kickoff(win_ctrl"), flip.index("hw_scanout_live = true"))
-        self.assertLess(flip.index("hw_scanout_live = true"), flip.index("win_try < 3U"))
+        self.assertLess(flip.index("hw_scanout_live = true"), flip.index("kms_win_wait_drained(win_ctrl"))
         disable = c[:c.index("cur_handle_id = commit->cursor_mem")]
         self.assertIn("hs->hw_scanout_live = false;", disable)
 
