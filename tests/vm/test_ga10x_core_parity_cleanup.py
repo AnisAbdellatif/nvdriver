@@ -305,7 +305,7 @@ def unsupported_rows_cases():
             if name == "nvmlDeviceGetMemoryInfo_v2":
                 o.total, o.free = 100 << 20, 100 << 20
             elif name == "nvmlDeviceGetBAR1MemoryInfo":
-                o.total = 100 << 20
+                o.total, o.free = 100 << 20, getattr(self, "bar1_free", 1 << 20)
             return True
         def call(self, name, *a): pass
     # all answered: pcie/thermal rows pass; any NOT_SUPPORTED sub-query turns the row into a SKIP naming it
@@ -326,6 +326,15 @@ def unsupported_rows_cases():
             raise AssertionError(f"{fn.__name__}: {type(e).__name__}: {e}") from None
         else:
             raise AssertionError(f"{fn.__name__} passed with {off} NOT_SUPPORTED")
+    # BAR1 free above total FAILs
+    nv = Nv(); nv.bar1_free = 200 << 20
+    nv.call = lambda name, h, p: (setattr(p._obj, "total", 100 << 20), setattr(p._obj, "free", 50 << 20)) if name == "nvmlDeviceGetMemoryInfo" else None
+    try:
+        m.check_nvml_memory(nv, {})
+    except RuntimeError as e:
+        must("BAR1" in str(e), e)
+    else:
+        raise AssertionError("BAR1 free above total accepted")
     # a valid-looking but wrong value in a neighbouring query still FAILs
     class Bad(Nv):
         def uint(self, name, *pre, required=True):

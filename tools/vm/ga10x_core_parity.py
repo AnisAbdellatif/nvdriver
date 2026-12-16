@@ -947,8 +947,8 @@ def check_nvml_memory(nv, st):
         missing.append("memory_v2")
     b = NvmlBar1()
     if nv.opt("nvmlDeviceGetBAR1MemoryInfo", nv.h, ctypes.byref(b)):
-        if b.total == 0 or b.used > b.total:
-            raise RuntimeError(f"inconsistent BAR1 total={b.total} used={b.used}")
+        if b.total == 0 or b.used > b.total or b.free > b.total:
+            raise RuntimeError(f"inconsistent BAR1 total={b.total} used={b.used} free={b.free}")
         note += f" bar1_total={b.total >> 20}MiB bar1_used={b.used >> 20}MiB"
     else:
         missing.append("bar1")
@@ -1196,7 +1196,7 @@ def check_proc(nv, st):
         bdf = st.get("busid", "").lower()
         bdf = bdf[-12:] if len(bdf) >= 12 else bdf
         want = f"{st['domain']:04x}:{st['bus']:02x}:{st['device']:02x}.0" if "domain" in st else bdf
-        pick = next((g for g in gpus if g.lower() in (want, bdf)), None)
+        pick = next((g for g in gpus if g.lower() == want), None)
         if pick is None:
             raise RuntimeError(f"no gpus/<bdf> dir for {want} (have {gpus})")
         power = open(os.path.join(base, "gpus", pick, "power")).read()
