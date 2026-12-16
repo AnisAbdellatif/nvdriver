@@ -187,6 +187,7 @@ def hwmon_and_staging_cases():
         # normal path: created here, owner file matches, removal registered (also after "re-exec": same pid/starttime)
         dst = os.path.join(base.name, "ours")
         os.mkdir(dst, 0o700)
+        os.chmod(dst, 0o700)  # a setgid TMPDIR would add a mode bit
         m.write_owner(dst)
         os.environ["GA10X_PM_TMPDIR"] = dst
         n = len(reg)
@@ -208,6 +209,7 @@ def hwmon_and_staging_cases():
         # another incarnation's owner file (other pid): survives
         other = os.path.join(base.name, "other")
         os.mkdir(other, 0o700)
+        os.chmod(other, 0o700)  # a setgid TMPDIR would add a mode bit
         open(os.path.join(other, m.OWNER_FILE), "w").write(f"{os.getpid() + 1} {m.proc_starttime()} {os.geteuid()}\n")
         os.environ["GA10X_PM_TMPDIR"] = other
         must(not m.own_staging_tree_after_reexec(), "foreign owner file accepted")
@@ -259,6 +261,7 @@ def hwmon_and_staging_cases():
         os.environ.pop("GA10X_PM_TMPDIR", None)
         stuck = os.path.join(base.name, "stuck")
         os.mkdir(stuck, 0o700)
+        os.chmod(stuck, 0o700)  # a setgid TMPDIR would add a mode bit
         m.write_owner(stuck)
         exits = []
         with mock.patch.object(m.shutil, "rmtree", lambda *a, **k: None), mock.patch.object(m.os, "_exit", exits.append):
@@ -361,6 +364,13 @@ def nvml_hwmon_staging_cases():
     must(m.unrun_requested(skipped, ns(False, False)) == [], "unrequested lanes flagged")
     must(len(m.unrun_requested(skipped, ns(True, True))) == 2, m.unrun_requested(skipped, ns(True, True)))
     must(m.unrun_requested(skipped[:1] + [("pm_mem", "PASS", False), ("nvml_power_limit_roundtrip", "PASS", False)], ns(True, True)) == [], "ran lanes flagged")
+    must(m.unrun_requested([("pm_devices", "PASS", False), ("pm_freeze", "SKIP", False), ("pm_mem", "SKIP", False)], ns(True, False)),
+         "pm_devices alone accepted as a suspend")
+    os.environ["GA10X_ALLOW_POWER_LIMIT_TEST"] = "1"
+    try:
+        must(m.unrun_requested(skipped, ns(False, False)) == ["nvml_power_limit_roundtrip_requested_not_run"], "env opt-in not seen")
+    finally:
+        os.environ.pop("GA10X_ALLOW_POWER_LIMIT_TEST", None)
     # rows that did not do the check are SKIP, with the reason
     class FakeNv:
         h = 0

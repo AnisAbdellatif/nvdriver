@@ -22,7 +22,8 @@ and checks, against whichever driver owns the GPU:
               GPU/CUDA/hwmon re-verification
 
 Prints GA10X_CORE_PARITY_PASS and exits 0 only if no non-optional check FAILs and every explicitly
-requested lane ran: --test-pm-suspend needs at least one pm_* PASS, --allow-power-limit-test a power PASS.
+requested lane ran: --test-pm-suspend needs a pm_freeze or pm_mem PASS, the power-limit opt-in (flag or
+GA10X_ALLOW_POWER_LIMIT_TEST=1) a power PASS.
 SKIP means a check did not run: the capability is absent (NOT_SUPPORTED, missing symbol, no PM support) or
 an opt-in is off (the power-limit round trip needs GA10X_ALLOW_POWER_LIMIT_TEST=1). A SKIP is not a PASS.
 """
@@ -1643,9 +1644,10 @@ def unrun_requested(rows, args):
     for n, s, _ in rows:
         st.setdefault(n, []).append(s)
     out = []
-    if args.test_pm_suspend and not any("PASS" in v for n, v in st.items() if n.startswith("pm_")):
-        out.append("pm_requested_none_ran")
-    if args.allow_power_limit_test and "PASS" not in st.get("nvml_power_limit_roundtrip", []):
+    # pm_devices only runs the device callbacks (pm_test=devices): a real sleep state must have passed too
+    if args.test_pm_suspend and not any("PASS" in st.get(n, []) for n in ("pm_freeze", "pm_mem")):
+        out.append("pm_requested_no_sleep_state_ran")
+    if (args.allow_power_limit_test or os.environ.get("GA10X_ALLOW_POWER_LIMIT_TEST") == "1") and "PASS" not in st.get("nvml_power_limit_roundtrip", []):
         out.append("nvml_power_limit_roundtrip_requested_not_run")
     return out
 
