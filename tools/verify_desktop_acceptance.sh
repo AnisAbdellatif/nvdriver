@@ -114,7 +114,7 @@ extract_vulkan_device_names() {
 
 run_vulkan_probe() {
     local out devices
-    out="$(timeout 15 vulkaninfo --summary 2>/dev/null)" || return $?
+    out="$(timeout -k 2 15 vulkaninfo --summary 2>/dev/null)" || return $?
     printf '%s\n' "${out}" >&2
     devices="$(extract_vulkan_device_names <<<"${out}")"
     grep -qE -- "${EXPECTED_GPU_PATTERN}" <<<"${devices}"
@@ -139,14 +139,31 @@ find_nvidia_render_node() {
         printf '%s\n' "${EXPECTED_RENDER_NODE}"
         return 0
     fi
-    local card rnode
-    if card="$(find_nvidia_drm_card)"; then
-        for rnode in "${DRM_SYSFS_ROOT}/${card}/device/drm"/renderD*; do
+    local card base vendor rnode
+    if [ -n "${EXPECTED_DRM_CARD:-}" ]; then
+        for rnode in "${DRM_SYSFS_ROOT}/${EXPECTED_DRM_CARD}/device/drm"/renderD*; do
             [ -e "$rnode" ] || continue
             printf '/dev/dri/%s\n' "$(basename -- "$rnode")"
             return 0
         done
+        return 1
     fi
+    for card in "${DRM_SYSFS_ROOT}"/card[0-9]*; do
+        [ -e "$card" ] || continue
+        base="$(basename -- "$card")"
+        case "$base" in
+            card*-*) continue ;;
+        esac
+        vendor="$(cat "$card/device/vendor" 2>/dev/null || true)"
+        if [ "${vendor,,}" != "0x10de" ]; then
+            continue
+        fi
+        for rnode in "${card}/device/drm"/renderD*; do
+            [ -e "$rnode" ] || continue
+            printf '/dev/dri/%s\n' "$(basename -- "$rnode")"
+            return 0
+        done
+    done
     return 1
 }
 
@@ -157,13 +174,13 @@ driver_health_ok() {
     if [ $((taint & (128 | 512))) -ne 0 ]; then
         return 1
     fi
-    stuck="$(ps -eo stat,comm,wchan:32 2>/dev/null | awk '$1 ~ /^D/ && ($2 ~ /nv_open_q|nvidia/) && !($2 ~ /^nvidia_rs_rt/ && $3 == "nv_rs_runtime_park_wait")')"
+    stuck="$(ps -eLo stat,comm,wchan:32 2>/dev/null | awk '$1 ~ /^D/ && ($2 ~ /nv_open_q|nvidia/) && !($2 ~ /^nvidia_rs_rt/ && $3 == "nv_rs_runtime_park_wait")')"
     [ -z "${stuck}" ]
 }
 
 run_vaapi_probe() {
     local render_node="$1" out
-    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout 15 vainfo --display drm --device "${render_node}" 2>&1)" || return $?
+    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout -k 2 15 vainfo --display drm --device "${render_node}" 2>&1)" || return $?
     printf '%s\n' "${out}" >&2
     grep -qE 'VAProfileH264|VAProfileHEVC|VAProfileAV1' <<<"${out}"
 }
@@ -188,7 +205,7 @@ if (( (TAINT & 128) != 0 || (TAINT & 512) != 0 )); then
     echo "STOP: kernel oops/WARN bit set in /proc/sys/kernel/tainted (${TAINT})" >&2
     exit 1
 fi
-STUCK_NV="$(ps -eo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia|rmmod/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
+STUCK_NV="$(ps -eLo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia|rmmod/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
 if [ -n "${STUCK_NV}" ]; then
     echo "STOP: uninterruptible D-state NVIDIA task detected!" >&2
     echo "${STUCK_NV}" >&2
@@ -412,7 +429,7 @@ if [ "${REQUIRE_VAAPI}" = "1" ] || {
         else
             echo "FAIL: vaapi_nvdec_profiles (rc=${vaapi_rc}, device=${NV_RENDER_NODE})"
             FAIL=$((FAIL + 1))
-            if [ "${vaapi_rc}" -eq 124 ] || ! driver_health_ok; then
+            if [ "${vaapi_rc}" -eq 124 ] || [ "${vaapi_rc}" -eq 137 ] || ! driver_health_ok; then
                 GPU_PROBE_ABORTED=1
             fi
         fi
