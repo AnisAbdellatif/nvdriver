@@ -9368,6 +9368,9 @@ static void nv_rs_rmapi_sync_bounced_page_locked(struct nv_rs_rmapi_alloc *alloc
         if (!other_alloc || !other_dm || other_alloc->external_dma ||
             other_dm->coherent || !other_alloc->count)
             continue;
+        /* A map left behind must not be synced, nor hide a live map of the same page. */
+        if (other_dm->abandoned || other_dm->gpu_removed)
+            continue;
 
         /* Skip if the direct `nv_rs_dma_reg_for_each_alloc(alloc, ...)` pass already synced
          * this exact mapping and page index. */

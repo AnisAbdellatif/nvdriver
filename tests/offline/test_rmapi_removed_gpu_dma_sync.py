@@ -154,6 +154,75 @@ class RemovedGpuDmaSyncTest(unittest.TestCase):
         self.assertRegex(SOURCE, r"nv_rs_rmapi_allocs_unmap_dev\(dev\);\n\s*nv_rs_rmapi_stop_dev_dma_syncs\(dev\);")
 
 
+ALIAS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#define PAGE_SHIFT 12
+#define PAGE_SIZE 4096UL
+#define PAGE_MASK (~(PAGE_SIZE - 1))
+#define cond_resched() ((void)0)
+#define page_to_pfn(p) ((p)->pfn)
+typedef uint64_t u64;
+typedef uint32_t u32;
+enum dma_data_direction { DMA_BIDIRECTIONAL };
+struct page { unsigned long pfn; };
+struct nv_rs_rmapi_alloc {
+    bool external_dma; u64 count; struct page **pages; unsigned long min_pfn, max_pfn, *sorted_pfns; u64 sorted_pfn_count;
+};
+struct nv_rs_rmapi_dma_map {
+    u32 gpu_id; bool coherent, abandoned, gpu_removed, sg_mapped, contiguous; u64 count, map_bytes, *encoded;
+    u64 mapped_pages_count, mapped_pfn_gen, sorted_mapped_gen, sorted_mapped_count;
+    unsigned long mapped_min_pfn, mapped_max_pfn, *sorted_mapped_pfns;
+};
+struct nv_rs_dma_sync_ctx { u64 offset; u64 length; u32 gpu_id; bool filter_gpu; enum dma_data_direction dir; };
+static struct { struct nv_rs_rmapi_alloc *alloc; struct nv_rs_rmapi_dma_map *dm; } reg[2];
+static struct nv_rs_rmapi_dma_map *synced;
+static int syncs;
+static bool nv_rs_dma_reg_has_any_needs_sync(void) { return true; }
+static size_t nv_rs_dma_reg_slot_len(void) { return 2; }
+static bool nv_rs_dma_reg_entry_at(size_t i, void **alloc, void **dev, void **dm, bool *needs_sync)
+{ *alloc = reg[i].alloc; *dev = NULL; *dm = reg[i].dm; *needs_sync = true; return *dm != NULL; }
+static bool nv_rs_pfn_in_sorted(const unsigned long *p, u64 n, unsigned long pfn)
+{ (void)p; (void)n; (void)pfn; return true; }
+static void nv_rs_rmapi_alloc_ensure_pfn_bounds(struct nv_rs_rmapi_alloc *a) { (void)a; }
+static void nv_rs_dma_sync_range(struct nv_rs_rmapi_dma_map *dm, const struct nv_rs_dma_sync_ctx *c, bool for_device)
+{ assert(c->offset == 8 && c->length == 8); (void)for_device; synced = dm; syncs++; }
+@FUNCTION@
+int main(void)
+{
+    struct page page = { 5 };
+    struct page *pages[1] = { &page };
+    u64 encoded[1] = { 0x1001 };
+    struct nv_rs_rmapi_alloc old = { .count = 1, .pages = pages, .min_pfn = 5, .max_pfn = 5 }, user = old, peer = old;
+    struct nv_rs_rmapi_dma_map left = { .gpu_id = 7, .count = 1, .encoded = encoded, .mapped_pages_count = 1,
+                                        .mapped_min_pfn = 5, .mapped_max_pfn = 5 };
+    struct nv_rs_rmapi_dma_map live = left;
+    struct nv_rs_dma_sync_ctx direct = { .offset = 8, .length = 8 };
+
+    for (int i = 0; i < 4; i++) {
+        bool for_device = i & 1;
+
+        left.abandoned = i < 2; left.gpu_removed = i >= 2;
+        reg[0].alloc = &old; reg[0].dm = &left; reg[1].dm = NULL;
+        syncs = 0;
+        nv_rs_rmapi_sync_bounced_page_locked(&user, &direct, 8, 8, for_device);
+        assert(syncs == 0);                     /* the map left behind is not synced */
+        reg[1].alloc = &peer; reg[1].dm = &live;
+        nv_rs_rmapi_sync_bounced_page_locked(&user, &direct, 8, 8, for_device);
+        assert(syncs == 1 && synced == &live);  /* and does not hide the live one behind it */
+    }
+    return 0;
+}
+"""
+
+
+class LeftBehindAliasTest(unittest.TestCase):
+    def test_alias_scan_skips_maps_left_behind_and_finds_the_live_one(self):
+        build_and_run(ALIAS.replace("@FUNCTION@", function("static void nv_rs_rmapi_sync_bounced_page_locked(struct nv_rs_rmapi_alloc *alloc,")))
+
+
 UNCACHED = r"""
 #include <assert.h>
 #include <stdbool.h>
