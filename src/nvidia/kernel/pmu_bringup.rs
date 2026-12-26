@@ -164,6 +164,7 @@ unsafe extern "C" {
         applied_ndiv: u32,
         applied_khz: u32,
     );
+    fn nv_rs_power_floor_log(gpu_id: u32, floor_khz: u32, held: bool);
     fn nv_rs_volt_scale_log(
         gpu_id: u32,
         load_st: u32,
@@ -634,6 +635,9 @@ struct Persist {
     /// Log stage 23 was written.
     #[cfg(not(nv_rs_edu_guest))]
     input_limit_logged: bool,
+    /// The last `nv_rs_power_floor_log` said that the driver limits the clock.
+    #[cfg(not(nv_rs_edu_guest))]
+    power_floor_logged: bool,
     /// #136: this GPU's VBIOS, captured in `init_locked` before the PMU starts. The
     /// start-up drops it unless a fan session needs it, `cleanup` drops what is left.
     #[cfg(not(nv_rs_edu_guest))]
@@ -700,6 +704,7 @@ impl Persist {
                 (&raw mut (*place).input_limits).write(Default::default());
                 (&raw mut (*place).input_power_mw).write([0; 4]);
                 (&raw mut (*place).input_limit_logged).write(false);
+                (&raw mut (*place).power_floor_logged).write(false);
                 (&raw mut (*place).pmu_vbios).write(None);
                 (&raw mut (*place).fan_channel_row).write(None);
                 (&raw mut (*place).therm_loaded).write(false);
@@ -3102,15 +3107,16 @@ fn run_runtime_engines(
                                 // live voltage meeting `start_gpc`'s full V/F requirement, matching
                                 // the slow retune path so a lower voltage override cannot admit
                                 // an unsupported high NDIV at startup.
+                                // 0 writes no clock: a failed fan start ends in the teardown.
+                                let start_gpc = if runtime_result.is_ok() { req_gpc } else { 0 };
                                 let start_gpc =
-                                    startup_gpc_within_power_cap(io, ina3221_loc.is_some(), req_gpc);
+                                    startup_gpc_within_power_cap(io, ina3221_loc.is_some(), start_gpc);
                                 let startup_volt_supports_req =
                                     rail_supports_ndiv(volt_raised, live_volt_uv, start_gpc);
                                 let mut p0_boost_khz = None;
                                 let gpc_step = runtime_startup_p0_boost(
                                     io.registers,
-                                    // 0 writes no clock: a failed fan start ends in the teardown.
-                                    if runtime_result.is_ok() { start_gpc } else { 0 },
+                                    start_gpc,
                                     startup_volt_supports_req,
                                     boot_volt_cap,
                                     &mut p0_state,
@@ -4596,6 +4602,14 @@ fn run_runtime_engines(
                                                     if power_not_asked { None } else { pmu_power_read(&mut pio) };
                                                 inputs_unwatched =
                                                     board_inputs_unwatched(&mut pio, ina3221_loc.is_some());
+                                                let floor_holds = inputs_unwatched && effective_pl_mw != 0;
+                                                // What is asked for now: while the card is idle, `last_req_gpc` is older.
+                                                let req_gpc = if floor_holds {
+                                                    effective_v100_p0_gpc_ndiv(pio.registers.pci_token(), vbios_vf)
+                                                } else {
+                                                    0
+                                                };
+                                                pmu_log_power_floor(&mut pio, floor_holds, req_gpc);
                                                 let Some(mw) = reading else {
                                                     // Nor is a read that the deadline of the tick cut short, until
                                                     // the next one (SD-47).
@@ -5705,7 +5719,9 @@ fn publish_vbios_limits_and_vf(
     *field!(io, input_limit_logged) = false;
     for input in input_limits.iter().filter(|input| input.is_set()) {
         // SAFETY: the logger consumes only scalar values.
-        unsafe { nv_rs_pmu_power_log(pwr_gpu_id, 22, u32::from(input.channel), input.limit_mw, 0) };
+        unsafe {
+            nv_rs_pmu_power_log(pwr_gpu_id, 22, input.channel.into(), input.limit_mw, (!input.sampled).into());
+        };
     }
     if let Some((min_mw, default_mw, max_mw)) = vbios_limits {
         crate::rmapi_node::set_gpu_vbios_power_limits(pwr_gpu_id, min_mw, default_mw, max_mw);
@@ -5925,6 +5941,8 @@ fn poll_and_publish_ecc(
 ///    boost or UP from P8 undervolt so `VID0_PWM_1` returns to the pre-VOLT boot value).
 /// 3. Run full `teardown_gv100_p0` (restoring LDIVs, verifying `VID0_PWM_0/1` match boot, and
 ///    ramping any P8-downclocked domains back UP to `orig_ndiv`).
+///
+/// From here on the driver asks for no clock, so a limit that was logged ends too.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn teardown_gv100_p0_and_volt(
@@ -5996,6 +6014,7 @@ fn teardown_gv100_p0_and_volt(
     if p0_restored && pmu_volt_restored {
         io.registers.release_clean_gv100_recovery_slot();
     }
+    pmu_log_power_floor(io, false, 0);
 }
 
 /// Restores GV100 P0 NAFLL clocks, derived LDIVs, and `VID0_PWM` on runtime teardown,
@@ -6788,10 +6807,11 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // understood | mask, top-group count); 3 (command, error) group write failed;
 // 4 (command, status, CPUCTL) per command; 5 (copy-out, mW, mA); 6 (PC, SP, r14) PMU
 // halted; 7 (commands completed, mW) summary; 8 (status, CPUCTL) the first of a series
-// of failed power reads. Stage 10 (PERF class, CPUCTL)
-// records a clean SET acknowledgment. VFE evaluation requires a later LOAD.
-// Stage 22 (channel, mW): the VBIOS limits one power input. With 1 behind it: the PMU does not have this channel, so
-// nothing watches the limit. Stage 23 (channel, its mW,
+// of failed power reads, with 1 behind it if the driver could not read a row of a good reply.
+// Stage 10 (PERF class, CPUCTL) records a clean SET acknowledgment. VFE evaluation requires a later LOAD.
+// Stage 22 (channel, mW): the VBIOS limits one power input. With 1 behind it: the PMU does not sample this channel,
+// so nothing watches the limit. That comes from the VBIOS alone, before it is known whether the PMU gets its power
+// tables: without them nothing watches any limit. Stage 23 (channel, its mW,
 // total mW): the first reading of this session above such a limit, in a tick that gets the
 // total from the PMU. When the CPU reads the total from an INA3221, no input is checked.
 // Stage 24 (speed fuse, uV for 1290 MHz, uV for 1530 MHz): what the V/F curve of the card's own VBIOS asks for, at
@@ -7122,8 +7142,9 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     } else {
         (0x8000_00c0, 0)
     };
+    let mut unread = 0;
     let record = if st == 0 && cpuctl & 0x10 == 0 {
-        pmu_power_record(io, mask).map_err(|err| st = err.0).ok()
+        pmu_power_record(io, mask).map_err(|err| (st, unread) = (err.0, 1)).ok()
     } else {
         None
     };
@@ -7149,7 +7170,7 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
         let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
         if !retry && !cut {
             // SAFETY: the logger consumes only scalar values.
-            unsafe { nv_rs_pmu_power_log(gpu_id, 8, st, cpuctl, 0) };
+            unsafe { nv_rs_pmu_power_log(gpu_id, 8, st, cpuctl, unread) };
         }
         pmu_handle_halted_cpuctl(io, gpu_id, cpuctl);
     }
@@ -7174,11 +7195,36 @@ fn board_inputs_unwatched(io: &mut PmuIo<'_, '_>, cpu_reads_power: bool) -> bool
     !cpu_reads_power && pmu_inputs_unwatched(io)
 }
 
+/// One kernel log line when the clock limit of stock divergence SD-186 starts, and one when it ends. It
+/// names what the driver asks for, not a clock that it has measured: `req_gpc` within the clock lock, the clock for a
+/// load, also while the card is idle. At or below the limit that is not limited, and 0 asks for no clock.
+#[cfg(not(nv_rs_edu_guest))]
+fn pmu_log_power_floor(io: &mut PmuIo<'_, '_>, unwatched: bool, req_gpc: u16) {
+    let floor = nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV;
+    // SAFETY: the locked GPU registers provide the live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let (gpc_lock, _) = crate::rmapi_node::gpu_locked_gpc_clocks(gpu_id);
+    let held = unwatched && gpc_lock.clamp_active_ndiv(req_gpc) > floor;
+    if *field!(io, power_floor_logged) != held {
+        *field!(io, power_floor_logged) = held;
+        let floor_khz = nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(floor);
+        // SAFETY: the logger consumes only scalar values.
+        unsafe { nv_rs_power_floor_log(gpu_id, floor_khz, held) };
+    }
+}
+
 /// The GPC clock for the start: `req_gpc`, or the floor of the power cap if the start got no reading on a board with
-/// input limits (stock divergence SD-186). From there the ticks raise it.
+/// input limits (stock divergence SD-186). From there the ticks raise it. The limit is logged here, because the runtime
+/// can end before the first tick. 0 asks for no clock, as after a failed start: nothing is limited, and nothing is said
+/// about a limit that was logged before.
 #[cfg(not(nv_rs_edu_guest))]
 fn startup_gpc_within_power_cap(io: &mut PmuIo<'_, '_>, cpu_reads_power: bool, req_gpc: u16) -> u16 {
-    if board_inputs_unwatched(io, cpu_reads_power) {
+    if req_gpc == 0 {
+        return 0;
+    }
+    let unwatched = board_inputs_unwatched(io, cpu_reads_power);
+    pmu_log_power_floor(io, unwatched, req_gpc);
+    if unwatched {
         req_gpc.min(nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV)
     } else {
         req_gpc
@@ -7346,11 +7392,6 @@ fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, 
     let saved = *field!(io, budget);
     *field!(io, budget) = None;
     let target = k.saturating_add(3);
-    for input in field!(io, input_limits).iter().filter(|input| input.is_set()) {
-        if !gv100_pmu_tables::e32_contains(mask, input.channel) {
-            log(22, u32::from(input.channel), input.limit_mw, 1);
-        }
-    }
     let mut mw = 0u32;
     while k < target {
         let (st, cpuctl) = if let Some((st, cpuctl)) = pmu_power_read_blocked(io) {
@@ -7377,7 +7418,7 @@ fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, 
         let (p, a) = match pmu_power_record(io, mask) {
             Ok(sample) => sample,
             Err(status) => {
-                log(8, status.0, cpuctl, 0);
+                log(8, status.0, cpuctl, 1);
                 break;
             }
         };
