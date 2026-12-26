@@ -7575,6 +7575,95 @@ fn pcie_power_control_mask_is_the_no_key_reply() {
 }
 
 #[test]
+fn encoder_sessions_016e_reports_empty_only_without_live_sessions() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(res, 0);
+    let (res, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(res, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut top = [0u8; 0x20];
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    top[8..12].copy_from_slice(&super::ctrl_ext3::CMD_GPU_016E.to_le_bytes());
+    top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    top[24..28].copy_from_slice(&16u32.to_le_bytes());
+    let query = |node: &mut Node, want: nv_rs_abi::NvStatus| {
+        const TABLE: u64 = 0x7fff_1234_0000;
+        // Stock refuses a user's list before the control runs: a count without a table, the reverse, and more
+        // than 1 MiB of 32-byte entries.
+        for (count, ptr, refused) in [
+            (0u32, 0u64, false),
+            (512, TABLE, false),
+            (0x8000, TABLE, false),
+            (0x8001, TABLE, true),
+            (u32::MAX, TABLE, true),
+            (u32::MAX, 0, true),
+            (512, 0, true),
+            (0, TABLE, true),
+        ] {
+            let want = if refused {
+                status::INVALID_ARGUMENT
+            } else {
+                want
+            };
+            let mut params = std::vec![0xa5; 16];
+            params[0..4].copy_from_slice(&count.to_le_bytes());
+            params[8..16].copy_from_slice(&ptr.to_le_bytes());
+            let before = params.clone();
+            let (rc, reply) = escape_call(node, &call, &top, &mut params);
+            assert_eq!((rc, word(&reply, 28)), (0, want.0), "{count:#x} {ptr:#x}");
+            assert_eq!(&params[4..16], &before[4..16]);
+            assert_eq!(word(&params, 0), if want == status::OK { 0 } else { count });
+        }
+    };
+    query(&mut node, status::OK);
+    let (res, session) = alloc(&mut node, &who, subdevice, CLASS_NVENC_SW_SESSION, &[0; 20]);
+    assert_eq!(res, 0);
+    query(&mut node, status::NOT_SUPPORTED);
+
+    let mut free = [0u8; 0x10];
+    free[0..4].copy_from_slice(&client.to_le_bytes());
+    free[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    free[8..12].copy_from_slice(&session.to_le_bytes());
+    let call_free = Call {
+        escape: escape::RM_FREE,
+        ..call
+    };
+    let (rc, reply) = escape_call(&mut node, &call_free, &free, &mut Vec::new());
+    assert_eq!((rc, word(&reply, 12)), (0, 0));
+    query(&mut node, status::OK);
+
+    // Stock does not check the list of a kernel caller, and the control ignores the count.
+    let mut kernel = call;
+    kernel.caller.owner = super::server::KERNEL_MODESET_OWNER;
+    let who = kernel.caller;
+    let client = root(&mut node, &who);
+    let mut parent = client;
+    for (class, block) in [
+        (CLASS_DEVICE, &device_block(client)[..]),
+        (CLASS_SUBDEVICE, &[0; 4]),
+    ] {
+        let (res, object) = alloc_for_client(&mut node, &who, client, parent, class, block);
+        assert_eq!(res, 0);
+        parent = object;
+    }
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&parent.to_le_bytes());
+    let mut params = std::vec![0xff; 16];
+    let (rc, reply) = escape_call(&mut node, &kernel, &top, &mut params);
+    assert_eq!((rc, word(&reply, 28), word(&params, 0)), (0, 0, 0));
+}
+
+#[test]
 fn ctrl_ext3_and_ctrl_ext4_rea_verified_handlers() {
     use crate::rmapi::{ctrl_ext3, ctrl_ext4};
 

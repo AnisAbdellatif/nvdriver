@@ -3611,6 +3611,16 @@ a new entry starts at SD-26.
 
 ## RM control translation
 
+### SD-280 — Native RM reports an empty encoder list but does not enumerate live sessions
+
+- **Stock:** 580.178.04 `_nv057827rm` writes zero at `0x5c9c2f` when session reporting is disabled. With session reporting enabled, `0x5c9c50`–`0x5c9cae` returns the actual count for a null pointer or an empty list. The control ignores the count input in those two cases, but a user's call reaches it only with a list that the parameter copy accepts: `_nv026822rm` (`0x9a7a1`) and `_nv054260rm` (`0xa4e50`) return `INVALID_ARGUMENT` if only one of the count and the pointer is zero, or if the list is longer than 1 MiB (32,768 records). With a non-null pointer and active `A0BC` sessions, `_nv016121rm` (`0x5c9aa8`–`0x5c9b8f`) requires capacity 512 and returns the session records; a different capacity returns `INVALID_ARGUMENT`.
+- **nvdriver:** Native `0x2080016e` writes zero to the count if that GPU has no live `A0BC` objects, whatever count and pointer the caller passes. The check of a user's list before that is the one of stock. With a live object it returns `NOT_SUPPORTED` for both count-only queries and requests for records.
+- **Why:** Native RM does not implement the session record list. A count of zero would give applications the wrong result on a GPU with a live encoder session.
+- **Stock's likely reason:** Guess: a count-only query lets applications check occupancy without allocating a record buffer.
+- **Suspect it when:** NVML can query idle encoder sessions, then reports `Not Supported` while an encoder session is active on the same GPU.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`stock divergence SD-280`).
+- **Status:** open.
+
 ### SD-133: the revision in the GPU part number comes from `PMC_BOOT_0`, not `PMC_BOOT_42`
 - **Stock:** `_nv030823rm` takes the major and minor revision from `PMC_BOOT_42` (`0xa00`, bits 19:16 and 15:12) when
   the adapter is initialised. `0x208001a4` (`_nv030456rm`) returns them.
