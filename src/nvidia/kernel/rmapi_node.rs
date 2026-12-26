@@ -1556,6 +1556,15 @@ fn no_request_sees_an_old_memory_temperature() {
     end_live_state(b);
 }
 
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+unsafe fn sync_live_clock_facts(node: *mut Node, gpu_id: u32) -> (bool, u32, u64, Option<u8>) {
+    // SAFETY: caller owns the test node exclusively and serializes static slot access.
+    let node = unsafe { &mut *node };
+    sync_live_clock_state(node);
+    let f = node.gpus.facts(gpu_id).unwrap();
+    (f.live_pstate_low_power, f.clock_reasons, f.power_cap_time_ns, f.hbm_celsius)
+}
+
 /// The table serves any number of GPUs, one after the other, and none sees a value of the one before.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
@@ -1563,13 +1572,8 @@ fn a_removed_gpu_gives_its_live_state_slot_back() {
     use nv_rs_core::gpu::thermal_power::CLOCK_REASON_SW_POWER_CAP;
     let _pool = lock_test_engine_pool();
     let test_node = test_rmapi_node();
-    let seen = |gpu_id| {
-        // SAFETY: the test owns the node.
-        let node = unsafe { &mut *test_node.node };
-        sync_live_clock_state(node);
-        let f = node.gpus.facts(gpu_id).unwrap();
-        (f.live_pstate_low_power, f.clock_reasons, f.power_cap_time_ns, f.hbm_celsius)
-    };
+    // SAFETY: the test owns the node exclusively under `lock_test_engine_pool`.
+    let seen = |gpu_id| unsafe { sync_live_clock_facts(test_node.node, gpu_id) };
     // One more GPU than slots. The first has the ID 0, which is a valid one.
     for bus in 0..=LIVE_CLOCK_STATE_GPU_IDS.len() as u8 {
         let gpu_id = add_test_gpu(test_node.node, bus, 0x1db5, 0x1400_00a1);
@@ -1585,8 +1589,72 @@ fn a_removed_gpu_gives_its_live_state_slot_back() {
             assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, bus, 0), 0);
             inforom::nv_rs_rmapi_gpu_inforom_remove(gpu_id, 0);
         }
+        assert_eq!(live_pstate_low_power_for(gpu_id), Some(true));
+        end_live_state(gpu_id);
+        nv_rs_rmapi_gpu_release_power_slot(gpu_id);
         assert_eq!(live_pstate_low_power_for(gpu_id), None);
     }
+}
+
+/// On PCI removal without an RMAPI minor (for example after failed registration with an already
+/// admitted worker), `nv_rs_rmapi_gpu_inforom_remove` runs before the final PCI owner join and
+/// must keep the GPU's live-state slot intact so a second GPU cannot reuse it while the worker
+/// still ticks or calls `end_live_state`. The post-join slot release frees and zeroes it once.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn live_state_slot_stays_owned_until_post_join_release() {
+    use core::sync::atomic::Ordering;
+    use nv_rs_core::gpu::{
+        telemetry_validity::find_gpu_slot,
+        thermal_power::CLOCK_REASON_SW_POWER_CAP,
+    };
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let (a, b) = (0x0000_7400, 0x0000_7500);
+    reset_live_power_cap_time(a);
+    add_live_power_cap_time(a, 100);
+    set_live_clock_state(a, true, CLOCK_REASON_SW_POWER_CAP);
+    set_live_hbm_celsius(a, Some(64));
+    let slot_a = find_gpu_slot(&LIVE_CLOCK_STATE_GPU_IDS, a).unwrap();
+
+    // Missing-minor PCI remove runs InfoROM cleanup before `pci_driver.c` joins `a`'s owner.
+    // SAFETY: the test owns the node and serializes slot access under `lock_test_engine_pool`.
+    unsafe { inforom::nv_rs_rmapi_gpu_inforom_remove(a, 0) };
+    assert_eq!(find_gpu_slot(&LIVE_CLOCK_STATE_GPU_IDS, a), Some(slot_a));
+
+    // A second GPU claiming a slot while `a`'s worker still runs must get a distinct slot and
+    // stay isolated from `a`'s remaining tick and `end_live_state`.
+    reset_live_power_cap_time(b);
+    add_live_power_cap_time(b, 17);
+    set_live_hbm_celsius(b, Some(51));
+    let slot_b = find_gpu_slot(&LIVE_CLOCK_STATE_GPU_IDS, b).unwrap();
+    assert_ne!(slot_b, slot_a);
+    add_live_power_cap_time(a, 900);
+    end_live_state(a);
+    assert_eq!(find_gpu_slot(&LIVE_CLOCK_STATE_GPU_IDS, a), Some(slot_a));
+    assert_eq!(LIVE_POWER_CAP_NS[slot_a].load(Ordering::Acquire), 1_000);
+    assert_eq!(LIVE_POWER_CAP_NS[slot_b].load(Ordering::Acquire), 17);
+    assert_eq!(LIVE_HBM_CELSIUS[slot_b].load(Ordering::Acquire), 52);
+
+    // After PCI's final owner join, slot release frees and zeroes `a`'s slot for clean reuse.
+    nv_rs_rmapi_gpu_release_power_slot(a);
+    assert_eq!(find_gpu_slot(&LIVE_CLOCK_STATE_GPU_IDS, a), None);
+    assert_eq!(LIVE_CLOCK_STATE_VALUES[slot_a].load(Ordering::Acquire), 0);
+    assert_eq!(LIVE_POWER_CAP_NS[slot_a].load(Ordering::Acquire), 0);
+    assert_eq!(LIVE_HBM_CELSIUS[slot_a].load(Ordering::Acquire), 0);
+    assert_eq!(LIVE_POWER_CAP_NS[slot_b].load(Ordering::Acquire), 17);
+
+    let c = add_test_gpu(test_node.node, 0x76, 0x1db5, 0x1400_00a1);
+    publish_live_state(c, |_| ());
+    assert_eq!(find_gpu_slot(&LIVE_CLOCK_STATE_GPU_IDS, c), Some(slot_a));
+    // SAFETY: the test owns the node exclusively under `lock_test_engine_pool`.
+    assert_eq!(unsafe { sync_live_clock_facts(test_node.node, c) }, (false, 0, 0, None));
+    // SAFETY: the test owns the node.
+    assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x76, 0) }, 0);
+    nv_rs_rmapi_gpu_release_power_slot(c);
+    nv_rs_rmapi_gpu_release_power_slot(b);
+    assert_eq!(find_gpu_slot(&LIVE_CLOCK_STATE_GPU_IDS, c), None);
+    assert_eq!(find_gpu_slot(&LIVE_CLOCK_STATE_GPU_IDS, b), None);
 }
 
 /// Bytes of a GV100's video memory its BAR1 identity window maps from VRAM 0 (`bar1_bringup`'s
@@ -4735,7 +4803,8 @@ fn occupied_slot_for(
 
 /// Releases any InfoROM ECC v4.1 slot owned by `gpu_id` after `gpus.remove(gpu_id)` has removed
 /// its `GpuFacts` (so no surviving reference can observe cleared data). Runs under the RM API lock.
-/// Flash `GP100_INFOROM` slots are retired post-join by `nv_rs_rmapi_gpu_inforom_remove`.
+/// Flash `GP100_INFOROM` slots are retired under the node lock after facts removal by
+/// `nv_rs_rmapi_gpu_inforom_remove`.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn release_inforom_slots(gpu_id: u32) {
     if let Some(slot_key) = inforom_ecc_v41_slot_key(gpu_id) {
@@ -10309,10 +10378,12 @@ pub(crate) fn clear_gpu_vbios_power_limits(gpu_id: u32, arch: [u32; 3], pci_devi
     }
 }
 
-/// Resets and releases an existing `PowerLimitSlot` on GPU removal without allocating a
-/// slot for a GPU that never had one.
-#[inline]
-fn reset_gpu_power_limit_slot(gpu_id: u32) {
+/// Release the power and live-state slots under the node lock after the startup drain and
+/// worker join, or while undoing registration for a platform GPU with no runtime owner.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_rmapi_gpu_release_power_slot(gpu_id: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    release_live_state(gpu_id);
     if let Some(slot) = power_limit_slot(gpu_id, false) {
         take_vbios_power_limits(slot);
         slot.limit_mw.store(0, Ordering::Relaxed);
@@ -10322,6 +10393,27 @@ fn reset_gpu_power_limit_slot(gpu_id: u32) {
         slot.locked_gpc_epoch.store(0, Ordering::Relaxed);
         slot.gpu_id.store(0, Ordering::Release);
     }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn power_limit_slot_stays_owned_until_post_join_release() {
+    let _lock = lock_test_engine_pool();
+    let node = test_rmapi_node();
+    let gpu = add_test_gpu(node.node, 0xe1, 0x1db4, 0x1400_00a1);
+    let other_gpu = 0xfca1_9700;
+    set_gpu_power_limit_request_mw(gpu, 180_000);
+
+    // SAFETY: this test owns the node and serializes access with the test engine lock.
+    assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(node.node, 0, 0xe1, 0) }, 0);
+    set_gpu_power_limit_request_mw(other_gpu, 150_000);
+    assert_eq!(gpu_power_limit_mw(gpu), 180_000);
+    assert_eq!(gpu_power_limit_mw(other_gpu), 150_000);
+
+    nv_rs_rmapi_gpu_release_power_slot(gpu);
+    assert!(power_limit_slot(gpu, false).is_none());
+    assert_eq!(gpu_power_limit_mw(other_gpu), 150_000);
+    nv_rs_rmapi_gpu_release_power_slot(other_gpu);
 }
 
 /// Effective power cap in mW to publish in telemetry updates: nonzero user `-pl` override
@@ -12215,7 +12307,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         (&mut *node).detach_with(&mut KernelOs, gpu_id);
         // and the control files' attachments of it, which a GPU added later at this address would inherit
         (&mut *node).forget_attachments(gpu_id);
-        reset_gpu_power_limit_slot(gpu_id);
         (&mut *node).classes.memory.set_bar1_mappable_end(gpu_id, 0);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => {
@@ -13588,7 +13679,7 @@ fn ga10x_facts_publishes_vbios_facts_from_prom() {
     struct SlotReset(u32);
     impl Drop for SlotReset {
         fn drop(&mut self) {
-            reset_gpu_power_limit_slot(self.0);
+            nv_rs_rmapi_gpu_release_power_slot(self.0);
         }
     }
     let _lock = lock_test_engine_pool();
@@ -19897,7 +19988,7 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
         unsafe { read_vbios_facts(pci, &mut facts, rd, table_fails, false, None, None, None) };
         assert!(!facts.vbios_no_pwr_limit);
     }
-    reset_gpu_power_limit_slot(gpu_id);
+    nv_rs_rmapi_gpu_release_power_slot(gpu_id);
     assert_eq!(gpu_vbios_power_limits(gpu_id), None);
 }
 
@@ -20002,7 +20093,7 @@ fn read_vbios_facts_reads_runtime_perf_spec_without_bios_version() {
     // The legacy path applies its read as is, so `None` clears the slot.
     apply_vbios_power_limits(&mut runtime_facts, 0xec00_0f82, power_limits);
     assert_eq!(gpu_vbios_power_limits(0xec00_0f82), None);
-    reset_gpu_power_limit_slot(0xec00_0f82);
+    nv_rs_rmapi_gpu_release_power_slot(0xec00_0f82);
 
     // Legacy activation keeps its version gate: an earlier record is cleared and no
     // spec is read when the PROM 'B' version is unavailable.
