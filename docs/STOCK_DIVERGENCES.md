@@ -1172,6 +1172,37 @@ a new entry starts at SD-26.
   (`nv_rs_rmapi_gpu_remove`, `HMM_VRAM_CLIENT`).
 - **Status:** open.
 
+### SD-269: a GPU that stops confirming TLB invalidates during its end keeps HMM pages it may still write
+
+- **Stock:** UVM retains the GPU from RM while a VA space uses it, so the GPU never goes before
+  `uvm_hmm_unregister_gpu` (`uvm_hmm.c:322-375`, open-gpu-kernel-modules 615.71.09) unmapped it from every block,
+  with the GPU still running. A CPU invalidation waits for its unmap push without a limit (`uvm_tracker_wait`), ended
+  early only by a global fatal error (SD-92).
+- **nvidia_rs:** a GA10x GPU can end while VA spaces still use it (removal, a suspend's teardown). From before its slot
+  leaves `ACTIVE` until `nv_rs_uvm_vid_area_ending` returns, HMM can still reach it for TLB invalidates
+  (`ga10x::hmm_end_begins`, `nv_rs_uvm_hmm_gpu_flushable`). The fault service is closed first, so HMM maps nothing on it
+  again, then every HMM PTE of the GPU is cleared, a kept tree's and a closed file's block's too, and one TLB invalidate
+  confirmed for all of them (`nv_rs_uvm_hmm_gpu_unmap`), before its device pages move back. From then until its DMA stop
+  is confirmed the GPU holds no translation to a pageable page. A CPU invalidation in that time goes on trying while the
+  GPU is reachable. What differs: an invalidate the GPU does not confirm while still reachable is tried again, 1 ms
+  apart, for about one second in all, each try's own wait for the GPU included, the last one possibly ending after it
+  (`NV_RS_UVM_HMM_END_MS`), by the end's unmap, which holds the RM API node lock and `nv_rs_uvm_lock` meanwhile, and by
+  each callback. Then the callback returns, and the pages stay referenced and DMA-mapped (held) until the GPU's DMA stop
+  is confirmed, or for good. Such a GPU, and one whose hardware is gone, may still write through a translation it
+  cached: into a page the CPU write-protected, or after `fork()` into the copy-on-write page the other process keeps.
+  The log has "GPU ... ends with mappings whose TLB invalidate was not confirmed" or "HMM invalidate: GPU ... is
+  ending".
+- **Why:** the end waits for `nv_rs_uvm_lock` in `nv_rs_uvm_hmm_gpu_unmap`, and a task holding that lock can reclaim
+  into the callback; a callback that waited for the end without a limit could wait for itself. A GPU that answers
+  confirms the first invalidate.
+- **Stock's likely reason:** its GPU outlives every mapping of it, and its fatal error stops all UVM work.
+- **Suspect it when:** a process sees data it did not write after `fork()` or `mprotect()` while a GPU was being
+  removed or suspended, together with one of the log lines above.
+- **Code:** `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_hmm_gpu_unmap`, `nv_rs_uvm_hmm_invalidate`,
+  `NV_RS_UVM_HMM_END_MS`, comment `stock divergence SD-269`); `src/nvidia/kernel/ga10x.rs` (`hmm_end_begins`,
+  `vid_area_ending`, `get_hmm`); `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_hmm_gpu_flushable`).
+- **Status:** open.
+
 ### SD-172: `UVM_MIGRATE` over pageable memory runs after the ioctl's locks, and not to a GPU yet
 - **Stock:** `uvm_api_migrate` (`uvm_migrate.c:839-1066`, open-gpu-kernel-modules 615.71.09) holds the VA space's
   mm (`mmap_lock`) and the VA space lock for the whole call. A range that no VA range covers is
