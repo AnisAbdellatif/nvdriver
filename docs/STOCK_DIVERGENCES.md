@@ -401,6 +401,32 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/gsp_clk_offset.rs` (`gv100_clk_domains_info`).
 - **Status:** open.
 
+### SD-286: 620 userspace on GSP-RM 580 reads a clock's target as its actual clock
+
+- **Stock:** GSP-RM writes RUSD's `clkPublicDomainInfos` (the CPU-RM never does). In 620.85.02 each of the four
+  domains (graphics, memory, video, SM) is `{ targetClkMHz, actualClkKHz }` (620.85.02 `cl00de.h:110-118`, section at
+  `:437`); in 580.178.04 it is `{ targetClkMHz }` only (580.178.04 `cl00de.h:133-140`, `:378`). NVML reads its current
+  clocks (`nvmlDeviceGetClockInfo`, `nvmlDeviceGetClock` current) from that section before any control:
+  `libnvidia-ml.so.620.85.02` answers `actualClkKHz / 1000` (`0xf8130`, read at `0xf81c3`, pick at `0xf81e7`-`0xf8353`),
+  `libnvidia-ml.so.580.178.04` answers `targetClkMHz` itself (`0xe7b30`). When the section is unpublished, or the 620
+  value is `0xffffffff`, NVML asks `CLK_GET_INFO_V2` (`0x2080_9004`) for the domain's measured `actualFreq` instead
+  (`0x128130` falls back to `0x11efe0`). Stock 620.85.02 on an RTX 3090 at P8: graphics and SM 210 MHz.
+- **nvdriver:** in 580 mode for 620 userspace (`ga10x_gsp=1 driver_version=620.85.02`) the 620-layout shadow gets
+  GSP-RM 580's section widened: `targetClkMHz` copied, `actualClkKHz` = `targetClkMHz * 1000`, and `0xffffffff` (the
+  reader then asks the control, as before) for a target of 0 or `0xffffffff`. Before, the section stayed unpublished,
+  NVML asked `CLK_GET_INFO_V2`, whose GPCCLK `actualFreq` from GSP-RM 580 reads 0 on an idle GA102 at P8 (inferred from
+  nvidia-smi's 0 MHz graphics and SM clocks there; the reply itself was not captured), where stock shows 210.
+- **Why:** GSP-RM 580 does not provide the actual clock; its target is what stock 580 userspace reports on the same
+  firmware, and it is the stock mechanism (a RUSD read) with the only value the firmware has.
+- **Stock's likely reason:** not stated; the 620 `actualClkKHz` is presumably GSP-RM 620's measured or effective clock.
+- **Suspect it when:** under 620 userspace on the 580 firmware a current clock differs a little from stock 620 under
+  load (a target where stock shows a measured value), a current clock reads 0 because GSP-RM 580 published a target
+  of 0 for a domain it does clock, or a current clock stays fixed while the GPU's clock moves (GSP-RM 580 stopped
+  updating the section; NVML 620 does not fall back while the section stays published).
+- **Code:** `src/nvidia/src/rmapi/rusd.rs` (`refresh_shadow`, `clk_public_domain_620`), comment `stock divergence
+  SD-286`.
+- **Status:** open.
+
 ### SD-43 — Final post-Phase-3 `LDIV_0/1` and settled `VID0_PWM_0/1` readback in `restore_gv100_p0`
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`SHA256 5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`: `_nv050280rm` `0x894ed0`, `_nv050287rm` `0x8f1d80`, `_nv014808rm` `0x894980`, `_nv059253rm` `0xa8a130`). In the inspected RM change/voltage paths, stock delegates runtime clock and voltage transitions to its P-state sequencer and PMU RPCs and does not perform a post-NAFLL-ramp BAR0 re-read of `LDIV_0`/`LDIV_1` (`0x1371d0`/`0x1371d8`) and settled `VID0_PWM_0`/`VID0_PWM_1` (`0x20340`/`0x20344`, `bDone = (~VID0_PWM_1) >> 31`) to gate release of a retained open-loop teardown baseline (uninspected firmware/teardown paths are not claimed absent).
