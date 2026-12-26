@@ -822,6 +822,76 @@ impl PowerCapGovernor {
     }
 }
 
+/// Type-4 VBIOS thermal row that lowers the power limit (stock PMU `0x8452`, `0x84b4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThermalPowerPolicy {
+    pub fast_above: NvTemp,
+    pub down_above: NvTemp,
+    pub hold_from: NvTemp,
+    pub release_below: NvTemp,
+    pub fast_mw: u32,
+    pub down_mw: u32,
+    pub up_mw: u32,
+}
+
+/// The memory row's request before aggregation with operator and other policy limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThermalPowerLimit {
+    policy: Option<ThermalPowerPolicy>,
+    min_mw: u32,
+    max_mw: u32,
+    request_mw: u32,
+}
+
+impl Default for ThermalPowerLimit {
+    fn default() -> Self {
+        Self::new(None, 0, 0)
+    }
+}
+
+impl ThermalPowerLimit {
+    pub const fn new(policy: Option<ThermalPowerPolicy>, min_mw: u32, max_mw: u32) -> Self {
+        Self {
+            policy,
+            min_mw,
+            max_mw,
+            request_mw: max_mw,
+        }
+    }
+
+    /// Limit for this tick. Missing readings hold the request, and 0 disables the limit.
+    pub fn tick(&mut self, limit_mw: u32, power_mw: Option<u32>, celsius: Option<u8>) -> u32 {
+        let (Some(policy), true) = (&self.policy, limit_mw != 0) else {
+            return limit_mw;
+        };
+        if let (Some(power_mw), Some(celsius)) = (power_mw, celsius) {
+            let temp = NvTemp::from_celsius(i32::from(celsius));
+            let effective_mw = limit_mw.min(self.request_mw);
+            let (next, comparison_mw) = if temp > policy.fast_above {
+                (power_mw.saturating_sub(policy.fast_mw), power_mw)
+            } else if temp > policy.down_above {
+                (power_mw.saturating_sub(policy.down_mw), power_mw)
+            } else if effective_mw < self.request_mw {
+                // The PMU leaves the row alone while a lower limit controls the policy (0x8575).
+                return effective_mw;
+            } else if temp < policy.release_below {
+                (self.max_mw, effective_mw)
+            } else if temp < policy.hold_from {
+                (self.request_mw.saturating_add(policy.up_mw), effective_mw)
+            } else {
+                return effective_mw;
+            };
+            let next = next.max(self.min_mw).min(self.max_mw);
+            // The PMU compares a reduction against measured power (0x855a), and
+            // recovery against the effective policy limit (0x8575), before filing (0x85a4).
+            if next != comparison_mw {
+                self.request_mw = next;
+            }
+        }
+        limit_mw.min(self.request_mw)
+    }
+}
+
 /// Thermal policy thresholds (`SFXP24_8` `NvTemp`) and throttle evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThermalPolicyState {
@@ -1133,6 +1203,76 @@ mod tests {
         // 290 W is the last value that holds the cap; below it the cap rises.
         assert_eq!(tick(u16::MAX, 290_000), (180, CLOCK_REASON_SW_POWER_CAP));
         assert_eq!(tick(u16::MAX, 289_999), (182, 0));
+    }
+
+    const TESLA_MEMORY: ThermalPowerPolicy = ThermalPowerPolicy {
+        fast_above: NvTemp::from_celsius(86),
+        down_above: NvTemp::from_celsius(85),
+        hold_from: NvTemp::from_celsius(84),
+        release_below: NvTemp((85 * 32 - 159) << 3),
+        fast_mw: 15_000,
+        down_mw: 5_000,
+        up_mw: 5_000,
+    };
+
+    #[test]
+    fn hot_memory_lowers_the_power_limit_in_the_steps_of_the_pmu() {
+        let mut lim = ThermalPowerLimit::new(Some(TESLA_MEMORY), 100_000, 250_000);
+        for c in [70, 83, 85] {
+            assert_eq!(lim.tick(250_000, Some(240_000), Some(c)), 250_000);
+        }
+        assert_eq!(lim.tick(250_000, Some(230_000), Some(86)), 225_000);
+        assert_eq!(lim.tick(250_000, Some(224_000), Some(87)), 209_000);
+        assert_eq!(lim.tick(250_000, Some(200_000), Some(84)), 209_000);
+        assert_eq!(lim.tick(250_000, Some(200_000), None), 209_000);
+        assert_eq!(lim.tick(250_000, None, Some(87)), 209_000);
+        assert_eq!(lim.tick(250_000, None, Some(70)), 209_000);
+        assert_eq!(lim.tick(200_000, Some(190_000), Some(83)), 200_000);
+        assert_eq!(lim.tick(250_000, Some(200_000), Some(84)), 209_000);
+        assert_eq!(lim.tick(250_000, Some(200_000), Some(83)), 214_000);
+        for _ in 0..8 {
+            lim.tick(250_000, Some(200_000), Some(81));
+        }
+        assert_eq!(lim.tick(250_000, Some(200_000), Some(84)), 250_000);
+        assert_eq!(lim.tick(250_000, Some(230_000), Some(86)), 225_000);
+        assert_eq!(lim.tick(250_000, Some(200_000), Some(80)), 250_000);
+        assert_eq!(lim.tick(250_000, Some(104_000), Some(90)), 100_000);
+        let mut none = ThermalPowerLimit::new(None, 100_000, 250_000);
+        assert_eq!(none.tick(250_000, Some(240_000), Some(99)), 250_000);
+        let mut fresh = ThermalPowerLimit::new(Some(TESLA_MEMORY), 100_000, 250_000);
+        assert_eq!(fresh.tick(0, Some(240_000), Some(99)), 0);
+        assert_eq!(fresh.tick(250_000, None, Some(87)), 250_000);
+        assert_eq!(fresh.tick(250_000, Some(240_000), None), 250_000);
+    }
+
+    #[test]
+    fn memory_request_survives_a_lower_operator_limit_during_release() {
+        let mut limit = ThermalPowerLimit::new(Some(TESLA_MEMORY), 100_000, 250_000);
+        assert_eq!(limit.tick(250_000, Some(215_000), Some(87)), 200_000);
+        assert_eq!(limit.tick(180_000, Some(170_000), Some(79)), 180_000);
+        assert_eq!(limit.tick(250_000, Some(195_000), Some(84)), 200_000);
+        assert_eq!(limit.tick(250_000, None, Some(79)), 200_000);
+        assert_eq!(limit.tick(250_000, Some(195_000), Some(79)), 250_000);
+    }
+
+    #[test]
+    fn memory_request_survives_recovery_to_an_equal_operator_limit() {
+        let mut limit = ThermalPowerLimit::new(Some(TESLA_MEMORY), 100_000, 250_000);
+        assert_eq!(limit.tick(250_000, Some(215_000), Some(87)), 200_000);
+        assert_eq!(limit.tick(205_000, Some(195_000), Some(83)), 205_000);
+        assert_eq!(limit.tick(250_000, Some(200_000), Some(84)), 205_000);
+    }
+
+    #[test]
+    fn memory_request_uses_policy_bounds_and_skips_equal_filings() {
+        let mut limit = ThermalPowerLimit::new(Some(TESLA_MEMORY), 100_000, 270_000);
+        assert_eq!(limit.tick(250_000, Some(275_000), Some(87)), 250_000);
+        assert_eq!(limit.tick(270_000, Some(250_000), Some(84)), 260_000);
+        // At 100 W the clamped reduction equals the measurement and is not filed.
+        assert_eq!(limit.tick(270_000, Some(100_000), Some(87)), 260_000);
+        assert_eq!(limit.tick(270_000, Some(104_000), Some(87)), 100_000);
+        assert_eq!(limit.tick(270_000, Some(300_000), Some(87)), 270_000);
+        assert_eq!(limit.request_mw, 270_000);
     }
 
     #[test]
