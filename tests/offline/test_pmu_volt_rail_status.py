@@ -20,6 +20,7 @@ FUNCTIONS = [
     "pmu_write_group",
     "pmu_ask_vfe_vars",
     "pmu_power_read_has_no_time",
+    "pmu_tick_is_short",
     "pmu_power_read_blocked",
     "pmu_power_read",
     "pmu_check_input_limits",
@@ -51,6 +52,7 @@ FUNCTIONS = [
     "pmu_fan_start_commands",
     "pmu_fan_load_on",
     "teardown_gv100_pmu_fan",
+    "show_fan_in_hwmon",
     "runtime_pmu_fan_status",
     "pmu_fan_cooler_status",
     "pmu_surface_at",
@@ -328,6 +330,11 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         steps = owner[owner.index("void nv_rs_fan_start_log("):].split("steps[] = {", 1)[1].split("}", 1)[0]
         names = "v100_fan_control=0|no VBIOS tables|unknown fan tables|THERM groups|cooler group|policy group|FAN_LOAD"
         self.assertEqual(re.findall(r'"(.*?)"', steps), names.split("|"))
+
+    def test_hwmon_fan_bits(self):
+        header = (Path(__file__).parents[2] / "kernel-open/nvidia/hwmon_adapter.h").read_text(encoding="utf-8")
+        self.assertRegex(header, r"FAN_VALID_PWM +\(1u << 0\)\n#define NV_RS_HWMON_FAN_VALID_RPM +\(1u << 1\)")
+        self.assertIn("const PWM_AND_RPM: u32 = 1 << 0 | 1 << 1;", BRINGUP_RS.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

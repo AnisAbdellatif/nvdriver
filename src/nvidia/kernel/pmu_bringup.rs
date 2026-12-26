@@ -137,6 +137,7 @@ unsafe extern "C" {
     fn nv_rs_v100_pmu_volt() -> bool;
     fn nv_rs_v100_fan_control() -> bool;
     fn nv_rs_fan_start_log(gpu_id: u32, step: u32, status: u32, open_fails: bool);
+    fn nv_rs_hwmon_update_fan(gpu_id: u32, fan_mask: u32, pwm_0_255: u32, rpm: u32);
     fn nv_rs_idle_pstate() -> bool;
     fn nv_rs_idle_pstate_delay_s() -> u32;
     fn nv_rs_idle_pstate_gpc_khz() -> u32;
@@ -601,7 +602,7 @@ struct Persist {
     gpccs_start: Option<u32>,
     /// The budget of the starts while they run (`level_guard::Budget`):
     /// every wait started meanwhile ends no later. `None` in teardown and in runtime, except in the ticks
-    /// that `RuntimeP0State::tick_budget` limits.
+    /// that `RuntimeP0State::tick_budget` limits, and in the fan query at the end of a tick.
     budget: Option<level_guard::Budget>,
     /// Set when entering the optional NVDEC start, cleared on LPQ publication or exit.
     #[cfg(not(nv_rs_edu_guest))]
@@ -3164,6 +3165,8 @@ fn run_runtime_engines(
                                     unsafe { (*io.parts.persist.as_ptr()).tick_aux.assume_init_mut() };
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
                                     #[cfg(not(nv_rs_edu_guest))]
+                                    let tick_start_ns = crate::clock::LinuxClock.monotonic_ns();
+                                    #[cfg(not(nv_rs_edu_guest))]
                                     set_parts_budget(parts_ptr, p0_state.tick_budget());
                                     let this_gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
                                     #[cfg(not(nv_rs_edu_guest))]
@@ -5027,6 +5030,10 @@ fn run_runtime_engines(
                                     // is set by now, and its values are published.
                                     #[cfg(not(nv_rs_edu_guest))]
                                     if is_1hz_tick {
+                                        // The query adds nothing to a tick that has already waited for a slow PMU: a GR
+                                        // reset or an HSHUB update waits 5 s for this thread.
+                                        let budget = level_guard::Budget::lasting(tick_start_ns, TICK_PMU_US);
+                                        set_parts_budget(parts_ptr, Some(budget));
                                         {
                                             let mut pio = PmuIo {
                                                 registers: &mut *regs,
@@ -5037,7 +5044,7 @@ fn run_runtime_engines(
                                             };
                                             // A query without its full time could end as an open request,
                                             // which stops the power reads (SD-186).
-                                            if !pmu_power_read_has_no_time(&mut pio) {
+                                            if !pmu_tick_is_short(&mut pio) {
                                                 runtime_pmu_fan_status(&mut pio);
                                             }
                                         }
@@ -7139,8 +7146,14 @@ fn pmu_power_record(io: &mut PmuIo<'_, '_>, mask: u32) -> Result<(u32, u32), NvS
 /// would count as failed and could take the clock to the floor (stock divergence SD-186), so the next tick asks.
 #[cfg(not(nv_rs_edu_guest))]
 fn pmu_power_read_has_no_time(io: &mut PmuIo<'_, '_>) -> bool {
+    field!(io, status_shape).is_some() && pmu_tick_is_short(io)
+}
+
+/// Whether a tick with a deadline has less time left than a PMU command should have.
+#[cfg(not(nv_rs_edu_guest))]
+fn pmu_tick_is_short(io: &mut PmuIo<'_, '_>) -> bool {
     let needed_ns = crate::clock::LinuxClock.monotonic_ns() + POWER_READ_US * 1000;
-    field!(io, status_shape).is_some() && field!(io, budget).is_some_and(|budget| budget.spent(needed_ns))
+    field!(io, budget).is_some_and(|budget| budget.spent(needed_ns))
 }
 
 /// The (status, CPUCTL) for the log if no power read may be sent now: a request that timed out, whoever
@@ -8100,9 +8113,23 @@ fn pmu_fan_group_set(
     reply
 }
 
-/// Asks the PMU for the state of the cooler and keeps the answer in the fan session.
-/// Without a session there is nothing to ask. Runs once a second, where stock asks when a
-/// client does; its timer poller is off on a GV100 (stock divergence SD-187).
+/// Shows the state of the fan in hwmon, as `fan1_input` and `pwm1`. `None` clears both.
+#[cfg(not(nv_rs_edu_guest))]
+fn show_fan_in_hwmon(gpu_id: u32, cooler: Option<gv100_pmu_tables::Gv100FanCoolerStatus>) {
+    // NV_RS_HWMON_FAN_VALID_PWM and _RPM of hwmon_adapter.h.
+    const PWM_AND_RPM: u32 = 1 << 0 | 1 << 1;
+    // The current duty. Stock's fan level is another number on a board whose policy sets a speed:
+    // rpm / maximum rpm (`_nv013269rm` `0x466238`).
+    let (mask, pwm, rpm) = cooler.map_or((0, 0, 0), |cooler| {
+        (PWM_AND_RPM, fan_cooler::fxp16_to_hwmon_pwm(cooler.pwm_current), cooler.rpm)
+    });
+    // SAFETY: the C side takes scalars, finds the sensor by the ID and holds only its own spinlocks.
+    unsafe { nv_rs_hwmon_update_fan(gpu_id, mask, pwm, rpm) };
+}
+
+/// Asks the PMU for the state of the cooler, keeps the answer in the fan session and shows it
+/// in hwmon. Without a session there is nothing to ask. Runs once a second, where stock asks
+/// when a client does; its timer poller is off on a GV100 (stock divergence SD-187).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_fan_status(io: &mut PmuIo<'_, '_>) {
@@ -8112,6 +8139,7 @@ fn runtime_pmu_fan_status(io: &mut PmuIo<'_, '_>) {
     // SAFETY: the locked GPU registers provide the live PCI token.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let status = pmu_fan_cooler_status(io, gpu_id, &fan);
+    show_fan_in_hwmon(gpu_id, status.ok());
     if fan.status.map(Result::err) != Some(status.err()) {
         let (rpm, pwm) = status.map_or((0, 0), |cooler| (cooler.rpm, cooler.pwm_requested));
         // SAFETY: the logger consumes only scalar values.
@@ -8179,10 +8207,12 @@ fn teardown_gv100_pmu_fan(io: &mut PmuIo<'_, '_>) {
     let Some(mut fan) = field!(io, fan).take() else {
         return;
     };
+    // SAFETY: the locked GPU registers provide the live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    // No query follows, so the last speed must not stay.
+    show_fan_in_hwmon(gpu_id, None);
     // stock divergence SD-135: also after a GPU open that failed later than the fan session's.
     if fan.posted || fan.cooling.requires_unload(field!(io, transport), io) {
-        // SAFETY: the locked GPU registers provide the live PCI token.
-        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
         let mut sets = [u32::MAX; 2];
         let unloaded = {
             let transport = field!(io, transport);
@@ -8581,7 +8611,7 @@ const START_VOLT_TRIES: u8 = 8;
 /// tick; a clock goes up only after the rail was measured, and down before the rail.
 #[cfg(not(nv_rs_edu_guest))]
 const TICK_PMU_US: u64 = 4_000_000;
-/// The least time that such a tick must have left for a power read.
+/// The least time that such a tick must have left for a power read, and any tick for its fan query.
 #[cfg(not(nv_rs_edu_guest))]
 const POWER_READ_US: u64 = 2_000_000;
 
