@@ -40494,3 +40494,129 @@ fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
         status::INVALID_STATE.0
     );
 }
+
+/// `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION` (0x20800301) for the FIFO method event on GPUs without GSP-RM, in the
+/// order of stock 580.178.04 `_nv057625rm`: INVALID_STATE with no event on the subdevice, then the action.
+#[test]
+fn fifo_event_notification_needs_an_event_on_the_subdevice() {
+    use super::channel_tests::RecordingEngine;
+
+    let (mut node, call, client, _, subdevice) = pre_gsp_caps_node(0x1400_00a1, 0x1db1_10de);
+    let mut engine = RecordingEngine::default();
+    let mut set = |node: &mut Node, event: u32, action: u32| {
+        let mut params = [0u8; 20];
+        params[..4].copy_from_slice(&event.to_le_bytes());
+        params[4..8].copy_from_slice(&action.to_le_bytes());
+        let handles = [client, subdevice];
+        capability_control(
+            node,
+            &mut engine,
+            &call,
+            handles,
+            0x2080_0301,
+            &mut params,
+            &mut [],
+        )
+    };
+    assert_eq!(set(&mut node, 0x23, 2), status::INVALID_STATE.0);
+    let slot = node.classes.events.events.alloc_slot().unwrap();
+    node.classes.events.events[slot] = Some(super::event::Event {
+        client,
+        handle: 0x5c00_0301,
+        class: super::event::CLASS_OS_EVENT,
+        source: subdevice,
+        notify_index: 0x23,
+        record: 1,
+        callback_fn: 0,
+        callback_arg: 0,
+        nonstall: false,
+        gpu_id: 0,
+        host_trigger_pending: false,
+    });
+    assert_eq!(set(&mut node, 0x23, 2), status::OK.0);
+    assert_eq!(set(&mut node, 0x23, 0), status::OK.0);
+    assert_eq!(set(&mut node, 0x23, 3), status::INVALID_ARGUMENT.0);
+    // other events keep the earlier answer
+    assert_eq!(set(&mut node, 0x0c, 2), status::INVALID_STATE.0);
+}
+
+/// `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (0x20802a03). The words and the refusals of GM107 and GP102 are those of stock
+/// 580.178.04 run offline through the control entry (engine types 0, 9 to 13, 64). Stock's GV100 gave each present
+/// engine the word of its `CE_GET_ALL_CAPS` reply, so this test holds the two controls together there.
+#[test]
+fn ce_caps_v2_gives_one_engine_of_the_all_caps_reply() {
+    use super::channel_tests::RecordingEngine;
+
+    const GM107: (u32, u32) = (0x1170_00a2, 0x1391_10de);
+    const GP102: (u32, u32) = (0x1320_00a1, 0x1b38_10de);
+    const GV100: (u32, u32) = (0x1400_00a1, 0x1db1_10de);
+    const GP100: (u32, u32) = (0x1300_00a1, 0x15f8_10de);
+    // the copy engine load has run; this node has no registers to read the map from, so GV100
+    // gets a made-up one (the other chips have a default)
+    let loaded = |(boot0, pci): (u32, u32)| {
+        let mut built = pre_gsp_caps_node(boot0, pci);
+        built.0.gpus.facts_mut(0xb300).unwrap().ce = if (boot0, pci) == GV100 {
+            CeState::Loaded(CeMapping::from_present_mask(0x0f, 0x03))
+        } else {
+            CeState::Unknown
+        };
+        built
+    };
+    let ask = |chip: (u32, u32), engine_type: u32| {
+        let (mut node, call, client, _, subdevice) = loaded(chip);
+        let mut engine = RecordingEngine::default();
+        let mut params = [0xaau8; 8];
+        params[..4].copy_from_slice(&engine_type.to_le_bytes());
+        let st = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [client, subdevice],
+            0x2080_2a03,
+            &mut params,
+            &mut [],
+        );
+        if st != 0 {
+            assert_eq!(params[4..], [0xaa; 4], "a refusal writes nothing");
+            return Err(st);
+        }
+        assert_eq!(params[6..], [0xaa; 2], "capsTbl has two bytes");
+        Ok(u16::from_le_bytes([params[4], params[5]]))
+    };
+    let refused = Err(status::NOT_SUPPORTED.0);
+    for (engine_type, word) in [(9, 0x0360), (11, 0x0361), (64, 0x0360)] {
+        assert_eq!(ask(GM107, engine_type), Ok(word), "{engine_type}");
+    }
+    for engine_type in [0, 8, 10, 12, 0x1000] {
+        assert_eq!(ask(GM107, engine_type), refused, "{engine_type}");
+    }
+    for (engine_type, word) in [(9, 0x03e3), (10, 0x03e3), (11, 0x03e0), (12, 0x03e0)] {
+        assert_eq!(ask(GP102, engine_type), Ok(word), "{engine_type}");
+    }
+    assert_eq!(ask(GP102, 13), refused);
+
+    let (mut node, call, client, _, subdevice) = loaded(GV100);
+    let mut engine = RecordingEngine::default();
+    let mut all = [0u8; 136];
+    let st = capability_control(
+        &mut node,
+        &mut engine,
+        &call,
+        [client, subdevice],
+        CMD_CE_ALL_CAPS,
+        &mut all,
+        &mut [],
+    );
+    assert_eq!(st, 0);
+    for lce in 0..8 {
+        let word = u16::from_le_bytes([all[2 * lce], all[2 * lce + 1]]);
+        let expected = if all[0x80] & (1 << lce) != 0 {
+            Ok(word)
+        } else {
+            refused
+        };
+        assert_eq!(ask(GV100, 9 + lce as u32), expected, "{lce}");
+    }
+    // not run offline: GP100 keeps the refusal
+    assert_eq!(ask(GP100, 9), refused);
+}

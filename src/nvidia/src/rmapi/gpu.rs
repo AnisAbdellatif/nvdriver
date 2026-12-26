@@ -7047,6 +7047,42 @@ pub fn ce_all_caps_for_arch(
     }
 }
 
+/// [`ce_all_caps_for_arch`] for the copy-engine state of this GPU.
+fn ce_all_caps_loaded(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    let mapping = match gpu.ce {
+        CeState::Loaded(mapping) => Some(mapping),
+        CeState::Unknown => CeMapping::default_for_arch(gpu.arch()),
+        CeState::NotLoaded => None,
+        CeState::Invalidated => return status::INVALID_STATE,
+    };
+    match mapping {
+        Some(mapping) => ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params),
+        None => status::NOT_SUPPORTED,
+    }
+}
+
+/// `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (0x20802a03): `ceEngineType` at 0, `capsTbl[2]` at 4, taken
+/// from `all`, the `GET_ALL_CAPS` reply. Stock 580.178.04 takes COPY0.. (9) and
+/// COMP_DECOMP_COPY0.. (0x40); any other type, and an engine that is not present, is
+/// NOT_SUPPORTED with nothing written.
+fn ce_caps_v2(all: &[u8], params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let lce = match get(params, 0) {
+        engine @ 9..29 => engine - 9,
+        engine @ 0x40..0x54 => engine - 0x40,
+        _ => return status::NOT_SUPPORTED,
+    };
+    if lce >= 8 || all[0x80] & (1 << lce) == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    // two bytes: stock leaves the two bytes after `capsTbl` as they were
+    params[4] = all[2 * lce as usize];
+    params[5] = all[2 * lce as usize + 1];
+    status::OK
+}
+
 /// GV100 `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` facts: the present mask and the cap word of each
 /// LCE `0..8` (zero for an LCE not present), derived from the programmed `CeMapping`
 /// (`_nv018882rm` + `_nv039741rm`) so topologies with fewer than 8 LCEs (4-GPU NV2 `0x7f`,
@@ -15053,6 +15089,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_COMPUTE_PASCAL_B
             | channel::CLASS_3D_VOLTA
             | channel::CLASS_TWOD
+            | channel::CLASS_I2M
             | channel::CLASS_COPY
             | channel::CLASS_COPY_MAXWELL
             | channel::CLASS_COPY_PASCAL_A
@@ -17088,19 +17125,41 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 4, mask);
                 status::OK
             }
-            CMD_CE_ALL_CAPS => match gpu.ce {
-                CeState::Loaded(mapping) => {
-                    ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
+            CMD_CE_ALL_CAPS => ce_all_caps_loaded(gpu, params),
+            // NV2080_CTRL_CMD_CE_GET_CAPS_V2: one copy engine of the reply above. Stock 580.178.04
+            // run offline on GM107, GP102 and GV100; other chips keep the refusal of `ctrl_ext6`.
+            ctrl_ext6::CMD_CE_2A03
+                if matches!(gpu.arch(), [0x110, 7, _] | [0x130, 2, _] | [0x140, 0, _]) =>
+            {
+                // hygiene-allow: black_box (136 bytes of zero would become a memset call)
+                let mut all = [core::hint::black_box([0u8; 8]); 17];
+                match ce_all_caps_loaded(gpu, all.as_flattened_mut()) {
+                    status::OK => ce_caps_v2(all.as_flattened(), params),
+                    refused => refused,
                 }
-                CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
-                    Some(mapping) => {
-                        ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
-                    }
-                    None => status::NOT_SUPPORTED,
-                },
-                CeState::NotLoaded => status::NOT_SUPPORTED,
-                CeState::Invalidated => status::INVALID_STATE,
-            },
+            }
+            // NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION for NV2080_NOTIFIERS_FIFO_EVENT_MTHD, in the
+            // order of stock's `_nv057625rm`: no event on the subdevice, then the action. No state
+            // is kept, and the interrupt that posts this event is not serviced (SD-221).
+            ctrl_ext7::CMD_SUBDEV_0301
+                if gpu.is_pre_gsp()
+                    && !gpu.is_gv11b()
+                    && params.len() >= 8
+                    && get(params, 0) == event::FIFO_EVENT_MTHD =>
+            {
+                let has_event = self
+                    .classes
+                    .events
+                    .events
+                    .iter()
+                    .flatten()
+                    .any(|e| e.client == object.client && e.source == object.handle);
+                match get(params, 4) {
+                    _ if !has_event => status::INVALID_STATE,
+                    0..=2 => status::OK,
+                    _ => status::INVALID_ARGUMENT,
+                }
+            }
             // 0x20800406 `_nv058659rm` [A]: NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
             // (264 bytes). `source` at +0 (u8), `count` at +1 (u8 <= 16), pairs `(cpu, gpu)` at
             // +0x08 + 16*i and +0x10 + 16*i.

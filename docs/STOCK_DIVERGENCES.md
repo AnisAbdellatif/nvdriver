@@ -4405,6 +4405,22 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_detect_caller_lib_version` exported), `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_open`, `nv_rs_uvm_file_init(file, caller_version, len)`), `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_file_init`, `nv_rs_uvm_file_open_module`), `src/nvidia/kernel/rmapi_node.rs` (`negotiated_major_for_pid`), `src/nvidia/src/rmapi/node.rs` (`caller_lib_version_major`, `hint_caller_build_version`), `src/nvidia/src/rmapi/client.rs` (`caller_hint_major_supported`).
 - **Status:** open.
 
+## FIFO method event on pre-GSP GPUs
+
+### SD-221: `0x20800301` for `FIFO_EVENT_MTHD` records nothing on pre-GSP GPUs
+
+- **Stock:** 580.178.04 `_nv057625rm` keeps one action for each notifier of the subdevice. SINGLE or REPEAT while the
+  action is not DISABLE is `INVALID_STATE`. The channel's non-stall interrupt then posts the event to the listeners.
+- **nvdriver:** on GPUs without GSP-RM, but not on GV11B, notifier 0x23 with an event on the subdevice answers `OK` for
+  DISABLE, SINGLE and REPEAT, and keeps no action, so a second SINGLE or REPEAT is also `OK`. The HOST engine's non-stall
+  interrupt is not serviced there, so the event is never posted for GPU work; only `0x20800308` wakes its non-stall
+  listeners. Other notifiers, and GV11B for each notifier, keep `INVALID_STATE`, also with an event.
+- **Why:** the Vulkan and OpenGL libraries stop device creation when this control fails.
+- **Stock's likely reason:** the action says if the next interrupt wakes the listener once, each time or not at all.
+- **Suspect it when:** a Vulkan or OpenGL program sleeps in `poll` on a semaphore or fence that the GPU has passed.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_SUBDEV_0301` arm).
+- **Status:** open.
+
 ## Thermal instruction list
 
 ### SD-238: Native thermal execute v2 has partial opcode and cache coverage
