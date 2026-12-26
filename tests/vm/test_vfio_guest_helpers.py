@@ -4507,10 +4507,25 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "guest can read"):  # a home mount covering the parent
                     vfio.make_out_dir(str(p / "data/run"), "t", [str(p / "data")])
                 self.assertEqual(list(models.iterdir()), [])
+                default_base = Path("/var/tmp") if Path("/var/tmp").is_dir() else Path(tempfile.gettempdir())
                 with self.assertRaisesRegex(ValueError, "guest can read"):  # --home-mount covers the default place
-                    vfio.make_out_dir(None, "t", ["/var/tmp" if Path("/var/tmp").is_dir() else tempfile.gettempdir()])
+                    vfio.make_out_dir(None, "t", [str(default_base)])
                 with self.assertRaisesRegex(ValueError, "guest can read"):
                     vfio.make_out_dir(None, "t", ["/"])
+                # A sibling directory under the default base (even one named "run") does not overlap a fresh mkdtemp.
+                # Isolate the default base inside td so host /var/tmp symlinks cannot affect the test.
+                fake_base = p / "default_base"
+                (fake_base / "run").mkdir(parents=True)
+                real_is_dir = Path.is_dir
+
+                def fake_is_dir(path_self: Path) -> bool:
+                    return False if str(path_self) == "/var/tmp" else real_is_dir(path_self)
+
+                with mock.patch.object(Path, "is_dir", fake_is_dir), \
+                        mock.patch.object(vfio.tempfile, "gettempdir", return_value=str(fake_base)):
+                    d_default = vfio.make_out_dir(None, "t", [str(fake_base / "run")])
+                    self.assertTrue(d_default.is_dir())
+                    self.assertEqual(d_default.parent, fake_base)
                 with self.assertRaisesRegex(ValueError, "guest can read"):
                     vfio.make_out_dir(str(p / "sib/run"), "t", ["/"])
                 d = vfio.make_out_dir(str(p / "sib/run"), "t", [str(models)])  # allowed sibling
