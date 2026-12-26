@@ -710,6 +710,101 @@ class BuildQemuCmdTests(unittest.TestCase):
             r = subprocess.run(["sh", "-n", str(p / "init")], capture_output=True, text=True, timeout=30)
             self.assertEqual((r.returncode, r.stderr), (0, ""), driver)
 
+    @staticmethod
+    def _fake_bzimage(release: str) -> bytes:
+        buf = bytearray(0x300)
+        buf[0x202:0x206] = b"HdrS"
+        ver_off = 0x240  # >= 0x210, encoded as offset from 0x200
+        buf[0x20E:0x210] = (ver_off - 0x200).to_bytes(2, "little")
+        raw = f"{release} (test@host) #1 SMP".encode("ascii") + b"\x00"
+        buf[ver_off:ver_off + len(raw)] = raw
+        return bytes(buf)
+
+    def test_stage_guest_kernel_prefers_host_images_over_the_staged_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kver = "6.12.0-test"
+            staged = root / "target/vm/vmlinuz"
+            staged.parent.mkdir(parents=True)
+            boot_dir, usr_mod, lib_mod = root / "boot", root / "usr/lib/modules", root / "lib/modules"
+            dst = root / "out-vmlinuz"
+
+            def stage() -> Path:
+                return vfio.stage_guest_kernel(kver, dst, staged=staged, boot_dir=boot_dir,
+                                               usr_modules=usr_mod, lib_modules=lib_mod)
+
+            # No host image: a missing, stale, non-bzImage or FIFO staged file is rejected without blocking.
+            for content in (None, self._fake_bzimage("6.11.0-old"), b"not-a-bzimage"):
+                if content is not None:
+                    staged.write_bytes(content)
+                with self.assertRaises(FileNotFoundError):
+                    stage()
+            staged.unlink()
+            os.mkfifo(staged)
+            with self.assertRaises(FileNotFoundError):
+                stage()
+            staged.unlink()
+
+            # No host image: the matching staged image is copied whole (including bytes past 64 KiB).
+            matching = self._fake_bzimage(kver) + (b"K" * 70000)
+            staged.write_bytes(matching)
+            self.assertEqual(stage(), staged)
+            self.assertEqual(dst.read_bytes(), matching)
+
+            # Each host path beats the matching staged image; /boot beats /usr/lib beats /lib.
+            for host, content in ((lib_mod / kver / "vmlinuz", b"libmod"), (usr_mod / kver / "vmlinuz", b"usrmod"),
+                                  (boot_dir / f"vmlinuz-{kver}", b"boot")):
+                host.parent.mkdir(parents=True, exist_ok=True)
+                host.write_bytes(content)
+                self.assertEqual(stage(), host)
+                self.assertEqual(dst.read_bytes(), content)
+
+    def test_build_initramfs_stages_the_kernel_through_stage_guest_kernel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            staged = root / "target/vm/vmlinuz"
+            staged.parent.mkdir(parents=True)
+            expected_kernel = self._fake_bzimage(os.uname().release) + (b"K" * 70000)
+            staged.write_bytes(expected_kernel)
+            work = root / "work"
+            work.mkdir()
+            ko = root / "nvidia_rs.ko"
+            ko.write_bytes(b"KO")
+            with mock.patch.object(vfio, "ROOT", root), mock.patch.object(vfio, "sh"), \
+                    mock.patch.object(vfio, "_host_guest_kernel", return_value=None), \
+                    mock.patch.object(vfio, "stage_busybox"), \
+                    mock.patch.object(vfio.shutil, "copy2"), \
+                    mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
+                    mock.patch.object(vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)):
+                vfio.build_initramfs("true", "", "rust", work, work / "i.gz", work / "vmlinuz", rust_ko=ko)
+            self.assertEqual((work / "vmlinuz").read_bytes(), expected_kernel)
+
+    def test_stage_guest_kernel_copies_same_descriptor_across_atomic_replace(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kver = "6.12.0-test"
+            staged = root / "target/vm/vmlinuz"
+            staged.parent.mkdir(parents=True)
+            original = self._fake_bzimage(kver) + (b"A" * 70000)
+            replacement = self._fake_bzimage("6.11.0-other") + (b"B" * 70000)
+            staged.write_bytes(original)
+            dst = root / "out-vmlinuz"
+
+            real_parse = vfio._vmlinuz_release_from_header
+
+            def replace_after_check(hdr: bytes):
+                res = real_parse(hdr)
+                tmp = staged.with_suffix(".new")
+                tmp.write_bytes(replacement)
+                os.replace(tmp, staged)
+                return res
+
+            with mock.patch.object(vfio, "_vmlinuz_release_from_header", side_effect=replace_after_check):
+                picked = vfio.stage_guest_kernel(kver, dst, staged=staged, boot_dir=root / "boot",
+                                                 usr_modules=root / "u", lib_modules=root / "l")
+            self.assertEqual(picked, staged)
+            self.assertEqual(dst.read_bytes(), original)
+
     def test_explicit_cpu_wins(self) -> None:
         cmd = self._cmd(["0000:01:00.0"], cpu="host,host-phys-bits=on")
         self.assertEqual(cmd[cmd.index("-cpu") + 1], "host,host-phys-bits=on")

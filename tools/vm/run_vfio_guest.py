@@ -46,7 +46,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -2557,6 +2557,89 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
+def _vmlinuz_release_from_header(hdr: bytes) -> Optional[str]:
+    """Extract the kernel release token from an x86 bzImage setup header (`HdrS` + `kernel_version`)."""
+    if len(hdr) < 0x210 or hdr[0x202:0x206] != b"HdrS":
+        return None
+    ver_ptr = int.from_bytes(hdr[0x20E:0x210], "little")
+    if ver_ptr == 0:
+        return None
+    off = 0x200 + ver_ptr
+    if off >= len(hdr):
+        return None
+    end = hdr.find(b"\x00", off)
+    if end == -1:
+        return None
+    text = hdr[off:end].decode("ascii", errors="ignore").strip()
+    return text.split()[0] if text else None
+
+
+def _host_guest_kernel(kver: str, *, boot_dir: Path, usr_modules: Path, lib_modules: Path) -> Optional[Path]:
+    """The distribution's kernel image for `kver` under `/boot` or a modules tree, or None."""
+    for candidate in (
+        boot_dir / f"vmlinuz-{kver}",
+        usr_modules / kver / "vmlinuz",
+        lib_modules / kver / "vmlinuz",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _open_staged_kernel(path: Path, kver: str) -> Optional[Tuple[BinaryIO, bytes]]:
+    """Open `path` if it is a regular bzImage of release `kver`: (file, the bytes already read), else None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)  # a FIFO must not block before it is rejected
+    except OSError:
+        return None
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            src = os.fdopen(fd, "rb")
+            fd = -1
+            hdr = src.read(65536)
+            if _vmlinuz_release_from_header(hdr) == kver:
+                return src, hdr
+            src.close()
+    except OSError:
+        pass
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return None
+
+
+def stage_guest_kernel(
+    kver: str,
+    dst: Path,
+    *,
+    staged: Optional[Path] = None,
+    boot_dir: Path = Path("/boot"),
+    usr_modules: Path = Path("/usr/lib/modules"),
+    lib_modules: Path = Path("/lib/modules"),
+) -> Path:
+    """Copy the host kernel image for `kver` into `dst` and return the source path.
+
+    The guest owns the physical GPU, so the distribution's own image wins: `/boot/vmlinuz-<kver>`, then
+    `/usr/lib/modules/<kver>/vmlinuz` and `/lib/modules/<kver>/vmlinuz`. The git-ignored
+    `target/vm/vmlinuz` is used only when none of those exists and its bzImage release is `kver`; it is
+    checked and copied through one open file, so replacing it in between changes nothing.
+    """
+    host = _host_guest_kernel(kver, boot_dir=boot_dir, usr_modules=usr_modules, lib_modules=lib_modules)
+    if host is None:
+        staged_path = staged if staged is not None else ROOT / "target/vm/vmlinuz"
+        found = _open_staged_kernel(staged_path, kver)
+        if found is not None:
+            src, hdr = found
+            print(f"no host kernel image for {kver}; using {staged_path}", flush=True)
+            with src, open(dst, "wb") as out:
+                out.write(hdr)
+                shutil.copyfileobj(src, out)
+            return staged_path
+        host = boot_dir / f"vmlinuz-{kver}"  # the copy reports the expected path
+    shutil.copyfile(host, dst)
+    return host
+
+
 def build_initramfs(
     guest_cmd: str,
     extra_modparams: str,
@@ -2616,7 +2699,7 @@ def build_initramfs(
             if kind not in ("builtin", "missing") and src is not None:
                 stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
 
-    shutil.copyfile(f"/boot/vmlinuz-{kver}", vmlinuz_path)
+    stage_guest_kernel(kver, vmlinuz_path)
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
     stock = stage_stock_modules(stock_kmods_dir, kver, fs / "kmods/stock", require_uvm) if driver == "stock" else None
