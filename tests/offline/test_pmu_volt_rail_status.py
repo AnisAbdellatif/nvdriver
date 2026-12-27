@@ -97,8 +97,11 @@ FUNCTIONS = [
     "clear_pmu_volt_if_transport_failed",
     "rail_supports_ndiv",
     "active_safety_ndiv_cap",
+    "volt_ceiling_uv",
+    "volt_bounds_allow",
     "cap_ndiv_for_pmu_volt_ceiling",
-    "vbios_vf_volt_bounds",
+    "runtime_vbios_volt_bounds",
+    "compute_startup_gpc_and_volt",
     "wake_pwm_fallback_cap",
     "retry_pending_idle_volt_drop",
     "runtime_apply_p8_clock",
@@ -124,7 +127,7 @@ def on_host_io(body: str) -> str:
 
 def extract_tick(source: str) -> str:
     """The whole runtime tick, without its HBM part, which writes no GPC clock and sends nothing to the PMU."""
-    head = "\n" + " " * 32 + "let mut on_tick = |regs: &mut LockedGpuRegisters| {\n"
+    head = re.search(r"^ {32}let mut on_tick = \|regs: &mut LockedGpuRegisters[^|]*\| {\n", source, re.M)[0]
     start = source.index(head) + len(head)
     body = source[start:source.index("\n" + " " * 32 + "};\n", start)]
     hbm = body.index(" " * 36 + "let hbm_activity_seen =")
@@ -181,6 +184,11 @@ def extract_production(bringup_path: Path) -> str:
         if name == "retry_startup_volt":
             body = body.replace("regs: &mut LockedGpuRegisters", "io: &mut PmuIo<'_, '_>")
             body = body.replace("        regs,\n", "        io,\n")
+        if name == "runtime_vbios_volt_bounds":
+            body = body.replace("unsafe { (*(*parts_ptr).persist.as_ptr()).vbios_volt_bounds }",
+                                "(*parts_ptr.vbios_volt_bounds.borrow())")
+        if name == "compute_startup_gpc_and_volt":
+            body = body.replace("pci: *mut c_void", "pci: u32")
         if name == "runtime_rail_uv_for_ndiv":
             body = body.replace("crate::gpu::", "gpu::")
         if name == "runtime_startup_pmu_volt_and_pmgr":
@@ -333,6 +341,10 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         init_aux = source.split("fn runtime_init_tick_aux(", 1)[1].split("struct RuntimeP0State", 1)[0]
         seed = "seed_power_cap_gov(io, ina3221_loc.is_some(), &mut aux.power_cap_gov, applied_gpc_ndiv);"
         self.assertLess(init_aux.index(".or_else(|| pmu_power_read(io))"), init_aux.index(seed))
+        # A new worker resets energy, seeds it with the first reading and includes startup time.
+        self.assertIn("reset_live_energy_mj(init_gpu_id);", init_aux)
+        self.assertIn("EnergyAccumulator::new( init_power_ns, init_power_mw, )", init_aux)
+        self.assertIn("add_live_energy_mj( gpu_id, tick_aux.energy.record_startup_interval(now), );", source)
         # A floor that was set while idle also holds for the thermal restoration in the tick of the wake.
         restore = (
             "eff_max = eff_max.min( tick_aux.power_cap_gov.ceiling(effective_pl_mw), ); "
